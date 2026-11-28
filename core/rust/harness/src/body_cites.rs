@@ -3,9 +3,10 @@
 //! sha must be --head or --base, the path a regular UTF-8 file, the range inside the file, its first and last line
 //! not blank, and the fragment (compared without case) on one of its lines. It prints one line per cite, then a
 //! count line. The locator may be wrapped in one pair of backticks (`` `<sha>:<path>:<n>` "fragment" ``): that is the
-//! same cite, printed as written. A second backtick just before the opening one is not one pair: the token is not
-//! a strict cite. A `:<digits>` that looks like a line cite but is not a strict one is printed as an
-//! unparsed token.
+//! same cite, printed as written. A second backtick just before the opening one (two backticks before the sha and
+//! one closing backtick after the range) is not one pair: the token is not a strict cite there. With backticks
+//! before the sha and no closing one after the range, the token is a strict cite printed without those backticks.
+//! A `:<digits>` that looks like a line cite but is not a strict one is printed as an unparsed token.
 //! It decides no review: a caller uses it as one input. It writes no file and runs no network call.
 //! Git runs read only: no inherited GIT_ name, no stdin, no replace refs, no lazy fetch, raw blob bytes.
 //! Exit codes: 0 no FLAG and unparsed=0; 1 at least one FLAG (after clearing) or unparsed > 0 or an unused
@@ -130,8 +131,10 @@ fn digits(b: &[u8], s: usize) -> Option<(u64, usize)> {
 /// relative path, `:`, `<n>[-<m>]`, one space or tab, then a quoted fragment that is not empty. The locator may be
 /// wrapped in one pair of backticks (a backtick at `i - 1`, no backtick at `i - 2`, and one right after the
 /// range): `text` then starts at that opening backtick and the cite is the same cite. A second backtick just
-/// before the opening one (two before the sha) is not one pair: the locator is not wrapped and no strict cite is
-/// read there.
+/// before the opening one (two backticks before the sha and one closing backtick after the range) is not one pair:
+/// the locator is not wrapped, that closing backtick stands where the space or tab is needed, and no strict cite
+/// is read there. With backticks before the sha and no closing one after the range, the locator is not wrapped
+/// either and the plain cite is read from `i`.
 fn cite_at(line: &str, i: usize) -> Option<Cite<'_>> {
     let b = line.as_bytes();
     let opened = i > 0 && b[i - 1] == b'`' && (i < 2 || b[i - 2] != b'`');

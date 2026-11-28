@@ -28,8 +28,10 @@ harness ticket body-cites --repo-dir <absolute dir> --head <full sha> --base <fu
 - The `<sha>:<path>:<n>[-<m>]` part may be wrapped in one pair of backticks (an opening backtick just before the
   sha, a closing one just after the range, then the one space or tab and the quote). It is the same cite: every
   check runs on it, and it is printed with its backticks. A closing backtick with no opening one is not a strict
-  cite. A second backtick just before the opening one (two backticks before the sha) is not one pair either: the
-  locator is not wrapped, no strict cite is read, and the token is printed as unparsed.
+  cite. A second backtick just before the opening one (two backticks before the sha and one closing backtick after
+  the range) is not one pair either: the locator is not wrapped, so no strict cite is read there and the token is
+  printed as unparsed under the rule of Unparsed below. With backticks before the sha and no closing one after the
+  range, the token is read as a plain cite: those backticks are not part of it and it is printed without them.
 
 ## Output
 
