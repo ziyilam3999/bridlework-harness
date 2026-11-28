@@ -53,6 +53,12 @@ The reader refuses an empty array, a non-string element, null, a string in place
 
 An engine built before this key existed refuses a ticket that holds it (unknown key).
 
+### Removed tests in CI
+
+CI cannot read the ticket file. The CI final gate (ci/final-gate.sh) reads removed test ids from the lines a pull request adds to core/rust/removed-tests.txt. Each line has the shape of one `removed_tests` string, `<test id> -- <reason>`; empty lines are skipped, and the ticket reader above checks the shape of the rest. The base is the first parent of the commit under test. A line already in that file at the base is not sent again, so a second removal of the same test id needs a new reason text.
+
+The list only grows. The CI final gate exits 2 before any gate runs when a base line is missing at the head (an edited line, or the file deleted or renamed), when the path at the head or the base is not a regular file, when the file is not plain UTF-8 text (or holds a NUL byte), or when git cannot read it. The test-ratchet gate still requires the named ids to be exactly the lost ones. A local gate run takes the ids from the ticket, so the file and the ticket must name the same ids (reasons are not compared).
+
 ## The repo id
 
 `repo_id` names exactly one repository. It is a plain name: lowercase letters, digits, `-`, `_` and `.`, never empty, never a path, never `.` or `..`. A ticket carries one repo id, not a list.

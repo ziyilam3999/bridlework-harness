@@ -30,14 +30,15 @@ G() { git -c user.name=ci -c user.email=ci -c commit.gpgsign=false -c core.hooks
 mkrepo() {
   d=$1; m=$2; shift 2
   mkdir -p "$d/ci" "$d/gates" "$d/area-fail" "$d/area-clean" || return 1
-  cp "$fx/fixture-fail.sh" "$fx/fixture-clean.sh" "$fx/fixture-lines.sh" "$fx/fixture-evil.sh" "$d/ci/" || return 1
-  chmod +x "$d/ci/fixture-fail.sh" "$d/ci/fixture-clean.sh" "$d/ci/fixture-lines.sh" "$d/ci/fixture-evil.sh"
+  cp "$fx/fixture-fail.sh" "$fx/fixture-clean.sh" "$fx/fixture-lines.sh" "$fx/fixture-evil.sh" "$fx/fixture-removed.sh" "$d/ci/" || return 1
+  chmod +x "$d/ci/fixture-fail.sh" "$d/ci/fixture-clean.sh" "$d/ci/fixture-lines.sh" "$d/ci/fixture-evil.sh" "$d/ci/fixture-removed.sh"
   cp "$m" "$d/gates/path-map.json" || return 1
   for g in "$@"; do
     case $g in
       fixture-fail) cp "$fx/fixture-fail.json" "$d/gates/fixture-fail.json" ;;
       fixture-lines) cp "$fx/fixture-lines.json" "$d/gates/fixture-lines.json" ;;
       fixture-evil) cp "$fx/fixture-evil.json" "$d/gates/fixture-evil.json" ;;
+      fixture-removed) cp "$fx/fixture-removed.json" "$d/gates/fixture-removed.json" ;;
       *) sed "s/\"id\":\"fixture-clean\"/\"id\":\"$g\"/" "$fx/fixture-clean.json" > "$d/gates/$g.json" ;;
     esac
   done
@@ -159,6 +160,75 @@ twin missing-key 's/"group":"ci",//' group
 twin repo-id-upper 's/"repo_id":"core"/"repo_id":"Core"/' repo_id
 twin repo-id-path 's#"repo_id":"core"#"repo_id":"a/b"#' repo_id
 twin owner-role 's/"owner_role":"execution_verification"/"owner_role":"nobody"/' owner_role
+
+# ---------------------------------------------------------------- D removed test ids come from the lines HEAD adds to the list
+L=core/rust/removed-tests.txt
+printf '%s\n' '{"core":["fixture-removed"],"core/rust":["fixture-removed"],"ci":["fixture-clean"],"gates":["fixture-clean"]}' > "$tmp/map-removed.json"
+# drepo NAME : a fresh base repo at $tmp/NAME (sets d) with a core/rust folder and no list yet.
+drepo() {
+  d="$tmp/$1"
+  mkrepo "$d" "$tmp/map-removed.json" fixture-removed fixture-clean && mkdir -p "$d/core/rust" && echo base > "$d/core/rust/f.txt" && dcommit
+}
+dcommit() { G -C "$d" add -A && G -C "$d" commit -q -m step; }
+# recorded WANT : the gate ran, and the value it got, sorted, is exactly WANT.
+recorded() { [ -f "$d.removed" ] && [ "$(LC_ALL=C sort "$d.removed")" = "$1" ]; }
+# passed_with ARM WANT
+passed_with() {
+  run_entry "$d"
+  if [ "$rc" -eq 0 ] && has "$out" "done=allowed" && recorded "$2"; then ok "$1"; else bad "$1"; fi
+}
+# refused ARM MESSAGE : the entry exits 2 with MESSAGE and no gate runs.
+refused() {
+  run_entry "$d"
+  if [ "$rc" -eq 2 ] && has "$out" "final-gate: $L $2" && ! has "$out" "result=" && ! has "$out" "done=allowed" && [ ! -e "$d.removed" ]; then ok "$1"; else bad "$1"; fi
+}
+
+drepo d1 || exit 2
+printf '%s\n' 't/a -- r1' 't/b -- r2' > "$d/$L" && dcommit || exit 2
+passed_with D1-added-lines-reach-gate "$(printf 't/a\nt/b')"
+
+drepo d2o && echo 't/old -- r' > "$d/$L" && dcommit || exit 2
+printf '%s\n' 't/new -- r' '' >> "$d/$L" && dcommit || exit 2
+passed_with D2-old-lines-not-sent t/new
+
+drepo d2n && echo changed > "$d/core/rust/f.txt" && dcommit || exit 2
+passed_with D2-no-file ""
+
+drepo d3e && echo 't/old -- r' > "$d/$L" && dcommit || exit 2
+echo 't/old -- other reason' > "$d/$L" && dcommit || exit 2
+refused D3-edited-line "lost a line"
+drepo d3d && echo 't/old -- r' > "$d/$L" && dcommit || exit 2
+rm "$d/$L" && dcommit || exit 2
+refused D3-deleted-file "lost a line"
+drepo d3r && echo 't/old -- r' > "$d/$L" && dcommit || exit 2
+mv "$d/$L" "$d/core/rust/removed-tests2.txt" && dcommit || exit 2
+refused D3-renamed-file "lost a line"
+
+drepo d4s || exit 2
+echo 't/a -- r' > "$d/core/rust/good.txt" && ln -s good.txt "$d/$L" && dcommit || exit 2
+refused D4-symlink "is not a regular file"
+drepo d4f || exit 2
+mkdir "$d/$L" && echo 't/a -- r' > "$d/$L/one.txt" && dcommit || exit 2
+refused D4-folder "is not a regular file"
+drepo d4n || exit 2
+printf 't/a\000x -- r\n' > "$d/$L" && dcommit || exit 2
+refused D4-nul "is not plain text"
+drepo d4u || exit 2
+printf 't/a -- r\377\n' > "$d/$L" && dcommit || exit 2
+refused D4-utf8 "is not plain text"
+
+# a line of the wrong shape is refused by the engine's ticket reader, which names the field.
+drepo d5m || exit 2
+echo 't/a moved' > "$d/$L" && dcommit || exit 2
+run_entry "$d"
+if [ "$rc" -ne 0 ] && has "$out" "removed_tests" && ! has "$out" "done=allowed"; then ok D5-malformed; else bad D5-malformed; fi
+drepo d5e || exit 2
+printf '%s\n' 't/q -- a "quoted" back\slash reason' > "$d/$L" && dcommit || exit 2
+passed_with D5-escape t/q
+
+printf '%s\n' '{"id":"ci-pr","repo_id":"core","title":"Remote final gate","group":"ci","size":"M","objective":"Re-check the pull request on a clean machine with the same gate runner.","acceptance_criteria":["Every selected gate passes."],"dependencies":[],"risk":"normal","owner_role":"execution_verification","evidence_links":[]}' > "$tmp/ticket-want.json"
+sh "$entry" --print-ticket > "$tmp/ticket-printed.json"; rc=$?
+if [ "$rc" -eq 0 ] && cmp -s "$tmp/ticket-want.json" "$tmp/ticket-printed.json"; then ok D6-print-ticket-unchanged; else bad D6-print-ticket-unchanged; fi
 
 # ---------------------------------------------------------------- workflow checks (B2, B5, B6 static, B11)
 # wf_bad FILE : prints one token per violation of the hand checklist; empty means clean.
