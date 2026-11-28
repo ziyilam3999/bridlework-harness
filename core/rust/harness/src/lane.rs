@@ -26,6 +26,7 @@
 //! error, unreadable or refused input, free disk space that cannot be read, a lanes dir in a bad state, or (with `stale --apply`) a park body error.
 
 use crate::config::Config;
+use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use crate::repo_id::RepoId;
 use crate::ticket::Ticket;
 use std::fs;
@@ -729,14 +730,6 @@ struct ReleaseSpec<'a> {
     reason: &'a str,
     records_dir: PathBuf,
 }
-
-// `open(2)` flags std exposes no constants for (the `quarantine.rs` pattern): the values differ per OS and per CPU
-// family. Listed: macos, and linux with its x86_64 values (linux on arm64 has another O_NOFOLLOW and is not
-// handled). An OS with no listed value fails the build here.
-#[cfg(target_os = "linux")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
-#[cfg(target_os = "macos")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
 
 /// Open the release record for reading and appending, create allowed, without following a link and without
 /// blocking (a fifo does not block the open; the regular-file checks before and after it refuse it).

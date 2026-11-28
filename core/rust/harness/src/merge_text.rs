@@ -3,6 +3,7 @@
 //! no git and no network call. Exit codes: 0 ok; 1 a refused input; 2 usage, setup or an unusable input.
 //! No title, body or path text is printed (a reader refusal can name a ticket key).
 
+use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,12 +16,6 @@ const TICKET_READ_LIMIT: u64 = 1024 * 1024 + 1;
 const BODY_CAP: usize = 4096;
 const BODY_MAX_LINES: usize = 20;
 const SUBJECT_CAP: usize = 256;
-
-// The open(2) flags std has no constants for (the owed.rs pattern): no link follow, no fifo hang.
-#[cfg(target_os = "linux")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
-#[cfg(target_os = "macos")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
 
 fn usage() -> i32 {
     eprintln!("{USAGE}");

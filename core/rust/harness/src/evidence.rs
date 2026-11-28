@@ -47,6 +47,7 @@
 //! the Done link are P1B-09, below; retention/teardown is P1B-14.
 
 use crate::manifest;
+use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -1260,13 +1261,6 @@ pub const QUOTE_LAST_DEFAULT: usize = 20;
 pub const QUOTE_LAST_MAX: usize = 200;
 /// The fixed harness line printed after a quote of a stream cut at capture (not evidence).
 pub const QUOTE_TRUNCATED_NOTE: &str = "[harness: stream was truncated at capture; the cut line is not quoted]";
-
-#[cfg(target_os = "linux")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
-#[cfg(target_os = "macos")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0;
 
 /// A capture stream's own table (the `exit` file's rules minus the size cap): a symlink, not a regular
 /// file (a FIFO is never opened), another owner, any group/other bit.
