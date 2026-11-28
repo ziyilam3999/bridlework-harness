@@ -28,7 +28,12 @@ harness ticket body-cites --repo-dir <absolute dir> --head <full sha> --base <fu
 - The `<sha>:<path>:<n>[-<m>]` part may be wrapped in one pair of backticks (an opening backtick just before the
   sha, a closing one just after the range, then the one space or tab and the quote). It is the same cite: every
   check runs on it, and it is printed with its backticks. A closing backtick with no opening one is not a strict
-  cite.
+  cite. A second backtick just before the opening one (two backticks before the sha and one closing backtick after
+  the range) is not one pair either: the locator is not wrapped, so no strict cite is read there and the token is
+  printed as unparsed under the rule of Unparsed below. A token with the `<sha>:<path>:<n>[-<m>]` shape (7 to 40
+  hex characters first) that is not a strict cite is unparsed, also when its path has no `.` or `/`. With backticks
+  before the sha and no closing one after the range, the token is read as a plain cite when the one space or tab and
+  the quoted fragment follow: those backticks are not part of it and it is printed without them.
 
 ## Output
 
@@ -60,13 +65,21 @@ name holds a `.` or a `/`, or when the character before the colon is not a lette
 characters before the colon back to the last space, tab, `"`, `'`, backtick, `(`, `)`, `[`, `]`, comma, one of the
 curly quotes U+201C, U+201D, U+2018, U+2019, or the start of the line. `{`, `}`, `<` and `>` do not stop it. It prints `FLAG unparsed <name>:<digits>[-<digits>]`, as written.
 
+It also counts when it ends a `<sha>:<path>:<digits>[-<digits>]` locator, also when the path has no `.` or `/`. Here
+`<sha>` is 7 to 40 hex characters with no ASCII letter or digit just before them, and `<path>` is not empty and has no
+ASCII white space, straight `"`, backtick or `:`. When only this rule counts it, the line prints the locator from the
+sha, as written: `FLAG unparsed <sha>:<path>:<digits>[-<digits>]`.
+
 | Text | Unparsed? | Why |
 | --- | --- | --- |
 | `a1b2c3d:src/x.rs:12` (no fragment) | yes | name `a1b2c3d:src/x.rs` holds `.` and `/` |
 | `x.rs:12` | yes | name holds `.` |
 | `see :12` | yes | the character before the colon is a space |
 | ``15dc27f:src/a.rs:1` "x"`` | yes | a closing backtick with no opening one is not a strict cite |
+| ``` ``15dc27f:src/a.rs:1` "x" ``` | yes | two opening backticks, one closing: the second backtick before the sha means not one pair, so no strict cite |
 | `src/x:3-4` | yes | name holds `/` |
+| `a1b2c3d:LICENSE:1` (no fragment) | yes | 7 hex characters, `:`, a path, `:`, a line number |
+| `note:3` | no | name has no `.` or `/`, a letter comes before the colon, no sha and `:` before `note` |
 | `at 16:35 UTC` | no | a clock time: name `16` has no `.` or `/`, a digit comes before the colon |
 | `std::fmt:12` | no | name has no `.` or `/`, a letter comes before the colon |
 
