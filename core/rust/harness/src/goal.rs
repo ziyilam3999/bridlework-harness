@@ -790,4 +790,11 @@ mod tests {
         assert!(open_store_handle(&real, false).is_ok());
         assert!(open_store_handle(&real, true).is_ok());
     }
+
+    /// The flag goal.rs opens its store with is the build constant of `open_flags.rs`; the per-target values
+    /// are pinned there.
+    #[test]
+    fn the_no_follow_flag_matches_each_platform() {
+        assert_eq!(OPEN_NOFOLLOW_NONBLOCK, crate::open_flags::OPEN_NOFOLLOW_NONBLOCK, "the flag the goal store is opened with");
+    }
 }
