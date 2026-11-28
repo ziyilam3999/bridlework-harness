@@ -38,12 +38,9 @@ const FILE_MODE: u32 = 0o600;
 /// `O_NOFOLLOW` values differ (macOS `0x100`, Linux `0o400000` on x86_64 only) and the r1 values were
 /// wrong on macOS, so the door out of the folder is closed a stronger way — the no-follow metadata gate
 /// BEFORE the open, then `opened_is_gate_file` proving the opened HANDLE is that same regular file.
-#[cfg(target_os = "linux")]
-const OPEN_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const OPEN_NONBLOCK: i32 = 0x0000_0004;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const OPEN_NONBLOCK: i32 = 0;
+///
+/// `O_NONBLOCK` itself is the per-target value of `open_flags.rs`.
+use crate::open_flags::O_NONBLOCK;
 
 /// Why this process ended (decision 1): stopped by a limit (`timeout`), or provably gone before any
 /// supervisor signal (`died` — whether it exited cleanly is P1B-08's claim, not this one).
@@ -514,7 +511,7 @@ fn read_existing(final_path: &Path, spec: &DeathSpec<'_>, relpath: &str) -> Resu
     // The open is non-blocking (a swapped-in FIFO cannot hang the read), and the handle is then proven
     // to be the very regular file the gate above saw (fix r2 N5): a swap between the two is the same
     // planted-name refusal, and the thing now sitting at the name is never parsed.
-    let mut f: File = OpenOptions::new().read(true).custom_flags(OPEN_NONBLOCK).open(final_path).map_err(|e| format!("cannot write the handover: {}", e.kind()))?;
+    let mut f: File = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(final_path).map_err(|e| format!("cannot write the handover: {}", e.kind()))?;
     if !opened_is_gate_file(&f.metadata().map_err(|e| format!("cannot write the handover: {}", e.kind()))?, &md) {
         return Err(mismatch());
     }
@@ -868,7 +865,7 @@ mod tests {
         let fifo = dir.join("fifo");
         let _ = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
         let fifo_gate = fs::symlink_metadata(&fifo).unwrap();
-        let fifo_open = fs::OpenOptions::new().read(true).custom_flags(OPEN_NONBLOCK).open(&fifo).unwrap();
+        let fifo_open = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&fifo).unwrap();
         assert!(!opened_is_gate_file(&fifo_open.metadata().unwrap(), &fifo_gate), "a FIFO at the name is refused on the handle itself");
         let _ = fs::remove_dir_all(&dir);
     }

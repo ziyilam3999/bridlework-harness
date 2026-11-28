@@ -8,8 +8,8 @@
 
 use crate::events::token_ok;
 use crate::friction::{at_ok, jstr, proof_problem, P};
-// The per-target table of the open(2) flags lives in goal.rs.
-use crate::goal::OPEN_NOFOLLOW_NONBLOCK;
+// The per-target table of the open(2) flags lives in open_flags.rs.
+use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;

@@ -19,6 +19,7 @@
 use crate::caps::{Caps, LockError};
 use crate::events::{self, token_ok, Field, Kind, Record};
 use crate::manifest::{self, Class, Line, Op, Target};
+use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
 use std::ffi::{c_char, c_int, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -498,20 +499,10 @@ fn real_device(p: &Path) -> Option<u64> {
     fs::symlink_metadata(p).ok().map(|m| m.dev())
 }
 
-// `open(2)` directory flags std exposes no constants for (review r1, F1, #187). The spellings differ per
-// platform and are NOT guessable (Darwin's `O_NOFOLLOW` is 0x100; 0x40 — the FreeBSD value — is another
-// flag there and compiles silently, which is exactly how a wrong constant would sneak in), so only the two
-// platforms this crate is built on are listed, each value read from its own `fcntl.h`: Linux from
-// `asm-generic/fcntl.h`, macOS from the SDK `sys/fcntl.h`. Any other platform fails the build here rather
-// than opening without the flags.
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = 0o200000;
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(target_os = "macos")]
-const O_DIRECTORY: i32 = 0x100000;
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x000100;
+// `O_DIRECTORY` and `O_NOFOLLOW` are the per-target values of `open_flags.rs` (review r1, F1, #187): the
+// spellings are NOT guessable (Darwin's `O_NOFOLLOW` is 0x100; 0x40 — the FreeBSD value — is another flag
+// there and compiles silently, and on Linux arm64 the x86_64 `O_NOFOLLOW` is `O_LARGEFILE`), and a target
+// the table does not list fails the build rather than opening without the flags.
 
 /// Open one path as a directory WITHOUT following a link and WITHOUT blocking (review r1, F1, #187):
 /// `O_DIRECTORY` makes a swapped-in FIFO, device node or regular file fail the open AT ONCE (ENOTDIR) — a
@@ -1019,13 +1010,6 @@ const DROP_MAX_MATCHES: usize = 1000;
 const DROP_MAX_VISITED: usize = 200_000;
 /// Fixed cap on drop-build walk depth below a root. Over it: exit 3, nothing removed.
 const DROP_MAX_DEPTH: usize = 16;
-
-// `open(2)` non-blocking flag, spelled per platform like `O_DIRECTORY`/`O_NOFOLLOW` above (the tag open must
-// refuse a FIFO at once instead of waiting for a writer).
-#[cfg(target_os = "linux")]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x0004;
 
 /// The cache tag file name (the cache directory tag standard; the tag cargo writes).
 const CACHEDIR_TAG: &str = "CACHEDIR.TAG";

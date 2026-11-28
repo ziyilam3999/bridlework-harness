@@ -8,20 +8,13 @@
 //! bytes and run through the privacy scan; a hit, a scan error or no list prints `withheld`.
 
 use crate::launcher::{parse_json, J};
+use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use crate::overlay;
 use crate::scan::{scan_text, Ctx};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-
-// `open(2)` flags std exposes no constants for (the `quarantine.rs` pattern): the values differ per OS and per CPU
-// family. Listed: macos, and linux with its x86_64 values (linux on arm64 has another O_NOFOLLOW and is not
-// handled). An OS with no listed value fails the build here.
-#[cfg(target_os = "linux")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0o400000 | 0o4000;
-#[cfg(target_os = "macos")]
-const OPEN_NOFOLLOW_NONBLOCK: i32 = 0x0100 | 0x0004;
 
 /// The read window, in bytes from the end of the file.
 const WINDOW: u64 = 65536;
