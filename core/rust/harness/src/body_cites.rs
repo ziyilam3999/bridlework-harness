@@ -5,8 +5,11 @@
 //! count line. The locator may be wrapped in one pair of backticks (`` `<sha>:<path>:<n>` "fragment" ``): that is the
 //! same cite, printed as written. A second backtick just before the opening one (two backticks before the sha and
 //! one closing backtick after the range) is not one pair: the token is not a strict cite there. With backticks
-//! before the sha and no closing one after the range, the token is a strict cite printed without those backticks.
-//! A `:<digits>` that looks like a line cite but is not a strict one is printed as an unparsed token.
+//! before the sha, no closing one after the range, then the one space or tab and the quoted fragment, the token is a
+//! strict cite printed without those backticks.
+//! A `:<digits>` that looks like a line cite but is not a strict one is printed as an unparsed token. A token with
+//! the `<sha>:<path>:<n>[-<m>]` shape (7 to 40 hex characters first) that is not a strict cite is unparsed, also when
+//! its path has no `.` or `/`.
 //! It decides no review: a caller uses it as one input. It writes no file and runs no network call.
 //! Git runs read only: no inherited GIT_ name, no stdin, no replace refs, no lazy fetch, raw blob bytes.
 //! Exit codes: 0 no FLAG and unparsed=0; 1 at least one FLAG (after clearing) or unparsed > 0 or an unused
@@ -133,8 +136,8 @@ fn digits(b: &[u8], s: usize) -> Option<(u64, usize)> {
 /// range): `text` then starts at that opening backtick and the cite is the same cite. A second backtick just
 /// before the opening one (two backticks before the sha and one closing backtick after the range) is not one pair:
 /// the locator is not wrapped, that closing backtick stands where the space or tab is needed, and no strict cite
-/// is read there. With backticks before the sha and no closing one after the range, the locator is not wrapped
-/// either and the plain cite is read from `i`.
+/// is read there (`unparsed` counts the locator, also when its path has no `.` or `/`). With backticks before the
+/// sha and no closing one after the range, the locator is not wrapped either and the plain cite is read from `i`.
 fn cite_at(line: &str, i: usize) -> Option<Cite<'_>> {
     let b = line.as_bytes();
     let opened = i > 0 && b[i - 1] == b'`' && (i < 2 || b[i - 2] != b'`');
@@ -186,9 +189,30 @@ fn is_delim(c: char) -> bool {
     matches!(c, ' ' | '\t' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}')
 }
 
-/// The unparsed tokens of one text segment (a line part with the strict cites taken out): each `:<digits>` whose
-/// name (the run before the colon back to a delimiter) holds a `.` or a `/`, or whose character before the colon
-/// is not a letter or digit. A clock time such as 16:35 has neither, so it does not count.
+/// Where the sha starts when the text before the colon at `i` is `<sha>:<path>`: 7 to 40 hex characters with no
+/// ASCII letter or digit just before them, `:`, then a path that is not empty and has no ASCII white space, `"`,
+/// backtick or `:`. The path needs no `.` or `/`.
+fn locator_start(c: &[char], i: usize) -> Option<usize> {
+    let mut p = i;
+    while p > 0 && !(c[p - 1].is_ascii_whitespace() || matches!(c[p - 1], '"' | '`' | ':')) {
+        p -= 1;
+    }
+    if p == i || p == 0 || c[p - 1] != ':' {
+        return None;
+    }
+    let colon = p - 1;
+    let mut h = colon;
+    while h > 0 && c[h - 1].is_ascii_hexdigit() {
+        h -= 1;
+    }
+    ((7..=40).contains(&(colon - h)) && (h == 0 || !c[h - 1].is_ascii_alphanumeric())).then_some(h)
+}
+
+/// The unparsed tokens of one text segment (a line part with the strict cites taken out). A `:<digits>` counts when
+/// its name (the run before the colon back to a delimiter) holds a `.` or a `/`, or its character before the colon
+/// is not a letter or digit: the token is printed from the start of the name. If neither holds, it still counts when
+/// it ends a `<sha>:<path>:<digits>` locator (see `locator_start`), also when the path has no `.` or `/`: the token
+/// is printed from the sha. A clock time such as 16:35 and a text such as note:3 meet none of these.
 fn unparsed(seg: &str, items: &mut Vec<Item<'_>>) {
     let c: Vec<char> = seg.chars().collect();
     let mut i = 0;
@@ -209,8 +233,9 @@ fn unparsed(seg: &str, items: &mut Vec<Item<'_>>) {
                 s -= 1;
             }
             let bad = c[s..i].iter().any(|&x| x == '.' || x == '/') || i == 0 || !c[i - 1].is_alphanumeric();
-            if bad {
-                items.push(Item::Unparsed(c[s..j].iter().collect()));
+            let from = if bad { Some(s) } else { locator_start(&c, i) };
+            if let Some(f) = from {
+                items.push(Item::Unparsed(c[f..j].iter().collect()));
             }
             i = j;
             continue;

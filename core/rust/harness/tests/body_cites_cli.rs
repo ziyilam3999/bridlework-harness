@@ -681,6 +681,45 @@ fn lopsided_backtick_hostile_cases() {
 }
 
 #[test]
+fn a_dotless_path_locator_that_is_not_a_strict_cite_is_unparsed() {
+    // Mutant: count a token only when its name holds a `.` or `/` or a non-alphanumeric ends it -> exit 0, red.
+    let t = Tmp::new();
+    let dir = init(&t, "repo");
+    let base = commit_all(&dir, &[("g.txt", "x\n")]);
+    let head = commit_all(&dir, &[("LICENSE", "MIT License\n")]);
+    let h = &head[..7];
+    let f = t.0.join("b.md");
+    let check = |body: String, code: i32, want: Vec<String>| {
+        fs::write(&f, format!("{body}\n")).unwrap();
+        let o = run_args(&["--repo-dir", dir.to_str().unwrap(), "--head", &head, "--base", &base, "--body-file", f.to_str().unwrap()], &[]);
+        assert_eq!(o.code, code, "{body:?}: {}", o.stdout);
+        assert_eq!(lines(&o), want, "{body:?}");
+    };
+    let loc = format!("{h}:LICENSE:1");
+    let flagged = || vec![format!("FLAG unparsed {loc}"), "cites=0 ok=0 flag=0 unparsed=1".to_string()];
+    for body in [
+        format!("``{loc}` \"MIT License\""),
+        format!("``{loc}` \"nothing like this\""),
+        format!("`{loc}`` \"MIT License\""),
+        format!("``{loc}`` \"MIT License\""),
+        // No fragment, and text joined to the front of the sha: the token is printed from the sha.
+        loc.clone(),
+        format!("see:{loc}"),
+    ] {
+        check(body, 1, flagged());
+    }
+    // A path may hold a comma, which ends the name: the token is still found and printed from the sha.
+    check(format!("{h}:a,LICENSE:1"), 1, vec![format!("FLAG unparsed {h}:a,LICENSE:1"), "cites=0 ok=0 flag=0 unparsed=1".to_string()]);
+    // The same path as a strict cite is still read as one.
+    let strict = format!("`{loc}` \"MIT License\"");
+    check(strict.clone(), 0, vec![format!("OK {strict}"), "cites=1 ok=1 flag=0 unparsed=0".to_string()]);
+    // Controls: no 7 to 40 hex characters and a colon stand before the path.
+    let none = || vec!["cites=0 ok=0 flag=0 unparsed=0".to_string()];
+    check("16:35 and note:3".to_string(), 0, none());
+    check(format!("abcdef:LICENSE:1 and {}:LICENSE:1 and x{loc}", "a".repeat(41)), 0, none());
+}
+
+#[test]
 fn a_submodule_at_the_cite_path_is_not_a_file() {
     // Mutant: read a gitlink entry as a file -> this turns red.
     let t = Tmp::new();
