@@ -1,17 +1,40 @@
 #!/bin/sh
 # Remote final gate entry. Usage: ci/final-gate.sh [repo-dir] | ci/final-gate.sh --print-ticket
-# Builds the engine from locked inputs, writes a fixed synthetic ticket into a fresh temp folder outside the repo
-# (nothing in it comes from the repo under test), runs `harness ticket gate` on repo-dir (default: this repo) with
+# Builds the engine from locked inputs, writes a synthetic ticket into a fresh temp folder outside the repo, runs `harness ticket gate` on repo-dir (default: this repo) with
 # --base = the first parent of its HEAD (the merge commit's base), and exits with the runner's exit code, unchanged.
+# The ticket is fixed except removed_tests: the non-empty lines HEAD adds to core/rust/removed-tests.txt (no key when none). A lost non-empty line, a non-regular or non-text list, or a git read error exits 2.
 # After a PASS it prints the written result's message line (gate ids only), read from its own fresh result folder.
 # After a non-zero engine exit it prints the last 40 lines of the failing result's message (a failing check's kept output, or the engine's own reason when no check ran) from that result file, or one line saying why none is shown.
 # Fails closed when the base cannot be resolved (a shallow checkout): it never falls back to an empty diff.
-# --print-ticket prints the ticket this script would write and exits 0 (used by ci/final-gate-smoke.sh).
+# --print-ticket prints the ticket written when HEAD adds no list line (the fixed part, no removed_tests key) and exits 0 (used by ci/final-gate-smoke.sh).
 # Exit: the runner's code (0 PASS only, 1 FAIL, 2 error); 2 on a missing base or any setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 
+# emit_ticket [ITEMS] : ITEMS is the inside of the removed_tests array (JSON strings joined by commas); empty means no key.
 emit_ticket() {
-  printf '%s\n' '{"id":"ci-pr","repo_id":"core","title":"Remote final gate","group":"ci","size":"M","objective":"Re-check the pull request on a clean machine with the same gate runner.","acceptance_criteria":["Every selected gate passes."],"dependencies":[],"risk":"normal","owner_role":"execution_verification","evidence_links":[]}'
+  if [ -n "${1:-}" ]; then extra=",\"removed_tests\":[$1]"; else extra=""; fi
+  printf '%s%s}\n' '{"id":"ci-pr","repo_id":"core","title":"Remote final gate","group":"ci","size":"M","objective":"Re-check the pull request on a clean machine with the same gate runner.","acceptance_criteria":["Every selected gate passes."],"dependencies":[],"risk":"normal","owner_role":"execution_verification","evidence_links":[]' "$extra"
+}
+
+list=core/rust/removed-tests.txt
+# read_list REV OUT : OUT gets the list's bytes at REV (empty when REV has no such path). Exits 2 on a git read error,
+# on a path that is not a regular file (a symlink, folder or submodule) and on bytes that are not plain UTF-8 text.
+read_list() {
+  : > "$2" || exit 2
+  ent=$(git -C "$repo" ls-tree "$1" -- "$list") || { echo "final-gate: cannot read $list (git failed)" >&2; exit 2; }
+  [ -n "$ent" ] || return 0
+  case ${ent%% *} in
+    100644 | 100755) ;;
+    *) echo "final-gate: $list is not a regular file" >&2; exit 2 ;;
+  esac
+  oid=${ent#* * }
+  oid=${oid%%[!0-9a-f]*}
+  git -C "$repo" cat-file blob "$oid" > "$2" || { echo "final-gate: cannot read $list (git failed)" >&2; exit 2; }
+  # git shows a file with a NUL byte or bad UTF-8 as binary, so a reviewer would not see its lines.
+  if ! LC_ALL=C tr -d '\000' < "$2" | cmp -s - "$2" || ! iconv -f UTF-8 -t UTF-8 < "$2" > /dev/null 2>&1; then
+    echo "final-gate: $list is not plain text" >&2
+    exit 2
+  fi
 }
 
 if [ "${1:-}" = "--print-ticket" ]; then
@@ -48,7 +71,21 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/final-gate.XXXXXX") || { echo "final-gate: no 
 trap 'rm -rf "$work"' EXIT HUP INT TERM
 mkdir "$work/result" || exit 2
 mkdir "$work/caps" || exit 2
-emit_ticket > "$work/ticket.json" || exit 2
+
+read_list "$base" "$work/list.base"
+read_list HEAD "$work/list.head"
+# Every non-empty base line must still be a line at HEAD (a dropped duplicate copy or an empty line is not refused).
+LC_ALL=C awk 'FILENAME == ARGV[1] { kept[$0] = 1; next } $0 != "" && !($0 in kept)' "$work/list.head" "$work/list.base" > "$work/list.lost" || exit 2
+if [ -s "$work/list.lost" ]; then
+  echo "final-gate: $list lost a line" >&2
+  exit 2
+fi
+# The removed tests of this change are the non-empty lines HEAD adds; the engine's ticket reader checks their shape.
+LC_ALL=C awk 'FILENAME == ARGV[1] { old[$0] = 1; next } $0 != "" && !($0 in old)' "$work/list.base" "$work/list.head" > "$work/list.added" || exit 2
+# Each added line becomes one JSON string: backslash first, then quote.
+LC_ALL=C sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/"/' "$work/list.added" > "$work/list.json" || exit 2
+items=$(LC_ALL=C paste -s -d , "$work/list.json") || exit 2
+emit_ticket "$items" > "$work/ticket.json" || exit 2
 
 out=$("$bin" ticket gate "$work/ticket.json" --repo-map "core=$repo" --base "$base" --result-dir "$work/result" --caps-dir "$work/caps")
 rc=$?
