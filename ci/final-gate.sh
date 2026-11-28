@@ -2,11 +2,11 @@
 # Remote final gate entry. Usage: ci/final-gate.sh [repo-dir] | ci/final-gate.sh --print-ticket
 # Builds the engine from locked inputs, writes a synthetic ticket into a fresh temp folder outside the repo, runs `harness ticket gate` on repo-dir (default: this repo) with
 # --base = the first parent of its HEAD (the merge commit's base), and exits with the runner's exit code, unchanged.
-# The ticket is fixed except removed_tests: the non-empty lines HEAD adds to core/rust/removed-tests.txt (no key when none). A lost line, a non-regular or non-text list, or a git read error exits 2.
+# The ticket is fixed except removed_tests: the non-empty lines HEAD adds to core/rust/removed-tests.txt (no key when none). A lost non-empty line, a non-regular or non-text list, or a git read error exits 2.
 # After a PASS it prints the written result's message line (gate ids only), read from its own fresh result folder.
 # After a non-zero engine exit it prints the last 40 lines of the failing result's message (a failing check's kept output, or the engine's own reason when no check ran) from that result file, or one line saying why none is shown.
 # Fails closed when the base cannot be resolved (a shallow checkout): it never falls back to an empty diff.
-# --print-ticket prints the ticket this script would write and exits 0 (used by ci/final-gate-smoke.sh).
+# --print-ticket prints the ticket written when HEAD adds no list line (the fixed part, no removed_tests key) and exits 0 (used by ci/final-gate-smoke.sh).
 # Exit: the runner's code (0 PASS only, 1 FAIL, 2 error); 2 on a missing base or any setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 
@@ -74,7 +74,7 @@ mkdir "$work/caps" || exit 2
 
 read_list "$base" "$work/list.base"
 read_list HEAD "$work/list.head"
-# The list only grows: every non-empty base line must still be a line at HEAD.
+# Every non-empty base line must still be a line at HEAD (a dropped duplicate copy or an empty line is not refused).
 LC_ALL=C awk 'FILENAME == ARGV[1] { kept[$0] = 1; next } $0 != "" && !($0 in kept)' "$work/list.head" "$work/list.base" > "$work/list.lost" || exit 2
 if [ -s "$work/list.lost" ]; then
   echo "final-gate: $list lost a line" >&2
