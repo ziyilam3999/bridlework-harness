@@ -727,6 +727,7 @@ fn status_adds_estimates_of_open_rows() {
     e.ticket("T-1", "L", "");
     e.ticket("T-2", "M", "");
     e.done("T-1");
+    cover(&e);
     let want = "state not-built rows=1 ids=R-1\nstate in-build rows=1 ids=R-2\nstate built rows=1 ids=R-3\nstate deviation rows=0 ids=-\nstate later rows=1 ids=R-4\nstate unknown rows=0 ids=-\n\
 progress done=9 left=3 percent=75\non-plan done=9 all-done=9 percent=100\nprogress-estimated done=9 left=14 estimate=11 percent=39\n";
     is(&e.status(), 0, want);
@@ -743,6 +744,7 @@ fn status_ignores_estimates_on_closed_rows() {
     ]);
     e.ticket("T-1", "S", "");
     e.done("T-1");
+    cover(&e);
     let want = "state not-built rows=1 ids=R-4\nstate in-build rows=0 ids=-\nstate built rows=1 ids=R-1\nstate deviation rows=1 ids=R-3\nstate later rows=1 ids=R-2\nstate unknown rows=0 ids=-\n\
 progress done=1 left=0 percent=100\non-plan done=1 all-done=1 percent=100\nprogress-estimated done=1 left=2 estimate=2 percent=33\n";
     is(&e.status(), 0, want);
@@ -752,6 +754,7 @@ progress done=1 left=0 percent=100\non-plan done=1 all-done=1 percent=100\nprogr
 fn status_prints_none_while_a_row_has_no_estimate() {
     let e = Env::new();
     e.index(&[row_est("R-1", "not-built", &[], "null", Some(4)), row_bare("R-2", "in-build", &[], "null")]);
+    cover(&e);
     let want = "state not-built rows=1 ids=R-1\nstate in-build rows=1 ids=R-2\nstate built rows=0 ids=-\nstate deviation rows=0 ids=-\nstate later rows=0 ids=-\nstate unknown rows=0 ids=-\n\
 progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\nno-estimate row=R-2\nprogress-estimated done=0 left=4 estimate=4 percent=none\n";
     is(&e.status(), 0, want);
@@ -849,6 +852,7 @@ fn status_does_not_add_the_estimate_of_a_dropped_row() {
     let e = Env::new();
     e.index(&[row_est("R-1", "not-built", &[], "null", Some(2)), row_est("R-2", "dropped", &[], DEV_OK, Some(7)), row_bare("R-3", "dropped", &[], DEV_OK)]);
     e.ticket("T-1", "M", &names(r#""R-2""#));
+    cover(&e);
     let want = only_not_built("R-1", 1)
         + "state dropped rows=2 ids=R-2,R-3\nprogress done=0 left=3 percent=0\non-plan done=0 all-done=0 percent=none\nprogress-estimated done=0 left=5 estimate=2 percent=0\n";
     is(&e.status(), 0, &want);
@@ -1200,4 +1204,65 @@ fn stale_notes_refuses_the_three_options_with_its_own_usage() {
         assert_eq!(o.err, format!("{want}\n"), "{opt}");
         assert_eq!(o.code, 2, "{opt}");
     }
+}
+
+// ---- uncovered rows
+
+/// Each row with an empty tickets list gets an id with no ticket file: the row is covered, and no progress number moves.
+fn cover(e: &Env) {
+    let path = e.root.join("index.jsonl");
+    let text = fs::read_to_string(&path).unwrap().replace(r#""tickets":[],"#, r#""tickets":["T-none"],"#);
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn status_lists_an_open_row_that_no_ticket_covers() {
+    let e = Env::new();
+    e.index(&[
+        row_est("R-1", "not-built", &[], "null", Some(3)),
+        row_est("R-2", "in-build", &[], "null", Some(2)),
+        row_est("R-3", "not-built", &[], "null", Some(0)),
+        row_bare("R-4", "built", &[], "null"),
+    ]);
+    e.ticket("T-2", "M", &names(r#""R-2""#));
+    e.ticket("T-4", "S", &names(r#""R-4""#));
+    e.done("T-4");
+    let want = "state not-built rows=2 ids=R-1,R-3\nstate in-build rows=1 ids=R-2\nstate built rows=1 ids=R-4\nstate deviation rows=0 ids=-\nstate later rows=0 ids=-\nstate unknown rows=0 ids=-\n\
+progress done=1 left=3 percent=25\non-plan done=1 all-done=1 percent=100\nuncovered row=R-1 left_estimate=3\nuncovered rows=1\nprogress-estimated done=1 left=8 estimate=5 percent=11\n";
+    is(&e.status(), 0, want);
+    is(&e.check(), 0, "plan check ok rows=4 tickets=2 done=1\n");
+    is(&e.run("status", &["--ticket", "T-2"]), 0, "row=R-2 state=in-build plan_line=3 title=t\n");
+}
+
+#[test]
+fn an_uncovered_row_with_no_estimate_has_both_lines_and_a_listed_ticket_id_covers() {
+    let e = Env::new();
+    e.index(&[row_bare("R-5", "not-built", &[], "null"), row_est("R-6", "in-build", &["T-9"], "null", Some(2))]);
+    let want = "state not-built rows=1 ids=R-5\nstate in-build rows=1 ids=R-6\nstate built rows=0 ids=-\nstate deviation rows=0 ids=-\nstate later rows=0 ids=-\nstate unknown rows=0 ids=-\n\
+progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\nno-estimate row=R-5\nuncovered row=R-5 left_estimate=none\nuncovered rows=1\nprogress-estimated done=0 left=2 estimate=2 percent=none\n";
+    is(&e.status(), 0, want);
+}
+
+#[test]
+fn a_row_that_is_not_open_is_never_uncovered() {
+    let e = Env::new();
+    e.index(&[
+        row_est("R-1", "built", &[], "null", Some(1)),
+        row_est("R-2", "deviation", &[], DEV_OK, Some(1)),
+        row_est("R-3", "later", &[], "null", Some(1)),
+        row_est("R-4", "unknown", &[], "null", Some(1)),
+        row_est("R-5", "dropped", &[], DEV_OK, Some(1)),
+    ]);
+    let want = "state not-built rows=0 ids=-\nstate in-build rows=0 ids=-\nstate built rows=1 ids=R-1\nstate deviation rows=1 ids=R-2\nstate later rows=1 ids=R-3\nstate unknown rows=1 ids=R-4\nstate dropped rows=1 ids=R-5\n\
+progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\nprogress-estimated done=0 left=0 estimate=0 percent=none\n";
+    is(&e.status(), 0, want);
+}
+
+#[test]
+fn uncovered_rows_come_in_index_order() {
+    let e = Env::new();
+    e.index(&[row_est("R-9", "in-build", &[], "null", Some(1)), row_est("R-1", "not-built", &[], "null", Some(9))]);
+    let want = "state not-built rows=1 ids=R-1\nstate in-build rows=1 ids=R-9\nstate built rows=0 ids=-\nstate deviation rows=0 ids=-\nstate later rows=0 ids=-\nstate unknown rows=0 ids=-\n\
+progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\nuncovered row=R-9 left_estimate=1\nuncovered row=R-1 left_estimate=9\nuncovered rows=2\nprogress-estimated done=0 left=10 estimate=10 percent=0\n";
+    is(&e.status(), 0, want);
 }

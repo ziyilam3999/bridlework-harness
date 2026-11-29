@@ -248,6 +248,13 @@ fn open_no_estimate(r: &Row) -> bool {
     matches!(r.state, State::NotBuilt | State::InBuild) && r.left_estimate.is_none()
 }
 
+/// An open row with work left (a missing number is not zero) that no ticket covers: its tickets list is empty and no
+/// ticket file names it in main_plan_ref.
+fn is_uncovered(r: &Row, tickets: &[Ticket]) -> bool {
+    let named = |t: &Ticket| t.main_plan_ref.as_ref().is_some_and(|m| m.contains(&r.id));
+    matches!(r.state, State::NotBuilt | State::InBuild) && r.left_estimate != Some(0) && r.tickets.is_empty() && !tickets.iter().any(named)
+}
+
 /// The inputs of the plan-line comparison, read.
 struct Cmp {
     base_rows: Vec<Row>,
@@ -460,6 +467,15 @@ fn status(inp: &Inputs) -> i32 {
         if matches!(r.state, State::NotBuilt | State::InBuild) {
             estimate += r.left_estimate.unwrap_or(0);
         }
+    }
+    // Printed only when a row is uncovered, so an index without one reads as before.
+    let uncovered: Vec<&Row> = rows.iter().filter(|r| is_uncovered(r, tickets)).collect();
+    for r in &uncovered {
+        let est = r.left_estimate.map_or("none".to_string(), |v| v.to_string());
+        println!("uncovered row={} left_estimate={est}", r.id);
+    }
+    if !uncovered.is_empty() {
+        println!("uncovered rows={}", uncovered.len());
     }
     let left_all = left_pts + estimate;
     let percent = if missing > 0 { "none".to_string() } else { pct(done_pts, done_pts + left_all) };
