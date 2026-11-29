@@ -1,6 +1,10 @@
 //! Process-level tests for `harness ticket plan-gate`. The real binary runs as a child against a temp
-//! folder of records. Each test checks exact stdout, an exact stderr line and the exit code. No test
-//! waits on a clock.
+//! folder of records. A pass or a not-needed run checks the exit code, exact stdout and an empty
+//! stderr. A refusal checks the exit code, an empty stdout and an exact stderr line. A usage error
+//! checks the exit code, an empty stdout and the exact usage line. The other exit 2 cases check the
+//! exit code, an empty stdout and a stderr of one line that starts with `harness: error: ` and holds
+//! neither a slash nor the temp folder's path. Two tests run no binary: the test hash and the doc.
+//! No test waits on a clock.
 #![cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -317,8 +321,10 @@ fn plan_gate_record_and_review_edges() {
     passed("a right line and a blank second line", &c, PLAN_HEX);
 }
 
-/// Exit 2: a usage error prints the usage line; a ticket the strict reader refuses, or an id that is
-/// not a plain file name, prints one `harness: error:` line. Nothing on stdout in either case.
+/// Exit 2: a usage error prints the usage line. A missing ticket file, a ticket the strict reader
+/// refuses, or an id that is not a plain file name, prints `harness: error: ` and a reason on stderr.
+/// The reader's reason can hold ticket content; the cases here each give one line without a slash.
+/// Nothing on stdout.
 #[test]
 fn plan_gate_usage_and_ticket_errors() {
     let c = l_case("pg-l");
@@ -381,7 +387,7 @@ fn plan_gate_usage_and_ticket_errors() {
         assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{id}: stdout {:?}", o.stdout);
         assert_eq!(o.stdout, format!("plan-gate pass size=L plan_sha256={PLAN_HEX}\n"), "{id}");
     }
-    // The dot and the folder of a relative records dir: an absolute dir with a `..` part is a usage error.
+    // An absolute records dir with a `..` part is a usage error.
     usage("a dot-dot part in --plan-records", &[t, "--plan-records", &format!("{}/../rec", c.rec.display())]);
 }
 

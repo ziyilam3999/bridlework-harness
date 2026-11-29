@@ -35,10 +35,11 @@ For a size-L ticket of id `<id>`, two files under `--plan-records`:
 
   The hex is the SHA-256 of the plan file bytes. So a plan edited after its review is refused.
 
-Regular means `symlink_metadata` says a regular file: a symbolic link is not regular, also when it
-points at a regular file. A file named by a hard link is a regular file and is accepted. A review may
-hold more lines after the first. A first line that ends in a carriage return (a CRLF file) is not the
-line above.
+Regular means `symlink_metadata` on the record's own name says a regular file. A symbolic link of that
+name is not regular, also when it points at a regular file. The check is on that name only: a
+symbolic link in the `--plan-records` path is followed (see Not covered). A file named by a hard link
+is a regular file and is accepted. A review may hold more lines after the first. A first line that
+ends in a carriage return (a CRLF file) is not the line above.
 
 The review line is hand-written and names no reviewer. The gate proves that the two files exist and
 agree, not who reviewed (see Not covered).
@@ -70,26 +71,32 @@ harness: plan-gate refused: <token>
 `<token>` is one of:
 
 - `no-plan-record`: `<id>.plan.md` is missing.
-- `plan-record-not-regular`: the plan record is not a regular file (a symbolic link, a folder).
+- `plan-record-not-regular`: three cases give this token. The plan record is not a regular file (a
+  symbolic link, a folder). Or the lookup fails with an error other than not-found (for example
+  `--plan-records` names a plain file). Or the plan record is a regular file that cannot be opened or
+  read (for example a file with no read permission for the user).
 - `plan-record-empty`: the plan record is 0 bytes.
 - `plan-record-too-big`: the plan record is over 1048576 bytes.
 - `no-plan-review-record`: `<id>.plan-review.md` is missing.
-- `plan-review-record-not-regular`: the review record is not a regular file.
+- `plan-review-record-not-regular`: the same three cases for the review record.
 - `plan-review-record-too-big`: the review record is over 1048576 bytes.
 - `review-not-pass`: the review's first line is not the pass form above: another verdict, a lower-case
   `verdict`, a hex in capitals, a hex that is not 64 characters, or an empty review.
 - `review-is-for-another-plan`: the first line is the pass form, but its hex is not the SHA-256 of the
   plan record.
 
-No line holds a path. The first failing check answers, in the order of the list above.
+The refusal line holds no path. The first failing check answers, in the order of the list above.
 
 ## Order of steps
 
-The first failing step gives one stderr line and stops.
+The first failing step stops the verb and prints on stderr.
 
 1. Flag shape (exit 2, the usage line).
 2. The ticket file: missing, not a plain file, over 1 MiB, not a valid ticket, or an id that is not a
-   plain file name (exit 2, `harness: error: <what>`, no path printed).
+   plain file name (exit 2, `harness: error: <what>`). The gate's own `<what>` is one line with no
+   path. A ticket the strict reader refuses gives `<what>` of `the ticket file is refused: ` and then
+   the reader's error text, unchanged. That text can hold ticket content, so also a line break or a
+   path.
 3. Size S or M: stdout `plan-gate not-needed size=<S|M>`, exit 0.
 4. Size L: the plan record, then the review record (exit 1 on a refusal).
 5. Done: stdout `plan-gate pass size=L plan_sha256=<hex>`, exit 0.
@@ -98,8 +105,10 @@ The first failing step gives one stderr line and stops.
 
 - `0`: not needed (size S or M) or pass (size L). One stdout line.
 - `1`: refused. One stderr line, stdout empty.
-- `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`): one stderr line,
-  stdout empty.
+- `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`), with stdout empty.
+  The usage line and the gate's own `<what>` are one stderr line with no path. For a ticket the strict
+  reader refuses, `<what>` holds the reader's error text, which can hold a line break or a path
+  (step 2 above).
 
 ## Not covered
 
@@ -108,3 +117,7 @@ The first failing step gives one stderr line and stops.
 - Who writes the two records, and the content rules of the plan.
 - Intake, the lane claim and the ticket contract: none of them change.
 - The plan record is not UTF-8 checked and its text is not parsed: only its bytes are hashed.
+- A symbolic link in the `--plan-records` path: the check is on the record's own name, and the path to
+  it is followed. A records folder that is a symbolic link passes with a good pair under it.
+- A swap of the record between the lookup and the open: the file is opened by name after the
+  `symlink_metadata` check, so the swap is not caught.

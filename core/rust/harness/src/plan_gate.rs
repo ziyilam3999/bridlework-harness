@@ -3,8 +3,10 @@
 //! names the plan's SHA-256 both sit under `--plan-records`. A size S or M ticket needs no plan. It
 //! writes nothing and reads nothing under `--plan-records` for a small ticket; a caller refuses on a
 //! non-zero exit. It proves that the two files exist and agree, not who reviewed.
-//! Exit codes: 0 not needed or pass (one stdout line); 1 refused (one stderr line, no path); 2 usage or
-//! setup error (one stderr line, no path).
+//! Exit codes: 0 not needed or pass (one stdout line); 1 refused; 2 usage or setup error. The gate's
+//! own refusal and setup lines are one stderr line with no path. A ticket the strict reader refuses
+//! gets the reader's error text after the gate's prefix, unchanged. That text can hold ticket
+//! content, so also a line break or a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -83,10 +85,13 @@ fn read_ticket(file: &str) -> Result<Ticket, String> {
     Ok(ticket)
 }
 
-/// The bytes of one record, read no further than one byte over the cap. A missing path is `missing`;
-/// anything else that is not a regular file is `not_regular`. The lookup does not follow a symbolic
-/// link: a link is not regular here, also when it points at a regular file. A file named by a hard
-/// link is regular.
+/// The bytes of one record, read no further than one byte over the cap. A missing path is `missing`.
+/// `not_regular` covers three cases: the lookup finds something other than a regular file, the lookup
+/// fails with an error other than not-found, or the regular file cannot be opened or read. The lookup
+/// does not follow a symbolic link on the record's own name: a link of that name is not regular, also
+/// when it points at a regular file. A symbolic link in the path to the record is followed. The file
+/// is opened by name after the lookup: a swap in between is not caught. A file named by a hard link
+/// is regular.
 fn read_record(path: &Path, missing: &'static str, not_regular: &'static str) -> Result<Vec<u8>, &'static str> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
