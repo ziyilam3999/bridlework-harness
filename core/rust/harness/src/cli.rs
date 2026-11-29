@@ -648,6 +648,13 @@ fn ticket_cmd(a: &[String]) -> i32 {
     }
 }
 
+/// The `review` arms that are built on Unix only: one stderr line, exit 2.
+#[cfg(not(unix))]
+fn review_platform_fail(verb: &str) -> i32 {
+    eprintln!("harness: error: {verb} is not available on this platform");
+    2
+}
+
 pub fn run(mut args: Vec<String>) -> i32 {
     if args.len() == 1 && args[0] == "--version" {
         println!("{}", crate::version_line());
@@ -745,13 +752,25 @@ pub fn run(mut args: Vec<String>) -> i32 {
         return crate::plan::plan_cmd(&args[1..]);
     }
     if !args.is_empty() && args[0] == "review" {
+        if args.get(1).map(String::as_str) == Some("spot-check") {
+            #[cfg(unix)]
+            return crate::spot_check::spot_check_cmd(&args[2..]);
+            #[cfg(not(unix))]
+            return review_platform_fail("review spot-check");
+        }
+        if args.get(1).map(String::as_str) == Some("spot-check-replay") {
+            #[cfg(unix)]
+            return crate::spot_check::spot_check_replay_cmd(&args[2..]);
+            #[cfg(not(unix))]
+            return review_platform_fail("review spot-check-replay");
+        }
         return crate::review_recall::review_cmd(&args[1..]);
     }
     if !args.is_empty() && args[0] == "build" {
         return crate::build_check::build_check_cmd(&args[1..], testmode);
     }
     if args.len() < 3 || args[0] != "privacy" || (args[1] != "scan" && args[1] != "explain") {
-        eprintln!("usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ... | goal add|list|show|close|check ... | build check --repo-dir <dir> --ref <ref> | review recall <cases-file> --results <dir> | plan fresh --index <absolute-file> | plan check|status ...");
+        eprintln!("usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ... | goal add|list|show|close|check ... | build check --repo-dir <dir> --ref <ref> | review recall <cases-file> --results <dir> | review spot-check|spot-check-replay ... | plan fresh --index <absolute-file> | plan check|status ...");
         return 2;
     }
     let explain_mode = args[1] == "explain";

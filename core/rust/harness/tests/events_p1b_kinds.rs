@@ -1,4 +1,4 @@
-//! The twelve P1b event kinds (P1B-01): round trip and refusal tests, through the library writer and the real binary's
+//! The thirteen P1b event kinds (P1B-01): round trip and refusal tests, through the library writer and the real binary's
 //! `events list` / `events verify`. DISCIPLINE: every line this file builds is built FROM the loader's declared key
 //! list (`Kind::keys()`), never from a key list typed here, so an envelope change (the PRE-B run identity landing in
 //! the one shared declaration) cannot silently pass these tests. The values are synthetic and were never shown to the
@@ -15,7 +15,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 /// A synthetic stamp: fixed, so the appended bytes are deterministic.
 const TS: u64 = 1731000000123;
 
-/// The twelve P1b kinds, derived from the loader's own list (never typed here as a set of names).
+/// The thirteen P1b kinds, derived from the loader's own list (never typed here as a set of names).
 fn p1b_kinds() -> Vec<Kind> {
     Kind::ALL.iter().copied().filter(|k| !k.is_base()).collect()
 }
@@ -110,10 +110,17 @@ fn value_for(kind: Kind, key: &str) -> Field {
         ("question_class", "rule_hit") => "t2_only",
         ("gate_fail", "head_sha") => "aa11bb22cc33dd44ee55ff6600112233445566aa",
         ("gate_fail", "result") => "fail",
+        ("spot_check_draw", "ticket") => "t-95",
+        ("spot_check_draw", "repo") => "r-2",
+        ("spot_check_draw", "size") => "S",
+        ("spot_check_draw", "risk") => "low",
+        ("spot_check_draw", "seed") => "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ("spot_check_draw", "sampled") => "no",
         (_, "steps") => return Field::Num(120),
         (_, "soft_limit") => return Field::Num(100),
         (_, "hard_limit") => return Field::Num(300),
         (_, "manifest_left") => return Field::Num(0),
+        (_, "draw") => return Field::Num(2),
         _ => return Field::Str(format!("value-{key}")),
     };
     Field::Str(v.to_string())
