@@ -690,6 +690,43 @@ fn t4j_follow_ends_at_once_on_a_quiet_finished_seat() {
     num(&r, "max_transcript_age=", 700, 800);
 }
 
+// ------------------------------------------------------------------------------------------------ the launch second
+
+/// One commit after the base with committer time `before` seconds before the launch second, and a passed gate on it. The second
+/// comes from `fx.launch_ms`, not from a new clock read.
+fn commit_by_launch(fx: &Fx, before: u64) {
+    let sec = fx.launch_ms / 1000 - before;
+    fs::write(fx.tree.join("edge.txt"), "w").unwrap();
+    git(&fx.tree, &["add", "-A"], None);
+    git(&fx.tree, &["commit", "-q", "-m", "w"], Some(sec));
+    assert_eq!(git(&fx.tree, &["log", "-1", "--format=%ct", "HEAD"], None), sec.to_string(), "the committer time of the fixture");
+    fx.note(true);
+}
+
+/// The quiet working seat of `quiet`, with the commit of `commit_by_launch`.
+fn quiet_by_launch(p: &Live, before: u64) -> Fx {
+    let fx = Fx::new();
+    commit_by_launch(&fx, before);
+    fx.list(&[fx.entry(SHORT, SID, "working", Some("busy"), &fx.cwd(), Some(p.0.id().to_string()))]);
+    fx.transcript(700);
+    fx.age_tree(800);
+    fx
+}
+
+#[test]
+fn t4k_a_commit_in_the_launch_second_counts_for_a_quiet_working_seat() {
+    let p = live();
+    let fx = quiet_by_launch(&p, 0);
+    is(&fx.run(), 13, &["verdict=finished", "commits_since_launch=1", "gate=pass/yes"]);
+}
+
+#[test]
+fn t4l_a_commit_one_second_before_the_launch_does_not_count_for_a_quiet_working_seat() {
+    let p = live();
+    let fx = quiet_by_launch(&p, 1);
+    is(&fx.run(), 11, &["verdict=stalled", "commits_since_launch=0", "gate=pass/yes"]);
+}
+
 #[test]
 fn t5_stopped_early_no_commit_for_done_and_idle() {
     for state in ["done", "idle"] {
@@ -736,6 +773,24 @@ fn t8_fix_round_commits_before_the_launch_do_not_count() {
     let fx = Fx::new();
     fx.commit_at(2000);
     fx.note(true);
+    fx.list(&[fx.ent("done", Some("idle"))]);
+    fx.transcript(30);
+    is(&fx.run(), 12, &["why=no-commit", "commits_since_launch=0", "gate=pass/yes"]);
+}
+
+#[test]
+fn t8b_a_commit_in_the_launch_second_counts_for_a_done_seat() {
+    let fx = Fx::new();
+    commit_by_launch(&fx, 0);
+    fx.list(&[fx.ent("done", Some("idle"))]);
+    fx.transcript(30);
+    is(&fx.run(), 13, &["verdict=finished", "commits_since_launch=1", "gate=pass/yes"]);
+}
+
+#[test]
+fn t8c_a_commit_one_second_before_the_launch_does_not_count_for_a_done_seat() {
+    let fx = Fx::new();
+    commit_by_launch(&fx, 1);
     fx.list(&[fx.ent("done", Some("idle"))]);
     fx.transcript(30);
     is(&fx.run(), 12, &["why=no-commit", "commits_since_launch=0", "gate=pass/yes"]);
