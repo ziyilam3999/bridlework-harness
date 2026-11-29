@@ -58,6 +58,8 @@ pub(crate) mod open_flags;
 pub mod overlay;
 pub mod permission;
 pub mod path_map;
+#[cfg(unix)]
+pub mod plan_gate;
 pub mod plan;
 pub mod plan_index;
 pub mod plugin;
