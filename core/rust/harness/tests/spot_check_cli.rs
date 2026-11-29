@@ -158,7 +158,8 @@ fn event_matches(rec: &Record, id: &str, size: &str, printed: &(bool, u64, Strin
 
 // A mutant that hashes the id before the seed, samples at another draw, redraws on each call, draws for
 // size L, takes a relative --log, logs a seed other than the one drawn from or checks for an earlier draw
-// outside the lock turns the named test red.
+// outside the lock turns the named test red. One that reads the seed before the look-up turns the unit test
+// an_earlier_draw_is_returned_with_no_seed_read_and_a_new_draw_reads_the_seed red.
 
 // ---------------------------------------------------------------- criterion 1: the replay vectors
 
@@ -334,17 +335,19 @@ fn usage_errors_print_the_usage_line_and_touch_no_log() {
     let f = ticket(&t, "sc-1", "S");
     let fp = f.to_str().unwrap();
     let seed_arg = "a".repeat(64);
-    let rel = "sub/events.jsonl";
+    let abs_log = t.log();
+    let (rel, abs) = ("sub/events.jsonl", abs_log.to_str().unwrap());
+    // Each case holds one usage error. A case whose named cause is not the log path takes an absolute one.
     let bad: [(&str, i32, &[&str]); 9] = [
         ("no args", 1, &[]),
         ("a flag with no value", 1, &["t.json", "--risk", "low", "--log"]),
         ("no ticket file", 1, &["--risk", "low", "--log", "/l"]),
-        ("a risk that is not low or high", 1, &[fp, "--risk", "medium", "--log", rel]),
+        ("a risk that is not low or high", 1, &[fp, "--risk", "medium", "--log", abs]),
         ("a relative log", 1, &[fp, "--risk", "low", "--log", rel]),
-        ("a flag twice", 1, &[fp, "--risk", "low", "--risk", "high", "--log", rel]),
-        ("an unknown seed flag", 1, &[fp, "--risk", "low", "--log", rel, "--seed", &seed_arg]),
-        ("a bad stamp", 1, &[fp, "--risk", "low", "--log", rel, "--ts-ms", "-1"]),
-        ("replay without --ticket", 2, &["--log", rel]),
+        ("a flag twice", 1, &[fp, "--risk", "low", "--risk", "high", "--log", abs]),
+        ("an unknown seed flag", 1, &[fp, "--risk", "low", "--log", abs, "--seed", &seed_arg]),
+        ("a bad stamp", 1, &[fp, "--risk", "low", "--log", abs, "--ts-ms", "-1"]),
+        ("replay without --ticket", 2, &["--log", abs]),
     ];
     for (name, verb, args) in bad {
         let mut a = vec!["review", if verb == 1 { "spot-check" } else { "spot-check-replay" }];
@@ -353,6 +356,7 @@ fn usage_errors_print_the_usage_line_and_touch_no_log() {
         assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{name}");
         assert_eq!(o.stderr, format!("{}\n", if verb == 1 { USAGE } else { REPLAY_USAGE }), "{name}: the usage line");
         assert!(!t.0.join("sub/events.jsonl").exists(), "{name}: no log is created");
+        assert!(!t.log().exists(), "{name}: no log is created");
     }
     // A replay with a relative log is a usage error too.
     let o = run_in(Some(&t.0), &["review", "spot-check-replay", "--log", rel, "--ticket", "sc-1"]);
@@ -468,6 +472,8 @@ fn the_docs_hold_the_usage_lines_the_output_shapes_and_a_valid_event() {
         "spot-check-replay none ticket=<id>",
         "mod 5",
         "/dev/urandom",
+        "## Order of steps",
+        "no seed is read",
         "## Not covered",
         "fresh `--log`",
     ] {

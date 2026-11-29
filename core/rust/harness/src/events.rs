@@ -1073,18 +1073,40 @@ fn append_record_impl(root: &Path, log: &Path, rec: &Record, cap: u64) -> Result
     write_locked(&mut f, line.as_bytes(), true, cap)
 }
 
-/// Append `rec` unless the settled log already holds a record of `kind` whose `key` field is the string `value`: then
-/// nothing is written and that first record comes back as `Ok(Some(..))`. `Ok(None)` means the line was appended. The
-/// whole operation — open, lock, read the settled log through the locked handle, look for the earlier record, write —
-/// runs under the writer's exclusive lock, so two callers racing on one key get one line between them. The line is
-/// encoded first, so a refused record touches no file. The read is bounded by `LOG_READ_CAP` like `read_log`; a corrupt
-/// or torn log is refused and nothing is written. A missing log reads as empty.
-pub fn append_record_once(root: &Path, log: &Path, rec: &Record, kind: Kind, key: &str, value: &str) -> Result<Option<Record>, AppendError> {
-    let line = rec.encode()?;
+/// Append the record `make` builds unless the settled log already holds a record of `kind` whose `key` field is the string
+/// `value`: then nothing is written, `make` does not run, and that first record comes back as `Ok(Some(..))`. `Ok(None)`
+/// means the line was appended. The whole operation — open, lock, read the settled log through the locked handle, look for
+/// the earlier record, `make`, encode, write — runs under the writer's exclusive lock, so two callers racing on one key get
+/// one line between them. `make` runs under that lock after the look-up found nothing, so a caller reads what its record
+/// needs (a seed) only for a line it then writes. A `make` that fails is the caller's own error, with the writer's refusals
+/// converted into it. A corrupt or torn log is refused and nothing is written. A missing log reads as empty, and the open
+/// creates it: a `make` that fails on a new log leaves the empty file.
+pub fn append_record_once<E>(
+    root: &Path,
+    log: &Path,
+    kind: Kind,
+    key: &str,
+    value: &str,
+    make: impl FnOnce() -> Result<Record, E>,
+) -> Result<Option<Record>, E>
+where
+    E: From<AppendError>,
+{
     let mut f = open_locked(root, log, true)?;
+    if let Some(first) = earlier_record(&mut f, kind, key, value)? {
+        return Ok(Some(first));
+    }
+    let line = make()?.encode()?;
+    write_locked(&mut f, line.as_bytes(), true, LOG_READ_CAP)?;
+    Ok(None)
+}
+
+/// Read the settled log through the locked handle and find the first record of `kind` whose `key` field is the string
+/// `value`. The read is bounded by `LOG_READ_CAP` like `read_log`; a corrupt or torn log is refused.
+fn earlier_record(f: &mut File, kind: Kind, key: &str, value: &str) -> Result<Option<Record>, AppendError> {
     let io = |e: std::io::Error| AppendError::Io(e.kind().to_string());
     let mut bytes = Vec::new();
-    (&mut f).take(LOG_READ_CAP + 1).read_to_end(&mut bytes).map_err(io)?;
+    (&mut *f).take(LOG_READ_CAP + 1).read_to_end(&mut bytes).map_err(io)?;
     if bytes.len() as u64 > LOG_READ_CAP {
         return Err(AppendError::OverCap(LOG_READ_CAP));
     }
@@ -1096,11 +1118,7 @@ pub fn append_record_once(root: &Path, log: &Path, rec: &Record, kind: Kind, key
         return Err(AppendError::TornTail);
     }
     let earlier = read.events.iter().find(|e| e.kind == kind && matches!(e.field(key), Some(Field::Str(s)) if s == value));
-    if let Some(first) = earlier {
-        return Ok(Some(first.clone()));
-    }
-    write_locked(&mut f, line.as_bytes(), true, LOG_READ_CAP)?;
-    Ok(None)
+    Ok(earlier.cloned())
 }
 
 /// Open the checked path for appending, creating it only when `create`, then re-bind the path check to the OPENED
@@ -2222,24 +2240,50 @@ mod tests {
         .unwrap()
     }
 
+    /// `append_record_once` for a `check_in` record of `ticket`, with the writer's own error type.
+    fn once(t: &Tmp, rec: Record, ticket: &str) -> Result<Option<Record>, AppendError> {
+        append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", ticket, || Ok(rec))
+    }
+
     #[test]
     fn once_writes_the_first_record_and_hands_back_the_earlier_one_for_the_same_key() {
         let t = Tmp::new();
-        assert_eq!(append_record_once(&t.0, &t.log(), &check_in("t-1", 1), Kind::CheckIn, "ticket", "t-1").unwrap(), None);
+        assert_eq!(once(&t, check_in("t-1", 1), "t-1").unwrap(), None);
         let bytes = fs::read(t.log()).unwrap();
         assert_eq!(bytes, check_in("t-1", 1).encode().unwrap().as_bytes(), "a missing log reads as empty, so the line is written");
         // The same key again: nothing written, and the FIRST record comes back.
-        let held = append_record_once(&t.0, &t.log(), &check_in("t-1", 2), Kind::CheckIn, "ticket", "t-1").unwrap().unwrap();
+        let held = once(&t, check_in("t-1", 2), "t-1").unwrap().unwrap();
         assert_eq!(held, check_in("t-1", 1));
         assert_eq!(fs::read(t.log()).unwrap(), bytes, "byte-identical");
         // Another key is another line.
-        assert_eq!(append_record_once(&t.0, &t.log(), &check_in("t-2", 3), Kind::CheckIn, "ticket", "t-2").unwrap(), None);
+        assert_eq!(once(&t, check_in("t-2", 3), "t-2").unwrap(), None);
         assert_eq!(read_log(&t.log()).unwrap().events.len(), 2);
-        // Twin: a record that does not encode is refused and touches no file.
+        // Twin: a record that does not encode is refused and writes no line.
         let mut bad = check_in("t-3", 4);
         bad.payload.clear();
-        assert!(matches!(append_record_once(&t.0, &t.log(), &bad, Kind::CheckIn, "ticket", "t-3"), Err(AppendError::Invalid(_))));
+        assert!(matches!(once(&t, bad, "t-3"), Err(AppendError::Invalid(_))));
         assert_eq!(read_log(&t.log()).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn once_builds_the_record_only_after_the_look_up_found_none() {
+        let t = Tmp::new();
+        let built = std::cell::Cell::new(0usize);
+        let make = |steps: u64| {
+            built.set(built.get() + 1);
+            Ok::<_, AppendError>(check_in("t-1", steps))
+        };
+        assert_eq!(append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", "t-1", || make(1)).unwrap(), None);
+        assert_eq!(built.get(), 1, "no earlier record: the record is built and written");
+        assert_eq!(append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", "t-1", || make(2)).unwrap(), Some(check_in("t-1", 1)));
+        assert_eq!(built.get(), 1, "an earlier record: none is built");
+        // A `make` that fails on a new log writes no line, and the open has left the empty log there.
+        let t = Tmp::new();
+        let mut bad = check_in("t-3", 4);
+        bad.payload.clear();
+        assert!(matches!(once(&t, bad, "t-3"), Err(AppendError::Invalid(_))));
+        assert_eq!(fs::read(t.log()).unwrap(), b"", "the empty log the open created");
+        assert_eq!(read_log(&t.log()).unwrap().events.len(), 0);
     }
 
     #[test]
@@ -2247,11 +2291,11 @@ mod tests {
         let g = check_in("t-1", 1).encode().unwrap();
         let t = Tmp::new();
         fs::write(t.log(), format!("garbage\n{g}")).unwrap();
-        assert!(matches!(append_record_once(&t.0, &t.log(), &check_in("t-2", 1), Kind::CheckIn, "ticket", "t-2"), Err(AppendError::Invalid(_))), "a corrupt log");
+        assert!(matches!(once(&t, check_in("t-2", 1), "t-2"), Err(AppendError::Invalid(_))), "a corrupt log");
         assert_eq!(fs::read(t.log()).unwrap(), format!("garbage\n{g}").as_bytes());
         let t = Tmp::new();
         fs::write(t.log(), &g[..g.len() - 1]).unwrap();
-        assert_eq!(append_record_once(&t.0, &t.log(), &check_in("t-2", 1), Kind::CheckIn, "ticket", "t-2").unwrap_err(), AppendError::TornTail);
+        assert_eq!(once(&t, check_in("t-2", 1), "t-2").unwrap_err(), AppendError::TornTail);
         assert_eq!(fs::read(t.log()).unwrap(), &g.as_bytes()[..g.len() - 1]);
     }
 
@@ -2260,12 +2304,17 @@ mod tests {
     fn once_eight_threads_one_key_leave_one_line() {
         let t = Tmp::new();
         let barrier = Arc::new(std::sync::Barrier::new(8));
+        let built = Arc::new(AtomicUsize::new(0));
         let handles: Vec<_> = (0..8)
             .map(|i| {
-                let (root, log, b) = (t.0.clone(), t.log(), barrier.clone());
+                let (root, log, b, built) = (t.0.clone(), t.log(), barrier.clone(), Arc::clone(&built));
                 std::thread::spawn(move || {
                     b.wait();
-                    append_record_once(&root, &log, &check_in("t-1", i as u64), Kind::CheckIn, "ticket", "t-1").unwrap()
+                    append_record_once(&root, &log, Kind::CheckIn, "ticket", "t-1", || {
+                        built.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, AppendError>(check_in("t-1", i as u64))
+                    })
+                    .unwrap()
                 })
             })
             .collect();
@@ -2276,6 +2325,7 @@ mod tests {
             }
         }
         assert_eq!(written, 1, "one line between the eight");
+        assert_eq!(built.load(Ordering::SeqCst), 1, "one record built between the eight");
         let r = read_log(&t.log()).unwrap();
         assert!(r.is_clean());
         assert_eq!(r.events.len(), 1);

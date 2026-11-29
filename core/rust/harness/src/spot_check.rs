@@ -1,18 +1,20 @@
 //! `harness review spot-check` and `harness review spot-check-replay` (std only, Unix; `docs/spot-check.md` is
 //! the contract). The spot-check is a 1-in-5 draw over the tickets of size S or M whose risk class is `low`. One
-//! call draws once for one ticket on one event log: it takes 32 fresh bytes from the OS random source, computes
-//! the draw from the seed and the ticket id, and appends one `spot_check_draw` event that carries the seed itself.
-//! The event is written after the draw is made, and the look-up of an earlier draw and the append run under one
-//! lock, so a ticket gets one draw per log. No flag, file or environment name sets the seed.
+//! call draws once for one ticket on one event log: under the writer's lock it looks for the ticket's earlier draw
+//! and, when the log holds none, takes 32 fresh bytes from the OS random source, computes the draw from the seed
+//! and the ticket id, and appends one `spot_check_draw` event that carries the seed itself. The event is written
+//! after the draw is made, and the look-up and the append share one lock, so a ticket gets one draw per log. No
+//! flag, file or environment name sets the seed.
 //! `spot-check-replay` reads the first event of a ticket and derives the draw again from its seed.
 //! The risk class is the caller's input (`harness ticket risk` prints it). The verbs decide no review and mark
 //! nothing Done: a caller uses the printed line.
 //! Exit codes: 0 a line is printed (draw, replay ok, or not eligible); 1 replay mismatch or no draw to replay;
 //! 2 usage, a bad ticket, an unreadable seed source or a bad log (one stderr line, no path, nothing appended).
 
-use crate::events::{self, Field, Kind, Record};
+use crate::events::{self, AppendError, Field, Kind, Record};
 use crate::launcher::sha256_hex;
 use crate::ticket::Ticket;
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -204,13 +206,28 @@ fn parse_replay_args(a: &[String]) -> Option<(PathBuf, String)> {
     Some((PathBuf::from(log?), ticket?.to_string()))
 }
 
-/// The logged draw, sampled and seed hex of a `spot_check_draw` record. A record the reader accepted holds all
-/// three in their declared shapes; anything else is a refusal.
+/// Why a draw stopped before a line was printed: a refusal of the events writer or of the seed source. The text is
+/// the stderr line after `harness: error: `.
+#[derive(Debug)]
+struct Refused(String);
+
+impl From<AppendError> for Refused {
+    fn from(e: AppendError) -> Self {
+        Refused(e.to_string())
+    }
+}
+
+/// The draw, sampled and seed hex of a `spot_check_draw` record, built or read. A record that passed the kind's
+/// shapes holds all three; anything else is a refusal.
 fn logged(rec: &Record) -> Option<(u64, bool, &str)> {
     match (rec.field("draw"), rec.field("sampled"), rec.field("seed")) {
         (Some(Field::Num(d)), Some(Field::Str(s)), Some(Field::Str(seed))) if s == "yes" || s == "no" => Some((*d, s == "yes", seed.as_str())),
         _ => None,
     }
+}
+
+fn owned(line: Option<(u64, bool, &str)>) -> Option<(u64, bool, String)> {
+    line.map(|(d, s, seed)| (d, s, seed.to_string()))
 }
 
 /// The first `spot_check_draw` record of a ticket in a clean read.
@@ -249,38 +266,55 @@ pub fn spot_check_cmd(a: &[String]) -> i32 {
     if std::fs::symlink_metadata(&args.log).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return fail("--log is a symbolic link");
     }
-    let seed = match fresh_seed() {
-        Ok(s) => s,
-        Err(m) => return fail(&m),
-    };
-    let d = draw(&seed, id);
-    let rec = match Record::build(
-        Kind::SpotCheckDraw,
-        args.ts_ms.unwrap_or_else(now_ms),
-        &[
-            ("ticket", Field::Str(id.to_string())),
-            ("repo", Field::Str(ticket.repo_id.as_str().to_string())),
-            ("size", Field::Str(size.to_string())),
-            ("risk", Field::Str(args.risk.as_str().to_string())),
-            ("seed", Field::Str(seed_hex(&seed))),
-            ("draw", Field::Num(d)),
-            ("sampled", Field::Str(yes_no(sampled(d)).to_string())),
-        ],
-    ) {
-        Ok(r) => r,
-        Err(e) => return fail(&e),
-    };
     let root = PathBuf::from(args.log.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("/")));
-    let outcome = events::append_record_once(&root, &args.log, &rec, Kind::SpotCheckDraw, "ticket", id);
-    match outcome {
-        Ok(None) => print_draw(d, sampled(d), &seed_hex(&seed)),
-        Ok(Some(first)) => match logged(&first) {
-            Some((d, s, seed)) => print_draw(d, s, seed),
-            None => return fail("the logged draw cannot be read"),
-        },
-        Err(e) => return fail(&e.to_string()),
+    match draw_once(&root, &args.log, &ticket, args.risk, args.ts_ms, fresh_seed) {
+        Ok((d, is_sampled, seed)) => {
+            print_draw(d, is_sampled, &seed);
+            0
+        }
+        Err(m) => fail(&m.0),
     }
-    0
+}
+
+/// One eligible ticket's draw on one log: its earlier draw, or a new one appended. The look-up, the seed read and
+/// the append run under the writer's lock, and the seed source is read only when the log holds no draw for the
+/// ticket. The result is the `draw`, `sampled` and seed hex of the line to print.
+fn draw_once(
+    root: &Path,
+    log: &Path,
+    ticket: &Ticket,
+    risk: Class,
+    ts_ms: Option<u64>,
+    seed_source: impl FnOnce() -> Result<[u8; SEED_BYTES], String>,
+) -> Result<(u64, bool, String), Refused> {
+    let (id, size) = (ticket.id.as_str(), ticket.size.as_str());
+    // What the new record holds, for the line printed after it was written.
+    let mine = Cell::new(None);
+    let earlier = events::append_record_once(root, log, Kind::SpotCheckDraw, "ticket", id, || {
+        let seed = seed_source().map_err(Refused)?;
+        let d = draw(&seed, id);
+        let rec = Record::build(
+            Kind::SpotCheckDraw,
+            ts_ms.unwrap_or_else(now_ms),
+            &[
+                ("ticket", Field::Str(id.to_string())),
+                ("repo", Field::Str(ticket.repo_id.as_str().to_string())),
+                ("size", Field::Str(size.to_string())),
+                ("risk", Field::Str(risk.as_str().to_string())),
+                ("seed", Field::Str(seed_hex(&seed))),
+                ("draw", Field::Num(d)),
+                ("sampled", Field::Str(yes_no(sampled(d)).to_string())),
+            ],
+        )
+        .map_err(Refused)?;
+        mine.set(owned(logged(&rec)));
+        Ok::<_, Refused>(rec)
+    })?;
+    match earlier {
+        Some(first) => owned(logged(&first)),
+        None => mine.take(),
+    }
+    .ok_or_else(|| Refused("the logged draw cannot be read".to_string()))
 }
 
 /// `harness review spot-check-replay --log <absolute-file> --ticket <id>`: derives the draw again from the seed of
@@ -323,12 +357,38 @@ pub fn spot_check_replay_cmd(a: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The replay seed of the tests: the bytes 0x00 to 0x1f.
     const SEED_HEX_TEXT: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
     fn seed() -> [u8; SEED_BYTES] {
         seed_from_hex(SEED_HEX_TEXT).unwrap()
+    }
+
+    /// A scratch folder outside the repo, removed on drop.
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new() -> Tmp {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!("spot-check-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p.canonicalize().unwrap())
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A size `S` ticket `id`, through the strict reader.
+    fn ticket(id: &str) -> Ticket {
+        let text = format!("{{\"id\":\"{id}\",\"repo_id\":\"r-1\",\"title\":\"A title\",\"group\":\"grp\",\"size\":\"S\",\"objective\":\"An objective\",\"acceptance_criteria\":[\"one\"],\"dependencies\":[],\"risk\":\"normal\",\"owner_role\":\"execution_verification\",\"evidence_links\":[]}}");
+        Ticket::parse_bytes(text.as_bytes()).unwrap()
     }
 
     #[test]
@@ -380,6 +440,43 @@ mod tests {
         assert_eq!(seed_from_hex(&SEED_HEX_TEXT[..63]), None, "63 hex");
         assert_eq!(seed_from_hex(&SEED_HEX_TEXT.to_uppercase()), None, "uppercase");
         assert_eq!(seed_from_hex(&format!("{}0", SEED_HEX_TEXT)), None, "65 hex");
+    }
+
+    /// The step order: the look-up comes first, so the seed source is read only for a ticket the log has not drawn.
+    #[test]
+    fn an_earlier_draw_is_returned_with_no_seed_read_and_a_new_draw_reads_the_seed() {
+        let t = Tmp::new();
+        let log = t.0.join("events.jsonl");
+        let sc1 = ticket("sc-1");
+        let unreadable = || Err::<[u8; SEED_BYTES], String>("the OS random source cannot be read".to_string());
+        // The source can be read: one read, and the line holds its seed and the stamp flag.
+        let reads = Cell::new(0usize);
+        let first = draw_once(&t.0, &log, &sc1, Class::Low, Some(7), || {
+            reads.set(reads.get() + 1);
+            Ok(seed())
+        })
+        .unwrap();
+        let d = draw(&seed(), "sc-1");
+        assert_eq!(first, (d, sampled(d), SEED_HEX_TEXT.to_string()));
+        assert_eq!(reads.get(), 1, "one read for the new draw");
+        let read = events::read_log(&log).unwrap();
+        assert_eq!(read.events.len(), 1, "one line for the new draw");
+        assert_eq!((read.events[0].ts_ms, read.events[0].field("seed")), (7, Some(&Field::Str(SEED_HEX_TEXT.to_string()))));
+        let bytes = std::fs::read(&log).unwrap();
+        // The ticket is drawn: the first line comes back, and an unreadable source is not read.
+        let again = draw_once(&t.0, &log, &sc1, Class::Low, Some(9), unreadable).unwrap();
+        assert_eq!(again, first, "the first draw is printed again");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes, "nothing is appended");
+        // Twin: a ticket with no draw needs a seed, so the unreadable source refuses the call and no line is written.
+        let sc2 = ticket("sc-2");
+        let refused = draw_once(&t.0, &log, &sc2, Class::Low, Some(9), unreadable).unwrap_err();
+        assert_eq!(refused.0, "the OS random source cannot be read");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes, "nothing is appended on a refusal");
+        // The same on a log that did not exist: the open created an empty log, with no line in it.
+        let fresh = t.0.join("fresh.jsonl");
+        let refused = draw_once(&t.0, &fresh, &sc2, Class::Low, Some(9), unreadable).unwrap_err();
+        assert_eq!(refused.0, "the OS random source cannot be read");
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"", "the empty log the open created");
     }
 
     #[test]

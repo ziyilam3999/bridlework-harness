@@ -1,9 +1,10 @@
 # harness review spot-check
 
 Draws the 1-in-5 review spot-check for one ticket. The pool is the tickets of size `S` or `M` whose risk class
-is `low` (`harness ticket risk` prints the class, `docs/risk.md`). One call takes a fresh seed from the OS random
-source, computes the draw from the seed and the ticket id, and appends one `spot_check_draw` event to the log
-(`docs/event-log.md`). The event carries the seed itself, so the draw can be derived again.
+is `low` (`harness ticket risk` prints the class, `docs/risk.md`). One call looks for the ticket's draw on the log
+first. When the log holds none, it takes a fresh seed from the OS random source, computes the draw from the seed
+and the ticket id, and appends one `spot_check_draw` event to the log (`docs/event-log.md`). The event carries the
+seed itself, so the draw can be derived again.
 
 The builder cannot see or set the seed before the draw: no flag, file or environment name feeds it. The seed is
 logged after the draw is made, so anyone with the log can replay the draw and get the same result. A ticket gets
@@ -31,7 +32,7 @@ not a whole number.
 
 ## The draw rule
 
-1. The seed is 32 bytes read from `/dev/urandom` in one exact read. A short read or a read error is a refusal
+1. The seed is 32 bytes read from `/dev/urandom` with `read_exact`. A short read or a read error is a refusal
    (exit 2): no seed, no draw, no event.
 2. `d` is the first 16 hex characters of `sha256(seed bytes, one LF byte, the ticket id bytes)`, read as a whole
    number.
@@ -56,15 +57,30 @@ and no event is written for it.
 
 ## One draw per ticket per log
 
-The event log is the record of which tickets were drawn. Before a draw is written, the settled log is read for a
-`spot_check_draw` event of the same ticket id, under the same exclusive lock as the append:
+The event log is the record of which tickets were drawn. The settled log is read for a `spot_check_draw` event of
+the same ticket id under the same exclusive lock as the append, before a seed is read:
 
-- the log holds none: the new draw is appended;
+- the log holds none: the seed is read and the new draw is appended;
 - the log holds one: nothing is appended, and that first event's `draw`, `sampled` and `seed` are printed.
 
 The key is the ticket id alone, so ticket ids are global on one log. Processes that draw at the same time for one
 ticket on one log get one event between them, and each prints it. A missing log counts as empty and is created by
 the first draw.
+
+## Order of steps
+
+1. The flags are checked against the usage line, then the ticket file is read and its `id` and `repo_id` checked
+   as event tokens.
+2. A ticket that is not eligible prints its line and exits 0. The log is not read and not created.
+3. The log is opened for appending, created when missing, and locked. A link on its name or a torn tail is a refusal.
+4. The settled log is read under the lock. A corrupt line is a refusal. The read looks for a `spot_check_draw`
+   event of the ticket id. The log holds one: its `draw`, `sampled` and `seed` are printed, nothing is appended,
+   and no seed is read.
+5. The log holds none: the seed is read, the draw is computed and the event is appended, under the same lock.
+
+The seed is read only at step 5, so a call for a ticket already drawn prints the first line even when the seed
+source cannot be read. Step 3 comes before step 5: on a log that did not exist, a refused step 5 leaves an empty log
+behind, with no line in it.
 
 ## Output
 
@@ -79,7 +95,8 @@ spot-check not-eligible size=<s> risk=<r>
 
 ## The event
 
-One line per draw, written through the events record writer with the log's parent folder as root:
+One line per draw, written through `append_record_once` (`core/rust/harness/src/events.rs`) with the log's parent
+folder as root:
 
 ```
 {"v":2,"kind":"spot_check_draw","ts_ms":1731000000123,"ticket":"sc-14","repo":"my-repo","size":"S","risk":"low","seed":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","draw":0,"sampled":"yes"}
@@ -117,15 +134,16 @@ The event of the example above replays to `spot-check-replay ok ticket=sc-14 dra
 
 `--ticket` must be an event token and `--log` absolute with no `..` part. A log that is missing, torn (a last line
 with no newline), corrupt (a line that is not a valid event: an unknown kind, a `seed` that is not 64 lowercase hex
-characters, a key missing or extra) is exit 2, and so is a log reached through a symbolic link.
+characters, a key missing or extra) is exit 2. A log whose own name is a symbolic link is refused too (a linked
+parent folder is followed).
 
 ## Exit codes
 
 - `0`: a line is printed: the draw, `not-eligible`, or a replay `ok`.
 - `1`: a replay `mismatch` or `none` (the replay verb only).
 - `2`: a usage error (the usage line) or a refusal (`harness: error: <what>`, one stderr line, no path): a bad
-  ticket file, an id or repo id that is not an event token, a `--log` that is a symbolic link, an unreadable seed
-  source, or a bad log for the draw verb too (torn, corrupt, a malformed `spot_check_draw` line). Stdout is empty
+  ticket file, an id or repo id that is not an event token, a `--log` whose own name is a symbolic link, an unreadable
+  seed source, or a bad log for the draw verb too (torn, corrupt, a malformed `spot_check_draw` line). Stdout is empty
   and nothing is appended.
 
 ## Not covered
@@ -139,4 +157,4 @@ characters, a key missing or extra) is exit 2, and so is a log reached through a
 - Computing the risk class: `--risk` is an input, and a wrong `low` makes a high-risk ticket eligible.
 - Whether the tickets of a log are the tickets that should be there.
 
-A `low` draw is one input to a review decision, not the decision.
+A draw is one input to a review decision, not the decision.
