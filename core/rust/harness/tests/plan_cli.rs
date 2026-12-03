@@ -1266,3 +1266,125 @@ fn uncovered_rows_come_in_index_order() {
 progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\nuncovered row=R-9 left_estimate=1\nuncovered row=R-1 left_estimate=9\nuncovered rows=2\nprogress-estimated done=0 left=10 estimate=10 percent=0\n";
     is(&e.status(), 0, want);
 }
+
+// ---- PR pointers (an element of a tickets list that is not a ticket id)
+
+const PR: &str = "pr:ziyilam3999/bridlework-harness#216";
+
+#[test]
+fn a_built_row_listing_only_a_pr_pointer_is_green() {
+    let e = Env::new();
+    e.index(&[row_bare("R-1", "built", &[PR], "null")]);
+    is(&e.check(), 0, "plan check ok rows=1 tickets=0 done=0\n");
+    // The same row with an empty tickets list and no deviation is red as before.
+    e.index(&[r("R-1", "built")]);
+    is(&e.check(), 1, "red built-no-done-ticket R-1\nplan check red findings=1\n");
+    // Beside a ticket id with no ticket file: the pointer is the done link, and the id gives no finding of its own.
+    e.index(&[row_bare("R-1", "built", &["T-1", PR], "null")]);
+    is(&e.check(), 0, "plan check ok rows=1 tickets=0 done=0\n");
+    // With the three plan-line inputs.
+    let same = join(&f_lines());
+    let e = f_env(&same, &same, &[("R-1", 2)], &[("R-1", 2)]);
+    e.index(&[row_bare("R-1", "built", &[PR], "null")]);
+    is(&run3(&e), 0, "plan check ok rows=1 tickets=0 done=0 compared=0\n");
+}
+
+#[test]
+fn a_pointer_in_a_row_that_is_not_built_changes_no_finding() {
+    let e = Env::new();
+    // not-built: open, needs an estimate as before, and is covered by the pointer.
+    e.index(&[row_bare("R-1", "not-built", &[PR], "null")]);
+    is(&e.check(), 1, "red open-row-no-estimate R-1\nplan check red findings=1\n");
+    e.index(&[row_bare("R-1", "deviation", &[PR], "null")]);
+    is(&e.check(), 1, "red deviation-no-reason R-1\nred deviation-no-decided-by R-1\nred deviation-no-date R-1\nplan check red findings=3\n");
+}
+
+#[test]
+fn status_on_a_row_listing_only_a_pointer_reads_like_a_covered_row() {
+    let mid = "progress done=0 left=0 percent=none\non-plan done=0 all-done=0 percent=none\n";
+    let tail = "progress-estimated done=0 left=3 estimate=3 percent=0\n";
+    // With the pointer: exit 0, not uncovered, no points.
+    let e = Env::new();
+    e.index(&[row_est("R-1", "not-built", &[PR], "null", Some(3))]);
+    is(&e.status(), 0, &(only_not_built("R-1", 1) + mid + tail));
+    // The same index with a plain listed ticket id and no ticket file: the same lines.
+    let e = Env::new();
+    e.index(&[row_est("R-1", "not-built", &["T-none"], "null", Some(3))]);
+    is(&e.status(), 0, &(only_not_built("R-1", 1) + mid + tail));
+    // With the pointer removed the row is uncovered; that line is the only difference.
+    let e = Env::new();
+    e.index(&[row_est("R-1", "not-built", &[], "null", Some(3))]);
+    is(&e.status(), 0, &(only_not_built("R-1", 1) + mid + "uncovered row=R-1 left_estimate=3\nuncovered rows=1\n" + tail));
+}
+
+#[test]
+fn a_pointer_adds_no_points_beside_tickets() {
+    let e = Env::new();
+    e.index(&[row_est("R-1", "in-build", &["T-1", PR], "null", Some(0)), row_bare("R-2", "built", &[PR, "T-1"], "null")]);
+    e.ticket("T-1", "M", "");
+    e.done("T-1");
+    let want = "state not-built rows=0 ids=-\nstate in-build rows=1 ids=R-1\nstate built rows=1 ids=R-2\nstate deviation rows=0 ids=-\nstate later rows=0 ids=-\nstate unknown rows=0 ids=-\n\
+progress done=3 left=0 percent=100\non-plan done=3 all-done=3 percent=100\nprogress-estimated done=3 left=0 estimate=0 percent=100\n";
+    is(&e.status(), 0, want);
+    is(&e.check(), 0, "plan check ok rows=2 tickets=1 done=1\n");
+    // A ticket never links through a pointer: a done ticket named by nothing but the pointer would be red.
+    e.index(&[row_bare("R-2", "built", &[PR], "null")]);
+    is(&e.check(), 1, "red done-ticket-no-row T-1\nplan check red findings=1\n");
+}
+
+#[test]
+fn a_tickets_element_outside_both_forms_exits_2() {
+    let long = "o".repeat(101);
+    let bad = [
+        "pr:owner/repo",
+        "pr:owner#5",
+        "pr:owner/repo#0",
+        "pr:owner/repo#012",
+        "pr:owner/repo#1234567890",
+        "pr:own er/repo#5",
+        "pr:/repo#5",
+        "PR:owner/repo#5",
+        "pr:owner/repo#5 ",
+        "pr:owner/re/po#5",
+        "pr:owner/repo#5#6",
+        "pr:owner/repo#+5",
+        &format!("pr:{long}/repo#5"),
+        &format!("pr:owner/{long}#5"),
+        "pr:owner/repo",
+        "pr:",
+        "x:y#1",
+        "pr owner/repo#5",
+        "a b",
+    ];
+    for el in bad {
+        // The refusal names the line of the row and the field, never the element.
+        let e = Env::new();
+        e.index(&[r("R-0", "built"), row("R-1", "built", &[el], "null")]);
+        both(&e, "harness: error: plan index: line 2: field `tickets`: wrong type or value");
+        // After a good element and a good pointer, in a row of each state.
+        for st in ["built", "in-build", "not-built", "later", "dropped"] {
+            let e = Env::new();
+            e.index(&[row("R-1", st, &["T-1", PR, el], DEV_OK)]);
+            both(&e, "harness: error: plan index: line 1: field `tickets`: wrong type or value");
+        }
+    }
+}
+
+#[test]
+fn a_pointer_is_refused_as_a_row_id_and_in_a_ticket() {
+    // Row id: the id rule, field `id`.
+    let e = Env::new();
+    e.index(&[r("R-0", "built"), r("pr:a/b#1", "built")]);
+    both(&e, "harness: error: plan index: line 2: field `id`: wrong type or value");
+    // A ticket's main_plan_ref: the ticket does not parse.
+    let e = Env::new();
+    e.index(&[r("R-1", "built")]);
+    e.ticket("T-1", "S", &names(r#""pr:a/b#1""#));
+    both(&e, "harness: error: ticket T-1: does not parse");
+    // A pointer next to a good element, and a --ticket value: refused as at base.
+    let e = Env::new();
+    e.index(&[r("R-1", "built")]);
+    e.ticket("T-1", "S", &names(r#""R-1","pr:a/b#1""#));
+    both(&e, "harness: error: ticket T-1: does not parse");
+    refused(&e.run("check", &["--ticket", PR]), USAGE);
+}

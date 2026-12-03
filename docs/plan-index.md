@@ -14,7 +14,7 @@ One JSON object per line, with these 8 required keys and one optional key `left_
 | `title` | non-empty string |
 | `plan_line` | JSON integer from 0 to 2^64-1, written with digits only |
 | `state` | one of `not-built`, `in-build`, `built`, `deviation`, `later`, `dropped`, `unknown` (exact letter case) |
-| `tickets` | array of strings with the id character rule, may be empty |
+| `tickets` | array of strings, may be empty: each element follows the id character rule, or is a PR pointer `pr:<owner>/<repo>#<n>` (the one other form, see below) |
 | `deviation` | `null`, or an object whose keys are among `reason`, `decided_by`, `date`, `source`, each once and each a string |
 | `trigger` | `null` or a string |
 | `code` | array of strings |
@@ -26,6 +26,22 @@ A `left_estimate` that is a string, a decimal, negative, `-0`, written with an e
 
 `unknown` means no source shows the state yet. `null` is told apart from a number, `true`, `false`, an array and an object: a `deviation` of `1.5`, `true` or `[]` is a wrong type, not `null`.
 
+### PR pointer
+
+An element of a `tickets` list has one other form: a PR pointer, `pr:<owner>/<repo>#<n>`, in exact letter case (lower-case `pr:`).
+
+- `<owner>` and `<repo>`: the GitHub name characters, 1 to 100 bytes each of ASCII letters, digits, `.`, `_` or `-`.
+- `<n>`: the PR number, 1 to 9 digits, no leading zero.
+- Example: `pr:owner/repo#216`.
+
+A pointer stands for a pull request that built the row without a ticket file, so that a row done that way can read `built`. The id character rule alone cannot point at it, and a row with no ticket file can show done in no other way.
+
+- The reader takes a pointer only as an element of `tickets`. Everywhere else the id character rule holds and refuses a pointer: a row `id`, a `main_plan_ref` element of a ticket, the `--ticket` value and the ticket and done record file names.
+- A `tickets` element that starts with `pr:` and is not of this exact form is refused like any other element outside the rules, as `line <n>: field `tickets`: wrong type or value`: a missing `#`, a missing or doubled `/`, an empty owner or repo, an owner or repo over 100 bytes, a number that is 0, has a leading zero, has 10 digits or a sign, a blank, or an upper-case `PR:`.
+- **No network call is made.** The engine takes the pointer as the proof the plan writer recorded and does not read whether the PR exists or is merged; whether the PR is merged is the reviewer's check of the data PR that adds the pointer.
+- In `plan check` a pointer counts as one done link of its row: a `built` row that lists one is not `built-no-done-ticket`. In `plan status` a row that lists one is not `uncovered`; a pointer has no size, so it adds no points to the `progress`, `on-plan` and `progress-estimated` lines. In `plan stale-notes` a pointer counts as a done element of an in-build row.
+- An engine binary older than this change refuses an index with a pointer (exit 2), so a pointer is added to a row only after the `bw` engine binary is rebuilt.
+
 ## Read rules and refusals
 
 - At most 1 MiB + 1 bytes are read; a larger file is refused without being read to its end.
@@ -34,7 +50,7 @@ A `left_estimate` that is a string, a decimal, negative, `-0`, written with an e
 - An empty or blanks-only line is refused (a lone newline is one).
 - A line must be one JSON object with nothing after it.
 - Refused in any object: a repeated key, a lone surrogate escape, a raw control byte or NUL in a string, a byte order mark, a trailing comma, nesting deeper than 32.
-- Refused: a missing required key, an unknown key (any key outside the nine), a wrong type, an `id` outside the character rule, a `state` outside the seven.
+- Refused: a missing required key, an unknown key (any key outside the nine), a wrong type, an `id` outside the character rule, a `tickets` element outside the id character rule and the PR pointer form, a `state` outside the seven.
 - Refused for the file: missing, a folder or not readable; over 1 MiB; not UTF-8; zero rows.
 - A function lists the ids that appear on more than one row. Intake refuses an index with one.
 
@@ -98,7 +114,7 @@ One stdout line per finding, `red <class> <id>`, then the last line `plan check 
 | `unknown-state <row id>` | state `unknown` (fail closed: unknown is not a pass) |
 | `open-row-no-estimate <row id>` | state `not-built` or `in-build` and no `left_estimate` key (fail closed: a missing number is not zero; `0` passes); whole-index mode only, named after the other findings of the same row except `plan-line-stale`, which comes after it, once per sighting |
 | `plan-line-stale <row id>` | three-input form only: the line at the row's `plan_line` differs between the base and head plan files in its first 40 characters, or is missing in either file |
-| `built-no-done-ticket <row id>` | state `built` and no linked ticket has a done record (a listed ticket with no ticket file does not count) |
+| `built-no-done-ticket <row id>` | state `built`, no linked ticket has a done record and the row lists no PR pointer (a listed ticket with no ticket file does not count) |
 | `deviation-no-reason`, `deviation-no-decided-by`, `deviation-no-date <row id>` | state `deviation` or `dropped` and that key missing, empty or blanks only, or the `deviation` null |
 | `deviation-bad-decided-by <row id>` | `decided_by` is given and is not `operator` or `orchestrator-reading` |
 | `ticket-names-unknown-row <ticket id> <element>` | a `main_plan_ref` element that is not an index id, on any ticket |
@@ -126,7 +142,7 @@ Exit 0 when the inputs read; it does not go red. Lines, in this order:
 - `progress done=<points> left=<points> percent=<n|none>`: done is the points of linked tickets with a done record, left the points of linked tickets with none;
 - `on-plan done=<points> all-done=<points> percent=<n|none>`: done as above, all-done the points of the tickets with a done record, linked or not;
 - one line `no-estimate row=<id>` for each `not-built` or `in-build` row with no `left_estimate`, in index order;
-- after the `no-estimate` lines and before `progress-estimated`, one line `uncovered row=<id> left_estimate=<n|none>` for each uncovered row, in index order, then one line `uncovered rows=<n>`; with no uncovered row neither line is printed. A row is uncovered when its state is `not-built` or `in-build`, its `left_estimate` is not 0 (a 0 means no open work of its own; an absent one counts as not 0), its `tickets` list is empty (any listed id covers it, with or without a ticket file) and no ticket file of `--tickets` names it in `main_plan_ref`. The lines do not change the exit code;
+- after the `no-estimate` lines and before `progress-estimated`, one line `uncovered row=<id> left_estimate=<n|none>` for each uncovered row, in index order, then one line `uncovered rows=<n>`; with no uncovered row neither line is printed. A row is uncovered when its state is `not-built` or `in-build`, its `left_estimate` is not 0 (a 0 means no open work of its own; an absent one counts as not 0), its `tickets` list is empty (any listed id covers it, with or without a ticket file, and so does a PR pointer) and no ticket file of `--tickets` names it in `main_plan_ref`. The lines do not change the exit code;
 - last, `progress-estimated done=<D> left=<L> estimate=<E> percent=<n|none>`: D is the done of the progress line, E the sum of `left_estimate` over rows in state `not-built` or `in-build` (a row counts once per sighting), L the left of the progress line plus E. Percent is the floor of 100 x D / (D + L); it is `none` when D + L is 0 or when at least one `no-estimate` line was printed. Estimates on rows in other states, a dropped row among them, are read and not added; a dropped row gets no `no-estimate` line.
 
 Points come from the ticket `size`: S=1, M=3, L=9. A ticket counts once, however many rows link it and in either direction. Percent is the floor of 100 x done / (done + left), or of 100 x done / all-done; `none` when the divisor is 0. A printed title or reason has each control character replaced by one blank.
@@ -156,7 +172,7 @@ A line (split on LF, a CR at its end dropped, numbered from 1) is listed when it
 Output, in this order:
 
 - `stale-note id=<id> by=<done|built|done,built> line=<n> file=<path as given, control characters as blanks>`, one per hit, in file argument order, then line order, then id byte order;
-- `stale-row id=<row id> tickets=<count> left_estimate=<n|none>`, one per in-build row (one per sighting) that lists one or more tickets, each with a done record, and whose `left_estimate` is 0 or absent, in index order;
+- `stale-row id=<row id> tickets=<count> left_estimate=<n|none>`, one per in-build row (one per sighting) that lists one or more tickets, each with a done record or a PR pointer (which counts as done), and whose `left_estimate` is 0 or absent, in index order;
 - last, `stale-notes notes=<a> rows=<b> files=<f>`.
 
 Refusals (exit 2, stdout empty, no partial list): a missing flag, a flag given twice, a flag with no value, an unknown flag, `--ticket`, a flag or file path that is not absolute or holds a `..` part, no file, and one file given twice (same argument text) print exactly the usage line above on stderr. An input refusal of the plan readers prints its usual stderr line. A named file that is missing, a folder, unreadable, over 4 MiB (4194304 bytes is read, 4194305 is refused) or not valid UTF-8 prints `harness: error: file <n>: <what>`, with no path; n counts files only, from 1. Order of checks: usage, the three plan inputs, then the files in argument order; the files are read before the first stdout line.
@@ -208,6 +224,7 @@ Exit 2, stdout empty, one fixed stderr line `harness: error: <what>`, when `--in
 - Intake reads `main_plan_ref` only, so an `off_plan` ticket that a dropped row lists passes.
 - The `progress` line still counts a ticket linked to a dropped row.
 - An engine binary older than this change refuses an index with a dropped row (exit 2), so a row is set to `dropped` only after the bw engine binary is rebuilt.
+- A PR pointer in a `tickets` list is not read: `plan check` and `plan status` make no network call and do not know whether the PR exists or is merged. The pointer is the proof the plan writer recorded; the review of the data PR that adds it checks the merge.
 - An `off_plan` reason is not judged.
 - Plan-line check: a row added, removed or moved (a changed `plan_line`) is not compared; an edit after character 40 of a line is not seen; a base index with no row of the same id and `plan_line` as a head row gives `compared=0`, and the exit is 0 when no other finding is red; no program calls the three new inputs yet, so a person runs the verb by hand on the two revisions; whole-index check can be red for other classes, so a caller reads the `plan-line-stale` lines, not the exit code.
 - `plan fresh` reads local refs only: a `current` answer says nothing about the remote itself until the caller fetches.
