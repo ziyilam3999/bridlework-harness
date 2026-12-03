@@ -86,6 +86,8 @@ pub mod session_watch_log;
 pub mod session_tokens;
 #[cfg(unix)]
 pub mod signoff;
+#[cfg(unix)]
+pub mod spot_check;
 pub mod status;
 #[cfg(unix)]
 pub mod supervisor;

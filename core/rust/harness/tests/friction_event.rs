@@ -251,10 +251,15 @@ fn value_for(kind: Kind, key: &str) -> Field {
         ("question_class", "rule_hit") => "t2_only",
         ("gate_fail", "head_sha") => HEAD_A,
         ("gate_fail", "result") => "fail",
+        ("spot_check_draw", "size") => "S",
+        ("spot_check_draw", "risk") => "low",
+        ("spot_check_draw", "seed") => "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        ("spot_check_draw", "sampled") => "no",
         (_, "steps") => return Field::Num(120),
         (_, "soft_limit") => return Field::Num(100),
         (_, "hard_limit") => return Field::Num(300),
         (_, "manifest_left") => return Field::Num(0),
+        (_, "draw") => return Field::Num(2),
         _ => return Field::Str(format!("value-{key}")),
     };
     Field::Str(v.to_string())
@@ -293,13 +298,13 @@ fn unmapped_kinds_yield_none() {
         let got = map_line(line).unwrap_or_else(|e| panic!("{}: a valid line must not be refused: {e}", kind.as_str()));
         assert!(got.is_none(), "{} must map to no row through the line door too", kind.as_str());
     }
-    // The closed list covers `Kind::ALL` exactly (16 today): nothing maps by accident, nothing is missed.
+    // The closed list covers `Kind::ALL` exactly (17 today): nothing maps by accident, nothing is missed.
     let mut covered: Vec<&str> = MAPPED.iter().copied().chain(unmapped.iter().copied()).collect();
     covered.sort_unstable();
     let mut all: Vec<&str> = Kind::ALL.iter().map(|k| k.as_str()).collect();
     all.sort_unstable();
     assert_eq!(covered, all, "mapped + unmapped must cover every kind exactly once");
-    assert_eq!(all.len(), 16);
+    assert_eq!(all.len(), 17);
 }
 
 // ---------------------------------------------------------------- AC 5-8: the weekly dedup key

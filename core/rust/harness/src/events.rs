@@ -7,7 +7,7 @@
 //! refuses to append onto a torn tail (it would fuse a new event onto garbage) and refuses an append that would take the
 //! log past `LOG_READ_CAP` (the same cap the reader enforces, so a written log is never made unreadable by its own writer).
 //! Recovery of a torn tail is not here.
-//! Kinds: sixteen today — the four base kinds (the PRE-B v2 shape with the run identity) and the twelve P1b kinds
+//! Kinds: seventeen today — the four base kinds (the PRE-B v2 shape with the run identity) and the thirteen P1b kinds
 //! (payload kinds, no identity fields yet). Each kind's exact key set, value shapes and `v` are declared ONCE in the
 //! kind table below; the reader, the writer and the schema test all consult that table and nothing else.
 
@@ -32,8 +32,8 @@ pub const LOG_READ_CAP: u64 = 64 * 1024 * 1024;
 /// Keys of every v2 base kind, in canonical order (the PRE-B envelope, bytes as on master).
 const KEYS_V2: [&str; 9] = ["v", "kind", "ts_ms", "run_id", "ticket", "repo", "reason", "role", "model"];
 
-/// The single envelope declaration of the twelve P1b kinds: the keys each of them carries before its payload. Today it
-/// is the trio every line shares; the PRE-B run identity (`run_id`, `role`, `model`) joins these twelve kinds by editing
+/// The single envelope declaration of the thirteen P1b kinds: the keys each of them carries before its payload. Today it
+/// is the trio every line shares; the PRE-B run identity (`run_id`, `role`, `model`) joins these thirteen kinds by editing
 /// THIS one list, once a run issuer exists — nowhere else.
 const P1B_ENVELOPE: [&str; 3] = ["v", "kind", "ts_ms"];
 
@@ -167,7 +167,7 @@ enum Cross {
 /// anywhere else, and no literal test value is special-cased in the reader.
 struct KindDef {
     /// Keys before the payload. The four base kinds use `KEYS_V2` (the PRE-B envelope, bytes as on master, v 2); the
-    /// twelve P1b kinds share `P1B_ENVELOPE` — the one declaration their envelope lives in.
+    /// thirteen P1b kinds share `P1B_ENVELOPE` — the one declaration their envelope lives in.
     envelope: &'static [&'static str],
     /// Payload fields after the envelope, canonical order; empty for the base kinds (their whole shape is the envelope:
     /// the trio plus six plain-token identity keys).
@@ -311,6 +311,21 @@ const GATE_FAIL_DEF: KindDef = KindDef {
     cross: Cross::None,
 };
 
+const SPOT_CHECK_DRAW_DEF: KindDef = KindDef {
+    envelope: &P1B_ENVELOPE,
+    fields: &[
+        FieldDef { key: "ticket", shape: Shape::Token },
+        FieldDef { key: "repo", shape: Shape::Token },
+        FieldDef { key: "size", shape: Shape::OneOf(&["S", "M"]) },
+        FieldDef { key: "risk", shape: Shape::OneOf(&["low"]) },
+        FieldDef { key: "seed", shape: Shape::Hex64 },
+        FieldDef { key: "draw", shape: Shape::Num },
+        FieldDef { key: "sampled", shape: Shape::OneOf(&["yes", "no"]) },
+    ],
+    v: SCHEMA_VERSION,
+    cross: Cross::None,
+};
+
 impl KindDef {
     /// The full key set in canonical order: envelope keys, then payload keys.
     fn key_list(&self) -> Vec<&'static str> {
@@ -336,10 +351,11 @@ pub enum Kind {
     HumanOriginAccepted,
     QuestionClass,
     GateFail,
+    SpotCheckDraw,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 17] = [
         Kind::Escalation,
         Kind::ReplanRequired,
         Kind::BudgetExceeded,
@@ -356,6 +372,7 @@ impl Kind {
         Kind::HumanOriginAccepted,
         Kind::QuestionClass,
         Kind::GateFail,
+        Kind::SpotCheckDraw,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -376,6 +393,7 @@ impl Kind {
             Kind::HumanOriginAccepted => "human_origin_accepted",
             Kind::QuestionClass => "question_class",
             Kind::GateFail => "gate_fail",
+            Kind::SpotCheckDraw => "spot_check_draw",
         }
     }
 
@@ -399,6 +417,7 @@ impl Kind {
             Kind::HumanOriginAccepted => &HUMAN_ORIGIN_ACCEPTED_DEF,
             Kind::QuestionClass => &QUESTION_CLASS_DEF,
             Kind::GateFail => &GATE_FAIL_DEF,
+            Kind::SpotCheckDraw => &SPOT_CHECK_DRAW_DEF,
         }
     }
 
@@ -414,7 +433,7 @@ impl Kind {
     }
 
     /// The four base kinds (the PRE-B v2 shape, bytes as on master): the only kinds writable through the base `Event`
-    /// struct. The twelve P1b kinds carry a payload and are written through `Record`.
+    /// struct. The thirteen P1b kinds carry a payload and are written through `Record`.
     pub fn is_base(&self) -> bool {
         matches!(self, Kind::Escalation | Kind::ReplanRequired | Kind::BudgetExceeded | Kind::RunIssued)
     }
@@ -1052,6 +1071,55 @@ fn append_record_impl(root: &Path, log: &Path, rec: &Record, cap: u64) -> Result
     let line = rec.encode()?;
     let mut f = open_locked(root, log, true)?;
     write_locked(&mut f, line.as_bytes(), true, cap)
+}
+
+/// Append the record `make` builds unless the settled log already holds a record of `kind` whose `key` field is the string
+/// `value`: then nothing is written, `make` does not run, and that first record comes back as `Ok(Some(..))`. `Ok(None)`
+/// means the line was appended. The open comes first: path check, open for appending (a missing log is created), lock,
+/// torn-tail check. After the open, the lock is held through the read of the settled log, the look-up, `make`, the
+/// encode and the write, so two callers racing on one key get one line between them. `make` runs under that lock after
+/// the look-up found nothing, so a caller reads what its record needs (a seed) only when the look-up found no earlier
+/// record. A `make` that fails is the caller's own error, with the writer's refusals converted into it. A corrupt or
+/// torn log is refused and nothing is written. A missing log reads as empty, and the open creates it: a `make` that
+/// fails on a new log leaves the empty file.
+pub fn append_record_once<E>(
+    root: &Path,
+    log: &Path,
+    kind: Kind,
+    key: &str,
+    value: &str,
+    make: impl FnOnce() -> Result<Record, E>,
+) -> Result<Option<Record>, E>
+where
+    E: From<AppendError>,
+{
+    let mut f = open_locked(root, log, true)?;
+    if let Some(first) = earlier_record(&mut f, kind, key, value)? {
+        return Ok(Some(first));
+    }
+    let line = make()?.encode()?;
+    write_locked(&mut f, line.as_bytes(), true, LOG_READ_CAP)?;
+    Ok(None)
+}
+
+/// Read the settled log through the locked handle and find the first record of `kind` whose `key` field is the string
+/// `value`. The read is bounded by `LOG_READ_CAP` like `read_log`; a corrupt or torn log is refused.
+fn earlier_record(f: &mut File, kind: Kind, key: &str, value: &str) -> Result<Option<Record>, AppendError> {
+    let io = |e: std::io::Error| AppendError::Io(e.kind().to_string());
+    let mut bytes = Vec::new();
+    (&mut *f).take(LOG_READ_CAP + 1).read_to_end(&mut bytes).map_err(io)?;
+    if bytes.len() as u64 > LOG_READ_CAP {
+        return Err(AppendError::OverCap(LOG_READ_CAP));
+    }
+    let read = parse_log(&bytes);
+    if let Some(c) = &read.corrupt {
+        return Err(AppendError::Invalid(format!("log is corrupt at line {} ({})", c.line, c.msg)));
+    }
+    if read.torn_tail.is_some() {
+        return Err(AppendError::TornTail);
+    }
+    let earlier = read.events.iter().find(|e| e.kind == kind && matches!(e.field(key), Some(Field::Str(s)) if s == value));
+    Ok(earlier.cloned())
 }
 
 /// Open the checked path for appending, creating it only when `create`, then re-bind the path check to the OPENED
@@ -1851,7 +1919,7 @@ mod tests {
             }
         }
         assert_eq!(Kind::ALL.iter().filter(|k| k.is_base()).count(), 4);
-        assert_eq!(Kind::ALL.iter().filter(|k| !k.is_base()).count(), 12);
+        assert_eq!(Kind::ALL.iter().filter(|k| !k.is_base()).count(), 13);
     }
 
     #[test]
@@ -2159,5 +2227,108 @@ mod tests {
         std::os::unix::fs::symlink("events.jsonl", &link2).unwrap();
         append_impl(&t2.0, &link2, &second, true, l + n).unwrap();
         assert_eq!(read_log(&t2.log()).unwrap().events.len(), 2, "the bytes reached the target");
+    }
+
+    // ------------------------------------------------------------ the once-only record writer
+
+    /// A `check_in` record for `ticket`: the kind the once-only tests key on.
+    fn check_in(ticket: &str, steps: u64) -> Record {
+        Record::build(
+            Kind::CheckIn,
+            7,
+            &[("ticket", Field::Str(ticket.to_string())), ("repo", Field::Str("r".to_string())), ("steps", Field::Num(steps)), ("soft_limit", Field::Num(9))],
+        )
+        .unwrap()
+    }
+
+    /// `append_record_once` for a `check_in` record of `ticket`, with the writer's own error type.
+    fn once(t: &Tmp, rec: Record, ticket: &str) -> Result<Option<Record>, AppendError> {
+        append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", ticket, || Ok(rec))
+    }
+
+    #[test]
+    fn once_writes_the_first_record_and_hands_back_the_earlier_one_for_the_same_key() {
+        let t = Tmp::new();
+        assert_eq!(once(&t, check_in("t-1", 1), "t-1").unwrap(), None);
+        let bytes = fs::read(t.log()).unwrap();
+        assert_eq!(bytes, check_in("t-1", 1).encode().unwrap().as_bytes(), "a missing log reads as empty, so the line is written");
+        // The same key again: nothing written, and the FIRST record comes back.
+        let held = once(&t, check_in("t-1", 2), "t-1").unwrap().unwrap();
+        assert_eq!(held, check_in("t-1", 1));
+        assert_eq!(fs::read(t.log()).unwrap(), bytes, "byte-identical");
+        // Another key is another line.
+        assert_eq!(once(&t, check_in("t-2", 3), "t-2").unwrap(), None);
+        assert_eq!(read_log(&t.log()).unwrap().events.len(), 2);
+        // Twin: a record that does not encode is refused and writes no line.
+        let mut bad = check_in("t-3", 4);
+        bad.payload.clear();
+        assert!(matches!(once(&t, bad, "t-3"), Err(AppendError::Invalid(_))));
+        assert_eq!(read_log(&t.log()).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn once_builds_the_record_only_after_the_look_up_found_none() {
+        let t = Tmp::new();
+        let built = std::cell::Cell::new(0usize);
+        let make = |steps: u64| {
+            built.set(built.get() + 1);
+            Ok::<_, AppendError>(check_in("t-1", steps))
+        };
+        assert_eq!(append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", "t-1", || make(1)).unwrap(), None);
+        assert_eq!(built.get(), 1, "no earlier record: the record is built and written");
+        assert_eq!(append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", "t-1", || make(2)).unwrap(), Some(check_in("t-1", 1)));
+        assert_eq!(built.get(), 1, "an earlier record: none is built");
+        // A record that does not encode, on a new log, writes no line, and the open has left the empty log there.
+        let t = Tmp::new();
+        let mut bad = check_in("t-3", 4);
+        bad.payload.clear();
+        assert!(matches!(once(&t, bad, "t-3"), Err(AppendError::Invalid(_))));
+        assert_eq!(fs::read(t.log()).unwrap(), b"", "the empty log the open created");
+        assert_eq!(read_log(&t.log()).unwrap().events.len(), 0);
+    }
+
+    #[test]
+    fn once_refuses_a_corrupt_or_torn_log_and_writes_nothing() {
+        let g = check_in("t-1", 1).encode().unwrap();
+        let t = Tmp::new();
+        fs::write(t.log(), format!("garbage\n{g}")).unwrap();
+        assert!(matches!(once(&t, check_in("t-2", 1), "t-2"), Err(AppendError::Invalid(_))), "a corrupt log");
+        assert_eq!(fs::read(t.log()).unwrap(), format!("garbage\n{g}").as_bytes());
+        let t = Tmp::new();
+        fs::write(t.log(), &g[..g.len() - 1]).unwrap();
+        assert_eq!(once(&t, check_in("t-2", 1), "t-2").unwrap_err(), AppendError::TornTail);
+        assert_eq!(fs::read(t.log()).unwrap(), &g.as_bytes()[..g.len() - 1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn once_eight_threads_one_key_leave_one_line() {
+        let t = Tmp::new();
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let built = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let (root, log, b, built) = (t.0.clone(), t.log(), barrier.clone(), Arc::clone(&built));
+                std::thread::spawn(move || {
+                    b.wait();
+                    append_record_once(&root, &log, Kind::CheckIn, "ticket", "t-1", || {
+                        built.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, AppendError>(check_in("t-1", i as u64))
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        let mut written = 0;
+        for h in handles {
+            if h.join().unwrap().is_none() {
+                written += 1;
+            }
+        }
+        assert_eq!(written, 1, "one line between the eight");
+        assert_eq!(built.load(Ordering::SeqCst), 1, "one record built between the eight");
+        let r = read_log(&t.log()).unwrap();
+        assert!(r.is_clean());
+        assert_eq!(r.events.len(), 1);
     }
 }

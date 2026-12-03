@@ -100,7 +100,7 @@ signature (the CAUSE a repeat of which files no second row that week) per kind:
 | `replan_required` | yes | `repo`, `ticket`, `reason` |
 | `launch_refused` | yes | `launch_role`, `matched_entry` (`brief_sha256` is left out: it differs per brief while the cause stays the same) |
 | `gate_fail` | yes | `repo`, `ticket`, `gate_id`, `failure_class` (`head_sha` is left out: it changes with every fix push while the cause stays the same; `result` is constant `fail`) |
-| the other twelve kinds | no — zero rows | — |
+| the other thirteen kinds | no — zero rows | — |
 
 A sweep `blocked` is not an event kind today, so it cannot map yet (a deferred follow-up to
 ticket 193); a gate FAIL maps through `gate_fail` (written by `harness ticket gate ... --log <absolute-path>`, see `docs/event-log.md`). The mapper is pure: it never opens or writes the inbox — `harness friction sweep` (below) feeds it one week of the log and files its rows

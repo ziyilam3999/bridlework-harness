@@ -54,7 +54,7 @@ fn signature(rec: &Record) -> Result<Option<Vec<(&'static str, String)>>, String
             ("gate_id", field_str(rec, "gate_id")?),
             ("failure_class", field_str(rec, "failure_class")?),
         ]),
-        // The twelve kinds off the closed list (spec T-9.3): zero rows, and no error either.
+        // The thirteen kinds off the closed list (spec T-9.3): zero rows, and no error either.
         Kind::Escalation
         | Kind::BudgetExceeded
         | Kind::RunIssued
@@ -67,7 +67,8 @@ fn signature(rec: &Record) -> Result<Option<Vec<(&'static str, String)>>, String
         | Kind::Quarantined
         | Kind::HumanOriginRefused
         | Kind::HumanOriginAccepted
-        | Kind::QuestionClass => None,
+        | Kind::QuestionClass
+        | Kind::SpotCheckDraw => None,
     })
 }
 

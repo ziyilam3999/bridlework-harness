@@ -15,7 +15,7 @@ One event per line, compact, fixed key order, every key present. Each line carri
 | Key | Shape |
 |---|---|
 | `v` | the integer `2`; any other value is refused (a `v:1` line names `v` and is never upgraded) |
-| `kind` | one of the sixteen kinds below |
+| `kind` | one of the seventeen kinds below |
 | `ts_ms` | non-negative integer, milliseconds since the epoch, supplied by the caller |
 | `run_id`, `role`, `model` | the run identity: which run wrote the line, in which role, with which model |
 | `ticket`, `repo`, `reason` | a plain token: lowercase letters, digits, `-`, `_`, `.`; not empty, not `.` or `..` |
@@ -24,7 +24,7 @@ One event per line, compact, fixed key order, every key present. Each line carri
 
 ## Kinds
 
-Sixteen kinds today, in two families. Each kind's key set is declared once, in the kind table in `core/rust/harness/src/events.rs`; this doc and `schemas/event.schema.json` mirror that table (a test pins all three together, so a drifted key fails the build).
+Seventeen kinds today, in two families. Each kind's key set is declared once, in the kind table in `core/rust/harness/src/events.rs`; this doc and `schemas/event.schema.json` mirror that table (a test pins all three together, so a drifted key fails the build).
 
 ### The four base kinds (the run-identity envelope)
 
@@ -37,11 +37,13 @@ Sixteen kinds today, in two families. Each kind's key set is declared once, in t
 
 All four have the same key set: `v, kind, ts_ms, run_id, ticket, repo, reason, role, model`. Every key is a plain token except `v`, `kind` and `ts_ms`.
 
-### The twelve P1b kinds (payload kinds)
+### The thirteen P1b kinds (payload kinds)
 
 These carry no run-identity fields yet: the identity (`run_id`, `role`, `model`) joins them by editing the ONE shared envelope declaration in the loader when a run issuer exists (the PRE-B follow-up). Most have no writer yet; the writers that exist go through the library record writer — the `events append` CLI flags cannot express a payload and refuse these kinds outright. `session_started` with `source=hook` is written by `harness session record-start --session-id <uuid> --log <absolute-path> [--root <dir>] [--ts-ms <n>]` (prints nothing on success; exit 2 and nothing written on any refusal), called by the Claude plugin's SessionStart hook `plugins/claude/session-start-hook.sh` with the id from the hook payload.
 
 `gate_fail` is written by `harness ticket gate ... --log <absolute-path>` (the optional last flag of that command; without it nothing is logged). A FAIL verdict appends exactly ONE `gate_fail` line through the library record writer, to the log's own parent folder as root: `ticket`, `repo`, `gate_id` (the id of the check that decided the FAIL: the path map's own id when a changed path is unmapped, `ticket-gate` itself for a `no-checks` FAIL, otherwise the id of the first failing check, in sorted order) and `failure_class` (the result file's), `head_sha` the head judged, `result` `fail`, `ts_ms` the wall clock. A PASS, a refusal and every error before the verdict append nothing. The stdout line and exit code 1 of a FAIL are the same with or without `--log`. The path check is the events writer's own: the log's parent folder is its root, so a log inside the repo being gated is accepted (an untracked log there makes the next run's tree dirty unless git ignores it), a symlinked parent folder is followed, and an existing final component that is a symlink resolving outside the parent folder is refused. Refused with exit 2 before any check runs or any round is paid: a relative `--log` (or one with a `..` component), a ticket id that is not a lowercase token (the gate's file-name rule allows capitals, the event token does not), and a log path the writer's own path check refuses (for example a parent folder that does not exist).
+
+`spot_check_draw` is written by `harness review spot-check <ticket-file> --risk <low|high> --log <absolute-path> [--ts-ms <n>]` (`docs/spot-check.md`): one line per draw of the 1-in-5 review spot-check, appended through `append_record_once` with the log's parent folder as root. The look-up of an earlier draw for the ticket, the read of the seed and the append run under the writer's exclusive lock, so a ticket gets one line per log; when one is there the first is printed, nothing is appended and no seed is read. The line carries the seed of the draw, and `harness review spot-check-replay` derives the draw again from it.
 
 **Order, and what a failed append does.** The gate writes the round and streak records first, then appends the event, then writes the result file. If the append fails (a torn tail, a line over the cap, the log over the read cap, an I/O error) the command exits 2 with `EVENT NOT RECORDED` on stderr, prints no stdout line and writes no result file; the FAIL's round stays counted, so the failure is never uncounted and never a quiet pass. This run therefore writes its result file only after its event line was appended; an earlier result file (from a PASS, or from a FAIL run without `--log`) is left as it was. If the append succeeds and the result write then fails, the command also exits 2 and the log keeps its line. Nothing can turn a FAIL into `done=allowed`.
 
@@ -59,6 +61,7 @@ These carry no run-identity fields yet: the identity (`run_id`, `role`, `model`)
 | `human_origin_accepted` | `v, kind, ts_ms, target, path` | `target` `config`, `permission` or `control_registry`; `path` relpath of the target file, never its content | a config, permission or control-registry write carried a valid human-origin approval and was accepted; appended before the file is renamed into place (see `docs/human-origin.md`); written by the `config`, `controls` and `permission` write verbs through `handback::guarded_write` (#3708); no `ticket`/`repo` |
 | `question_class` | `v, kind, ts_ms, size, risk, rule_hit` | `size` `S`, `M`, `L` or `unclassified`; `risk` `low`, `high` or `unclassified`; `rule_hit` `status`, `advisor`, `t2_only` or `fail_closed` | one operator question, classified: its size and risk class and the rule that decided it. Only `size=L` AND `risk=high` consults the T3 advisor (trigger `operator-question`); a status request is `rule_hit=status`, a missing or unknown fact is `rule_hit=fail_closed`, both `unclassified` with no advisor. `docs/question-class.md` is the contract |
 | `gate_fail` | `v, kind, ts_ms, ticket, repo, gate_id, failure_class, head_sha, result` | `ticket`, `repo`, `gate_id`, `failure_class` token; `head_sha` sha (the head the gate judged); `result` `fail` | a ticket gate check FAILED; the cause is `gate_id` + `failure_class` (the halves of the caps' signature — never the message, a line or a head); written by `harness ticket gate <ticket-file> ... --log <absolute-path>` (see below) |
+| `spot_check_draw` | `v, kind, ts_ms, ticket, repo, size, risk, seed, draw, sampled` | `ticket`, `repo` token; `size` `S` or `M`; `risk` `low`; `seed` hex64 (the 32 seed bytes of the draw); `draw` u64 (the writer writes 0 to 4; spot-check-replay checks it); `sampled` `yes` or `no` | one draw of the 1-in-5 review spot-check for a ticket, written after the draw is made; `sampled` is `yes` when `draw` is 0, and the replay verb checks the three against the seed (`docs/spot-check.md`); written by `harness review spot-check ... --log <absolute-path>` |
 
 ### Value shapes
 
@@ -74,7 +77,7 @@ These carry no run-identity fields yet: the identity (`run_id`, `role`, `model`)
 
 ### The version rule
 
-The loader keeps a table of each kind's exact key set and the only `v` it exists at; the four base kinds are at `v` 2 with the PRE-B run-identity envelope (bytes exactly as when that envelope landed), the twelve P1b kinds are at `v` 2 with the plain envelope and no identity fields (v 2 was introduced by PRE-B; the nine joined before any writer existed, and `question_class` and `gate_fail` join on the same precedent — declared before any writer exists; `human_origin_accepted` (#3708) joins at `v` 2 together with its writer, an amendment named here and not a general licence: no log held a line of that kind, and every `v` 2 reader refuses an unknown kind by name (`unknown kind`), so no reader can misread one; a bump would only have changed which refusal an older reader prints). Any other `(v, kind)` pair — a kind at a `v` it never had, a `v` this reader does not know at all — is refused naming `v`, and a `v:1` line is never upgraded. A new kind, or a new key, is an additive change that bumps `v`. A reader that sees a `v` it does not know refuses the line and names the line and `v`; it never guesses.
+The loader keeps a table of each kind's exact key set and the only `v` it exists at; the four base kinds are at `v` 2 with the PRE-B run-identity envelope (bytes exactly as when that envelope landed), the thirteen P1b kinds are at `v` 2 with the plain envelope and no identity fields (v 2 was introduced by PRE-B; the nine joined before any writer existed, and `question_class` and `gate_fail` join on the same precedent — declared before any writer exists; `human_origin_accepted` (#3708) joins at `v` 2 together with its writer, an amendment named here and not a general licence: no log held a line of that kind, and every `v` 2 reader refuses an unknown kind by name (`unknown kind`), so no reader can misread one; a bump would only have changed which refusal an older reader prints. `spot_check_draw` is a second named amendment on that precedent: it joins at `v` 2 together with its writer `harness review spot-check`, for the same reason — an older `v` 2 reader refuses the kind by name). Any other `(v, kind)` pair — a kind at a `v` it never had, a `v` this reader does not know at all — is refused naming `v`, and a `v:1` line is never upgraded. A new kind, or a new key, is an additive change that bumps `v`. A reader that sees a `v` it does not know refuses the line and names the line and `v`; it never guesses.
 
 ## Run identity (`run_id`)
 

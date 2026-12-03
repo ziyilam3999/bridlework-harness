@@ -263,6 +263,25 @@
         "head_sha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$", "description": "The head the gate judged (a git sha, 40 or 64 lowercase hex)." },
         "result": { "enum": ["fail"], "description": "The event exists only for a FAIL; anything else is refused." }
       }
+    },
+    {
+      "title": "spot_check_draw",
+      "description": "One draw of the 1-in-5 review spot-check for one ticket on one log (docs/spot-check.md). The event is written after the draw is made and carries the seed itself, so the draw can be derived again.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["v", "kind", "ts_ms", "ticket", "repo", "size", "risk", "seed", "draw", "sampled"],
+      "properties": {
+        "v": { "const": 2, "description": "Schema version. A reader refuses any other value (a v1 line is never upgraded)." },
+        "kind": { "const": "spot_check_draw" },
+        "ts_ms": { "type": "integer", "minimum": 0, "description": "Milliseconds since the epoch, caller-supplied." },
+        "ticket": { "type": "string", "pattern": "^[a-z0-9._-]+$", "not": { "enum": [".", ".."] }, "description": "The ticket drawn for; the key of the one draw a ticket gets on a log." },
+        "repo": { "type": "string", "pattern": "^[a-z0-9._-]+$", "not": { "enum": [".", ".."] }, "description": "The repository of the ticket." },
+        "size": { "enum": ["S", "M"], "description": "The ticket's size at the draw; a size L ticket is not eligible and has no event." },
+        "risk": { "enum": ["low"], "description": "The risk class the caller passed; a high class is not eligible and has no event." },
+        "seed": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The 32 seed bytes of the draw as hex, from the OS random source." },
+        "draw": { "type": "integer", "minimum": 0, "description": "The draw: the first 16 hex characters of the sha256 of the seed bytes, one LF and the ticket id, as a number mod 5." },
+        "sampled": { "enum": ["yes", "no"], "description": "yes when the draw is 0. The loader checks the shape; the replay verb checks the three against each other." }
+      }
     }
   ]
 }
