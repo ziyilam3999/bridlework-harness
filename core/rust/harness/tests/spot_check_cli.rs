@@ -337,17 +337,22 @@ fn usage_errors_print_the_usage_line_and_touch_no_log() {
     let seed_arg = "a".repeat(64);
     let abs_log = t.log();
     let (rel, abs) = ("sub/events.jsonl", abs_log.to_str().unwrap());
+    // An absolute path with a `..` part. It names the same file as `abs`.
+    let dots = t.0.join("sub").join("..").join("events.jsonl");
+    let dots = dots.to_str().unwrap();
     // Each case holds one usage error. A case whose named cause is not the log path takes an absolute one.
-    let bad: [(&str, i32, &[&str]); 9] = [
+    let bad: [(&str, i32, &[&str]); 11] = [
         ("no args", 1, &[]),
         ("a flag with no value", 1, &["t.json", "--risk", "low", "--log"]),
         ("no ticket file", 1, &["--risk", "low", "--log", "/l"]),
         ("a risk that is not low or high", 1, &[fp, "--risk", "medium", "--log", abs]),
         ("a relative log", 1, &[fp, "--risk", "low", "--log", rel]),
+        ("a log with a `..` part", 1, &[fp, "--risk", "low", "--log", dots]),
         ("a flag twice", 1, &[fp, "--risk", "low", "--risk", "high", "--log", abs]),
         ("an unknown seed flag", 1, &[fp, "--risk", "low", "--log", abs, "--seed", &seed_arg]),
         ("a bad stamp", 1, &[fp, "--risk", "low", "--log", abs, "--ts-ms", "-1"]),
         ("replay without --ticket", 2, &["--log", abs]),
+        ("replay with a log with a `..` part", 2, &["--log", dots, "--ticket", "sc-1"]),
     ];
     for (name, verb, args) in bad {
         let mut a = vec!["review", if verb == 1 { "spot-check" } else { "spot-check-replay" }];

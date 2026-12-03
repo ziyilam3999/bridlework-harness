@@ -206,8 +206,8 @@ fn parse_replay_args(a: &[String]) -> Option<(PathBuf, String)> {
     Some((PathBuf::from(log?), ticket?.to_string()))
 }
 
-/// Why a draw stopped before a line was printed: a refusal of the events writer or of the seed source. The text is
-/// the stderr line after `harness: error: `.
+/// Why a draw stopped before a line was printed: a refusal of the events writer, of the record builder or of the seed
+/// source, or a logged draw that cannot be read back. The text is the stderr line after `harness: error: `.
 #[derive(Debug)]
 struct Refused(String);
 
@@ -488,13 +488,13 @@ mod tests {
         };
         assert!(ok(&[]).is_some(), "the bare call parses");
         assert!(ok(&["--ts-ms", "7"]).is_some());
+        // Each case is refused by the shape of its flags. A log path that is relative or holds `..` is refused by the
+        // command, not by the flag parser: the CLI test covers both.
         for extra in [
             vec!["--risk", "medium"],
             vec!["--seed", &"a".repeat(64)],
             vec!["--ts-ms", "-1"],
             vec!["--ts-ms", "x"],
-            vec!["--log", "sub/events.jsonl"],
-            vec!["--log", "/l/../l"],
             vec!["--risk", "low"],
             vec!["--ts-ms", "1", "--ts-ms", "2"],
             vec!["--log"],

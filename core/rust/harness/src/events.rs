@@ -1075,12 +1075,13 @@ fn append_record_impl(root: &Path, log: &Path, rec: &Record, cap: u64) -> Result
 
 /// Append the record `make` builds unless the settled log already holds a record of `kind` whose `key` field is the string
 /// `value`: then nothing is written, `make` does not run, and that first record comes back as `Ok(Some(..))`. `Ok(None)`
-/// means the line was appended. The whole operation — open, lock, read the settled log through the locked handle, look for
-/// the earlier record, `make`, encode, write — runs under the writer's exclusive lock, so two callers racing on one key get
-/// one line between them. `make` runs under that lock after the look-up found nothing, so a caller reads what its record
-/// needs (a seed) only for a line it then writes. A `make` that fails is the caller's own error, with the writer's refusals
-/// converted into it. A corrupt or torn log is refused and nothing is written. A missing log reads as empty, and the open
-/// creates it: a `make` that fails on a new log leaves the empty file.
+/// means the line was appended. The open comes first: path check, open for appending (a missing log is created), lock,
+/// torn-tail check. After the open, the lock is held through the read of the settled log, the look-up, `make`, the
+/// encode and the write, so two callers racing on one key get one line between them. `make` runs under that lock after
+/// the look-up found nothing, so a caller reads what its record needs (a seed) only when the look-up found no earlier
+/// record. A `make` that fails is the caller's own error, with the writer's refusals converted into it. A corrupt or
+/// torn log is refused and nothing is written. A missing log reads as empty, and the open creates it: a `make` that
+/// fails on a new log leaves the empty file.
 pub fn append_record_once<E>(
     root: &Path,
     log: &Path,
@@ -2277,7 +2278,7 @@ mod tests {
         assert_eq!(built.get(), 1, "no earlier record: the record is built and written");
         assert_eq!(append_record_once(&t.0, &t.log(), Kind::CheckIn, "ticket", "t-1", || make(2)).unwrap(), Some(check_in("t-1", 1)));
         assert_eq!(built.get(), 1, "an earlier record: none is built");
-        // A `make` that fails on a new log writes no line, and the open has left the empty log there.
+        // A record that does not encode, on a new log, writes no line, and the open has left the empty log there.
         let t = Tmp::new();
         let mut bad = check_in("t-3", 4);
         bad.payload.clear();

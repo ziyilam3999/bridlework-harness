@@ -1,10 +1,10 @@
 # harness review spot-check
 
 Draws the 1-in-5 review spot-check for one ticket. The pool is the tickets of size `S` or `M` whose risk class
-is `low` (`harness ticket risk` prints the class, `docs/risk.md`). One call looks for the ticket's draw on the log
-first. When the log holds none, it takes a fresh seed from the OS random source, computes the draw from the seed
-and the ticket id, and appends one `spot_check_draw` event to the log (`docs/event-log.md`). The event carries the
-seed itself, so the draw can be derived again.
+is `low` (`harness ticket risk` prints the class, `docs/risk.md`). A call for an eligible ticket looks for the
+ticket's draw on the log first. When the log holds none, it takes a fresh seed from the OS random source, computes
+the draw from the seed and the ticket id, and appends one `spot_check_draw` event to the log (`docs/event-log.md`).
+The event carries the seed itself, so the draw can be derived again.
 
 The builder cannot see or set the seed before the draw: no flag, file or environment name feeds it. The seed is
 logged after the draw is made, so anyone with the log can replay the draw and get the same result. A ticket gets
@@ -65,14 +65,15 @@ the same ticket id under the same exclusive lock as the append, before a seed is
 
 The key is the ticket id alone, so ticket ids are global on one log. Processes that draw at the same time for one
 ticket on one log get one event between them, and each prints it. A missing log counts as empty and is created by
-the first draw.
+the first eligible call.
 
 ## Order of steps
 
 1. The flags are checked against the usage line, then the ticket file is read and its `id` and `repo_id` checked
    as event tokens.
 2. A ticket that is not eligible prints its line and exits 0. The log is not read and not created.
-3. The log is opened for appending, created when missing, and locked. A link on its name or a torn tail is a refusal.
+3. A link on the log's name is refused before the open. The log is then opened for appending, created when missing,
+   and locked; a torn tail is a refusal. A linked parent folder is followed.
 4. The settled log is read under the lock. A corrupt line is a refusal. The read looks for a `spot_check_draw`
    event of the ticket id. The log holds one: its `draw`, `sampled` and `seed` are printed, nothing is appended,
    and no seed is read.
