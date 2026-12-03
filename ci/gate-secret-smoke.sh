@@ -739,6 +739,11 @@ def arm_static():
         check("static-no-workflow_run:" + wfn, not re.search(r"workflow_run|download-artifact", t))
     pt = open(os.path.join(WFDIR, "privacy-text.yml"), encoding="utf-8").read()
     check("static-privacy-text-has-no-release-trigger", not re.search(r"^  release:", pt, re.M))
+    # privacy-text-pull-request: the pull request trigger is pull_request with exactly types [opened, edited, reopened] (a
+    # types-less pull_request skips the edited event), and pull_request_target is nowhere in the file, comments included.
+    check("static-privacy-text-triggers-pull_request-types-opened-edited-reopened",
+          len(re.findall(r"^  pull_request:\n    types: \[opened, edited, reopened\]\n", pt, re.M)) == 1
+          and "pull_request_target" not in pt)
     rt = open(RELEASE, encoding="utf-8").read()
     check("static-release-triggers-schedule-and-dispatch-only", re.search(r"^  schedule:", rt, re.M) and re.search(r"^  workflow_dispatch:", rt, re.M) and not re.search(r"^  (release|pull_request|pull_request_target|push):", rt, re.M))
     check("static-release-permissions-contents-read-only", re.search(r"^permissions:\n  contents: read\n(?!  )", rt, re.M) is not None)
