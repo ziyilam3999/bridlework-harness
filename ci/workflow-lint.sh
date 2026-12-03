@@ -37,6 +37,13 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
+# The ONE named exception to the pull_request filter ban: privacy-text.yml may carry exactly the plain key line
+# `    types: [opened, edited, reopened]` under `  pull_request:`. The job scans the pull request body on edit, and a
+# pull_request trigger without types skips the edited event, so the types line has to stay. It holds only for that file
+# name (a renamed or copied file is refused), only for the key `types`, and only for that exact value: any other types
+# value, and paths / paths-ignore / branches / branches-ignore, stay refused there too.
+PR_TEXT_WORKFLOW = "privacy-text.yml"
+PR_TEXT_TYPES = "[opened, edited, reopened]"
 
 # final-gate.yml only: the EXACT expected file (EXACT-SKELETON compare). Whole-line comments, blank lines, trailing comments
 # and trailing spaces or tabs are dropped from both sides; every other line must match, in order, character for character.
@@ -131,7 +138,9 @@ def lint_14c(path, cl):
             if in_pr:
                 if indent(c) <= pr_ind:
                     in_pr = False
-                elif k and k[1] in FILTERS:
+                elif k and k[1] in FILTERS and not (
+                    name == PR_TEXT_WORKFLOW and k[1] == "types" and not k[2] and not k[4] and k[3] == PR_TEXT_TYPES
+                ):
                     bad.append((i + 1, "pull-request-filter"))
             if not in_pr and k and k[1] == "pull_request":
                 in_pr = True

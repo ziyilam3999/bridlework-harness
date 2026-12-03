@@ -296,6 +296,11 @@ else oldbase=""; fi
 # rust-test.yml difference: exactly the two Clippy lines (`- name: Clippy` / `run: sh ci/rust-clippy.sh`) appended after the
 # Build and test step; rust_frozen CURRENT-FILE below accepts the base copy plus exactly those two appended lines, so any
 # other rust-test.yml change (extra lines, a softened Clippy step, the lines moved elsewhere) is still red.
+# privacy-text-pull-request sanctions one more privacy-text.yml difference: the pull request trigger is `pull_request:` with
+# the types line unchanged (GitHub stops running pull_request_target in a public repo, and a types-less pull_request skips
+# the edited event bw reads). The BASE copy is rewritten to the new shape, so the rewrite is a no-op once the base carries
+# it; the current copy must carry the new trigger exactly once and no pull_request_target at all (a comment counts), so
+# putting pull_request_target back is red on a PR that changes the trigger and on a tree whose base already has it.
 priv_frozen() {
   [ -n "$oldbase" ] || return 1
   G -C "$root" show "$oldbase:.github/workflows/$1" > "$tmp/priv-old.yml" 2>/dev/null || return 1
@@ -303,16 +308,22 @@ priv_frozen() {
 import re, sys
 name, oldp, curp = sys.argv[1:4]
 env = "    environment: privacy-gate"
+trigger = "  pull_request:\n    types: [opened, edited, reopened]\n"
 old = open(oldp, encoding="utf-8").read().split("\n")
 cur = open(curp, encoding="utf-8").read().split("\n")
 if cur.count(env) != 1:
     sys.exit(1)
 o = [l for l in old if l != env]
+cur = [l for l in cur if l != env]
 if name == "privacy-text.yml":
+    body = "\n".join(cur)
+    if "pull_request_target" in body or body.count(trigger) != 1:
+        sys.exit(1)
     t = "\n".join(o)
     t = re.sub(r"^  release:\n    types: \[created, edited, published\]\n", "", t, flags=re.M)
+    t = re.sub(r"^  pull_request_target:\n    types: \[opened, edited, reopened\]\n", lambda m: trigger, t, flags=re.M)
     o = t.split("\n")
-sys.exit(0 if o == [l for l in cur if l != env] else 1)
+sys.exit(0 if o == cur else 1)
 PYX
 }
 # rust_frozen CURRENT-FILE: exit 0 only when the file is either byte-identical to the base rust-test.yml (PRs that
@@ -349,6 +360,14 @@ else
   done
   sed -E 's/^(  issues:)$/  release:\n    types: [created, edited, published]\n\1/' "$root/.github/workflows/privacy-text.yml" > "$tmp/priv-cur.yml"
   if priv_frozen privacy-text.yml "$tmp/priv-cur.yml"; then bad B2-twin-privacy-text-release-trigger-back-detected; else ok B2-twin-privacy-text-release-trigger-back-detected; fi
+  # privacy-text-pull-request twins: pull_request_target put back, and the types line losing `edited` (no run on edit).
+  # Each is planted on a scratch copy of the live file.
+  sed -E 's/^  pull_request(_target)?:$/  pull_request_target:/' "$root/.github/workflows/privacy-text.yml" > "$tmp/priv-cur.yml"
+  if cmp -s "$root/.github/workflows/privacy-text.yml" "$tmp/priv-cur.yml"; then bad B2-twin-privacy-text-pull_request_target-back-not-built
+  elif priv_frozen privacy-text.yml "$tmp/priv-cur.yml"; then bad B2-twin-privacy-text-pull_request_target-back-detected; else ok B2-twin-privacy-text-pull_request_target-back-detected; fi
+  sed -E '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    types: [opened, reopened]/;}' "$root/.github/workflows/privacy-text.yml" > "$tmp/priv-cur.yml"
+  if cmp -s "$root/.github/workflows/privacy-text.yml" "$tmp/priv-cur.yml"; then bad B2-twin-privacy-text-types-lost-not-built
+  elif priv_frozen privacy-text.yml "$tmp/priv-cur.yml"; then bad B2-twin-privacy-text-types-lost-detected; else ok B2-twin-privacy-text-types-lost-detected; fi
   # ticket 198 twins (rust-test.yml): the sanctioned shape and an untouched base copy stay green; every other
   # shape goes red. The must-fire fixtures are planted on a saved copy of the SANCTIONED shape (base + the two
   # Clippy lines), never on the live file, so the twins still fire on a tree that does not carry the Clippy step.
@@ -487,9 +506,10 @@ G_STEP='^(      - name: Final gate)$'
 G_RUN='(run: sh ci/final-gate\.sh)$'
 PRL='^  pull_request:$'
 
-# C1 the real workflows pass (clean twin of every row below); privacy-text.yml has pull_request_target / pull_request_review `types:`
+# C1 the real workflows pass (clean twin of every row below); privacy-text.yml has issue / issue_comment / pull_request_review
+# `types:`, and under pull_request the one types line the named lint exception allows (privacy-text-pull-request).
 if sh "$here/workflow-lint.sh" "$root"/.github/workflows/*.yml >/dev/null 2>&1; then ok C1-real-workflows-clean; else bad C1-real-workflows-clean; fi
-if sh "$here/workflow-lint.sh" "$root/.github/workflows/privacy-text.yml" >/dev/null 2>&1; then ok C2-clean-types-outside-pull_request; else bad C2-clean-types-outside-pull_request; fi
+if sh "$here/workflow-lint.sh" "$root/.github/workflows/privacy-text.yml" >/dev/null 2>&1; then ok C2-clean-privacy-text-pull-request-types; else bad C2-clean-privacy-text-pull-request-types; fi
 
 # C2 trigger filters under pull_request
 ltwin pr-paths $FG $FG "s#$PRL#  pull_request:\n    paths: [\"core/**\"]#" pull-request-filter
@@ -498,6 +518,23 @@ ltwin pr-branches $FG $FG "s#$PRL#  pull_request:\n    branches: [master]#" pull
 ltwin pr-branches-ignore $FG $FG "s#$PRL#  pull_request:\n    branches-ignore: [x]#" pull-request-filter
 ltwin pr-types $FG $FG "s#$PRL#  pull_request:\n    types: [labeled]#" pull-request-filter
 ltwin pr-filter-in-other-workflow rust-test.yml rust-test.yml "s#$PRL#  pull_request:\n    paths: [\"core/**\"]#" pull-request-filter
+
+# C2d the named exception (privacy-text-pull-request): only privacy-text.yml, only the key `types`, only the exact value
+# [opened, edited, reopened]. The same line under any other file, any other types value, a quoted key, a flow mapping, or any
+# other filter under privacy-text.yml's own pull_request is still refused.
+PT=privacy-text.yml
+ltwin pr-text-types-labeled $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    types: [labeled]/;}' pull-request-filter
+ltwin pr-text-types-widened $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    types: [opened, edited, reopened, labeled]/;}' pull-request-filter
+ltwin pr-text-types-exact-line-other-file rust-test.yml rust-test.yml "s#$PRL#  pull_request:\n    types: [opened, edited, reopened]#" pull-request-filter
+ltwin pr-text-paths $PT $PT "s#$PRL#  pull_request:\n    paths: [\"core/**\"]#" pull-request-filter
+ltwin pr-text-paths-ignore $PT $PT "s#$PRL#  pull_request:\n    paths-ignore: [\"docs/**\"]#" pull-request-filter
+ltwin pr-text-branches $PT $PT "s#$PRL#  pull_request:\n    branches: [master]#" pull-request-filter
+ltwin pr-text-quoted-types-key $PT $PT 's/^    types: \[opened, edited, reopened\]$/    "types": [opened, edited, reopened]/' pull-request-filter
+ltwin pr-text-flow-types $PT $PT 's/^  pull_request:$/  pull_request: {types: [opened, edited, reopened]}/' pull-request-filter
+# clean twins: a scratch copy of the real file under its own name (the exception is file-bound) passes; the same copy
+# saved under another name is refused, which is the file-name test.
+lclean pr-text-copy-passes $PT $PT 's/^name: privacy-text$/name: privacy-text-copy/'
+ltwin pr-text-copy-other-file-name $PT privacy-text-copy.yml 's/^name: privacy-text$/name: privacy-text-copy/' pull-request-filter
 lclean push-branches rust-test.yml rust-test.yml "s#$PRL#  pull_request:\n  push:\n    branches: [master]#"
 
 # C2b any if: in final-gate.yml, whatever the key spelling
