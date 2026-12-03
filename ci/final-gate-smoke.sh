@@ -520,8 +520,15 @@ ltwin pr-types $FG $FG "s#$PRL#  pull_request:\n    types: [labeled]#" pull-requ
 ltwin pr-filter-in-other-workflow rust-test.yml rust-test.yml "s#$PRL#  pull_request:\n    paths: [\"core/**\"]#" pull-request-filter
 
 # C2d the named exception (privacy-text-pull-request): only privacy-text.yml, only the key `types`, only the exact value
-# [opened, edited, reopened]. The same line under any other file, any other types value, a quoted key, a flow mapping, or any
-# other filter under privacy-text.yml's own pull_request is still refused.
+# [opened, edited, reopened]. Each condition of the exception has a row whose file meets every other condition, so a lint
+# that drops that one condition lets the file through and the row goes red:
+#   file name ........ pr-text-exact-line-other-file, pr-text-copy-other-file-name
+#   key `types` ...... pr-text-other-key-exact-value
+#   not quoted ....... pr-text-quoted-types-key
+#   not a list item .. pr-text-dash-types-item
+#   exact value ...... pr-text-types-labeled, pr-text-types-widened
+# A flow mapping (pr-text-flow-types) and every other filter under privacy-text.yml's own pull_request (pr-text-paths,
+# pr-text-paths-ignore, pr-text-branches) are refused as well.
 PT=privacy-text.yml
 ltwin pr-text-types-labeled $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    types: [labeled]/;}' pull-request-filter
 ltwin pr-text-types-widened $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    types: [opened, edited, reopened, labeled]/;}' pull-request-filter
@@ -531,6 +538,11 @@ ltwin pr-text-paths-ignore $PT $PT "s#$PRL#  pull_request:\n    paths-ignore: [\
 ltwin pr-text-branches $PT $PT "s#$PRL#  pull_request:\n    branches: [master]#" pull-request-filter
 ltwin pr-text-quoted-types-key $PT $PT 's/^    types: \[opened, edited, reopened\]$/    "types": [opened, edited, reopened]/' pull-request-filter
 ltwin pr-text-flow-types $PT $PT 's/^  pull_request:$/  pull_request: {types: [opened, edited, reopened]}/' pull-request-filter
+# the key test on its own: another filter key carrying the exact value (the paths / paths-ignore / branches rows above are
+# refused by the value test too, so they cannot tell whether the key is compared)
+ltwin pr-text-other-key-exact-value $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    paths: [opened, edited, reopened]/;}' pull-request-filter
+# the list-item test on its own: the same key and value behind a `- `
+ltwin pr-text-dash-types-item $PT $PT '/^  pull_request:$/{n;s/^    types: \[opened, edited, reopened\]$/    - types: [opened, edited, reopened]/;}' pull-request-filter
 # clean twins: a scratch copy of the real file under its own name (the exception is file-bound) passes; the same copy
 # saved under another name is refused, which is the file-name test.
 lclean pr-text-copy-passes $PT $PT 's/^name: privacy-text$/name: privacy-text-copy/'

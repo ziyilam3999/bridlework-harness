@@ -37,11 +37,15 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
-# The ONE named exception to the pull_request filter ban: privacy-text.yml may carry exactly the plain key line
-# `    types: [opened, edited, reopened]` under `  pull_request:`. The job scans the pull request body on edit, and a
-# pull_request trigger without types skips the edited event, so the types line has to stay. It holds only for that file
-# name (a renamed or copied file is refused), only for the key `types`, and only for that exact value: any other types
-# value, and paths / paths-ignore / branches / branches-ignore, stay refused there too.
+# The ONE named exception to the pull_request filter ban: privacy-text.yml may carry, under the `pull_request:` key of
+# `on:`, a filter line with the key `types` and the value `[opened, edited, reopened]`. The job scans the pull request
+# body on edit, and a pull_request trigger without types skips the edited event, so the types line has to stay. It holds
+# only for that file name (a renamed or copied file is refused), only for the key `types`, and only for that exact
+# value: any other types value, and paths / paths-ignore / branches / branches-ignore, stay refused there too.
+# The test reads the parsed line, not its spelling: file name privacy-text.yml, key `types` unquoted and not a `- ` list
+# item, and the value `[opened, edited, reopened]` once its outer whitespace is trimmed. The indent (any depth under the
+# pull_request key), the spaces around the colon and a trailing ` # comment` are not compared, so
+# `    types:   [opened, edited, reopened]   ` passes as well.
 PR_TEXT_WORKFLOW = "privacy-text.yml"
 PR_TEXT_TYPES = "[opened, edited, reopened]"
 
