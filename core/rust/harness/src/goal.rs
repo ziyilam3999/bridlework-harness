@@ -1,4 +1,4 @@
-//! `harness goal add | list | show | close | check` (std only, Unix; `docs/goal.md` is the contract). A goal is
+//! `harness goal add | list | show | close | reword | check` (std only, Unix; `docs/goal.md` is the contract). A goal is
 //! the parent of tickets with its own finish line, one per focus group (WAITING-232 A): goals that span tickets
 //! had no record and no finish line (WAITING-228), because the ticket schema and the plan index hold no goal or
 //! parent field. This module is the small store of goals, modelled on the owed store (`owed.rs`). The store file
@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal check --store <absolute-file> --id <id>";
+pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id>";
 
 /// At most this many bytes plus one are read; a store over this is a damaged store (exit 2).
 const STORE_CAP: u64 = 4 * 1024 * 1024;
@@ -49,7 +49,20 @@ pub struct CloseRow {
     pub reason: String,
 }
 
-/// One goal as the store holds it: added once, `open` until its close row sets `met` or `dropped`.
+/// One reword row: `{"op":"reword","id":..,"at":..,"by":..,"done_when":..,"reason":..}`. It moves the finish
+/// line of a goal (WAITING-229 Q4 A: reword, keep history): the line before it stays in the add row or in the
+/// reword row before, with its time and reason.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RewordRow {
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    pub done_when: String,
+    pub reason: String,
+}
+
+/// One goal as the store holds it: added once, `open` until its close row sets `met` or `dropped`. `done_when`
+/// is the line of the add row; the current finish line is the one of the last reword row, else that one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Goal {
     pub id: String,
@@ -59,13 +72,29 @@ pub struct Goal {
     pub add_at: String,
     pub source: String,
     pub status: String,
+    /// The reword rows of the id, in store order.
+    pub rewords: Vec<RewordRow>,
     /// The close row, once the goal is `met` or `dropped`.
     pub close: Option<CloseRow>,
+}
+
+impl Goal {
+    /// The current finish line: the `done_when` of the last reword row, else of the add row.
+    fn current_done_when(&self) -> &str {
+        self.rewords.last().map(|r| r.done_when.as_str()).unwrap_or(&self.done_when)
+    }
+
+    /// The `at` of the last row of the id, its last reword row or its add row. A close row and a reword row
+    /// compare their `at` with it.
+    fn last_at(&self) -> &str {
+        self.rewords.last().map(|r| r.at.as_str()).unwrap_or(&self.add_at)
+    }
 }
 
 enum Row {
     Add(AddRow),
     Close(CloseRow),
+    Reword(RewordRow),
 }
 
 // ---------------------------------------------------------------- field rules (one message each)
@@ -152,6 +181,15 @@ fn close_row_problem(r: &CloseRow) -> Option<String> {
         .or_else(|| if r.status == "met" { ref_problem(&r.reference) } else { line_problem(&r.reason, "reason") })
 }
 
+/// The reword-row rules, in the order they are checked: id, at, by, done_when (the add rule), reason.
+fn reword_row_problem(r: &RewordRow) -> Option<String> {
+    token_problem(&r.id, "id")
+        .or_else(|| at_problem(&r.at))
+        .or_else(|| token_problem(&r.by, "by"))
+        .or_else(|| done_when_problem(&r.done_when))
+        .or_else(|| line_problem(&r.reason, "reason"))
+}
+
 // ---------------------------------------------------------------- encode and parse
 
 /// The add row as one line without its newline, keys in the order this module writes.
@@ -178,6 +216,11 @@ fn encode_close(r: &CloseRow) -> String {
         jstr(&r.reference),
         jstr(&r.reason)
     )
+}
+
+/// The reword row as one line without its newline, keys in the order this module writes.
+fn encode_reword(r: &RewordRow) -> String {
+    format!("{{\"op\":\"reword\",\"id\":{},\"at\":{},\"by\":{},\"done_when\":{},\"reason\":{}}}", jstr(&r.id), jstr(&r.at), jstr(&r.by), jstr(&r.done_when), jstr(&r.reason))
 }
 
 /// Strict decode of one stored line without its newline. The reason is one of the store lint's literal
@@ -224,15 +267,26 @@ fn parse_row(line: &str) -> Result<Row, String> {
             }
             Ok(Row::Close(row))
         }
-        _ => Err("op must be add or close".to_string()),
+        Some("reword") => {
+            if !same_set(&mut vec!["op", "id", "at", "by", "done_when", "reason"]) {
+                return Err("the keys are not the key set of its op".to_string());
+            }
+            let row = RewordRow { id: get("id").unwrap(), at: get("at").unwrap(), by: get("by").unwrap(), done_when: get("done_when").unwrap(), reason: get("reason").unwrap() };
+            if let Some(m) = reword_row_problem(&row) {
+                return Err(m);
+            }
+            Ok(Row::Reword(row))
+        }
+        _ => Err("op must be add, close or reword".to_string()),
     }
 }
 
 /// The first privacy hit of one stored row as (field, classes), in key order.
 fn row_hit(ctx: &crate::scan::Ctx, row: &Row) -> Option<(&'static str, String)> {
-    let fields: [(&'static str, &str); 6] = match row {
-        Row::Add(r) => [("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("title", r.title.as_str()), ("done_when", r.done_when.as_str()), ("source", r.source.as_str())],
-        Row::Close(r) => [("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("status", r.status.as_str()), ("ref", r.reference.as_str()), ("reason", r.reason.as_str())],
+    let fields: Vec<(&'static str, &str)> = match row {
+        Row::Add(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("title", r.title.as_str()), ("done_when", r.done_when.as_str()), ("source", r.source.as_str())],
+        Row::Close(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("status", r.status.as_str()), ("ref", r.reference.as_str()), ("reason", r.reason.as_str())],
+        Row::Reword(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("done_when", r.done_when.as_str()), ("reason", r.reason.as_str())],
     };
     fields.iter().find_map(|(name, value)| {
         let hits = crate::scan::scan_text(ctx, "goal.store", value);
@@ -274,7 +328,7 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
             start = i + 1;
         }
     }
-    // The cross rules, row by row in file order (a close row names an earlier add row).
+    // The cross rules, row by row in file order (a close row and a reword row name an earlier add row).
     let mut goals: Vec<Goal> = Vec::new();
     for (line, row) in &rows {
         match row {
@@ -290,8 +344,22 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
                         add_at: a.at.clone(),
                         source: a.source.clone(),
                         status: "open".to_string(),
+                        rewords: Vec::new(),
                         close: None,
                     });
+                }
+            }
+            Row::Reword(r) => {
+                let Some(pos) = goals.iter().position(|g| g.id == r.id) else {
+                    problems.push((*line, "reword names no earlier added id".to_string()));
+                    continue;
+                };
+                if goals[pos].status != "open" {
+                    problems.push((*line, "reword follows the close of its id".to_string()));
+                } else if r.at.as_str() < goals[pos].last_at() {
+                    problems.push((*line, "reword is before the last row of its id".to_string()));
+                } else {
+                    goals[pos].rewords.push(r.clone());
                 }
             }
             Row::Close(c) => {
@@ -301,7 +369,7 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
                 };
                 if goals[pos].status != "open" {
                     problems.push((*line, "id is closed twice".to_string()));
-                } else if c.at.as_str() < goals[pos].add_at.as_str() {
+                } else if c.at.as_str() < goals[pos].last_at() {
                     problems.push((*line, "close is before the time the id was added".to_string()));
                 } else {
                     goals[pos].status = c.status.clone();
@@ -375,8 +443,9 @@ fn append_line(f: &mut fs::File, line: &str) -> Result<(), ()> {
 
 // ---------------------------------------------------------------- flags
 
-/// The `--flag value` parser of add, close, show and check: each listed flag at most once, one value (a value
-/// that starts with `--` is taken as the value; a first `--testmode` and its word were taken by the global parser).
+/// The `--flag value` parser of add, close, reword, show and check: each listed flag at most once, one value
+/// (a value that starts with `--` is taken as the value; a first `--testmode` and its word were taken by the
+/// global parser).
 fn take_value_flags(a: &[String], allowed: &[&str]) -> Result<std::collections::HashMap<String, String>, String> {
     let mut m = std::collections::HashMap::new();
     let mut it = a.iter();
@@ -534,7 +603,7 @@ fn add_cmd(rest: &[String], testmode: bool) -> i32 {
 /// `harness goal list --store <absolute-file> [--open]`: flags and store path (2), the privacy list (2), the
 /// stat, the read-only open and the shared lock (2), the store lint (2), then the listing: one line per goal
 /// in the order of its add row, then one count line. Ids, state words and counts only: no title, done_when,
-/// source, ref or reason text is printed. list writes nothing.
+/// source, ref or reason text is printed, and a reword row changes nothing here. list writes nothing.
 fn list_cmd(rest: &[String], testmode: bool) -> i32 {
     let (store_flag, open_only) = match take_list_flags(rest) {
         Ok(v) => v,
@@ -574,7 +643,9 @@ fn list_cmd(rest: &[String], testmode: bool) -> i32 {
 /// `harness goal show --store <absolute-file> --id <id>`: flags (2), store path (2), the id rule (1), the
 /// privacy list (2), the scan of the id (1: it is printed), the stat, the read-only open and the shared lock
 /// (2), the store lint (2), then the goal's lines. Unlike `owed list`, `show` prints the stored text; the
-/// rows were scanned on write and are scanned again on this read.
+/// rows were scanned on write and are scanned again on this read. A goal with no reword row prints as it
+/// always did; with n reword rows the current line is the `done_when`, a `done_when_changes: <n>` line
+/// follows it, and one `reworded` line per reword comes after the `added` line.
 fn show_cmd(rest: &[String], testmode: bool) -> i32 {
     let o = match take_value_flags(rest, &["store", "id"]) {
         Ok(o) => o,
@@ -611,8 +682,16 @@ fn show_cmd(rest: &[String], testmode: bool) -> i32 {
     };
     println!("goal id={} state={}", g.id, g.status);
     println!("title: {}", g.title);
-    println!("done_when: {}", g.done_when);
+    println!("done_when: {}", g.current_done_when());
+    if !g.rewords.is_empty() {
+        println!("done_when_changes: {}", g.rewords.len());
+    }
     println!("added {} by {} source: {}", g.add_at, g.added_by, g.source);
+    // Each reword line names the line it replaced: the one of the reword row before, else of the add row.
+    for (i, r) in g.rewords.iter().enumerate() {
+        let was = if i == 0 { g.done_when.as_str() } else { g.rewords[i - 1].done_when.as_str() };
+        println!("reworded {} by {} was: {was} reason: {}", r.at, r.by, r.reason);
+    }
     if let Some(c) = &g.close {
         if c.status == "met" {
             println!("closed {} by {} ref: {}", c.at, c.by, c.reference);
@@ -664,9 +743,9 @@ fn close_cmd(rest: &[String], testmode: bool) -> i32 {
     if g.status != "open" {
         return refuse("id is already closed");
     }
-    // Both times have one fixed format, so a string compare is a time compare. An open goal has one earlier
-    // row, its add row: the last row of the id.
-    if row.at.as_str() < g.add_at.as_str() {
+    // Both times have one fixed format, so a string compare is a time compare. The last row of an open goal
+    // is its add row, or its last reword row once the finish line moved.
+    if row.at.as_str() < g.last_at() {
         return refuse("at is before the time the id was added");
     }
     match append_line(&mut file, &encode_close(&row)) {
@@ -678,10 +757,67 @@ fn close_cmd(rest: &[String], testmode: bool) -> i32 {
     }
 }
 
+/// `harness goal reword --store <absolute-file> --id <id> --at <t> --by <tag> --done-when <line>
+/// --reason <line>`: flags (2), store path (2), the reword-row rules (1), the privacy list (2), the scan of
+/// the new row (1), the stat, open, exclusive lock and store lint of add (2), then the id checks (1) and one
+/// appended, synced reword row. The row moves the finish line of the goal and keeps the old line, with its
+/// time and reason, in the row it came from (WAITING-229 Q4 A: reword, keep history).
+fn reword_cmd(rest: &[String], testmode: bool) -> i32 {
+    let o = match take_value_flags(rest, &["store", "id", "at", "by", "done-when", "reason"]) {
+        Ok(o) => o,
+        Err(m) => return fail(&m),
+    };
+    for k in ["store", "id", "at", "by", "done-when", "reason"] {
+        if !o.contains_key(k) {
+            return fail(&format!("--{k} is required"));
+        }
+    }
+    let store = match store_path(&o["store"]) {
+        Ok(p) => p,
+        Err(m) => return fail(&m),
+    };
+    let row = RewordRow { id: o["id"].clone(), at: o["at"].clone(), by: o["by"].clone(), done_when: o["done-when"].clone(), reason: o["reason"].clone() };
+    if let Some(m) = reword_row_problem(&row) {
+        return refuse(&m);
+    }
+    let list = match privacy_list(false) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    let ctx = crate::scan::Ctx { list: &list, testmode };
+    if let Some(m) = scan_hit(&ctx, "goal.reword", &[("id", &row.id), ("at", &row.at), ("by", &row.by), ("done_when", &row.done_when), ("reason", &row.reason)]) {
+        return refuse(&m);
+    }
+    let (mut file, goals) = match locked_goals(&store, true, &ctx) {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let Some(g) = goals.iter().find(|g| g.id == row.id) else {
+        return refuse("id is not in the store");
+    };
+    if g.status != "open" {
+        return refuse("id is already closed");
+    }
+    if row.at.as_str() < g.last_at() {
+        return refuse("at is before the last row of the id");
+    }
+    if row.done_when == g.current_done_when() {
+        return refuse("done_when is the current finish line of the id");
+    }
+    match append_line(&mut file, &encode_reword(&row)) {
+        Ok(()) => {
+            println!("goal reworded id={} changes={}", row.id, g.rewords.len() + 1);
+            0
+        }
+        Err(()) => fail("the goal store cannot be written"),
+    }
+}
+
 /// `harness goal check --store <absolute-file> --id <id>`: flags (2), store path (2), the id rule (1, on
 /// stderr, before the store is read), the privacy list (2), the scan of the id (1), the stat, the read-only
 /// open and the shared lock (2), the store lint (2), then the verdict. A damaged store is exit 2: `check`
-/// never prints `goal ok` for a store it could not read whole.
+/// never prints `goal ok` for a store it could not read whole. `check` judges open or closed only: a reword
+/// row does not change its verdict.
 fn check_cmd(rest: &[String], testmode: bool) -> i32 {
     let o = match take_value_flags(rest, &["store", "id"]) {
         Ok(o) => o,
@@ -728,9 +864,9 @@ fn check_cmd(rest: &[String], testmode: bool) -> i32 {
     }
 }
 
-/// `harness goal add | list | show | close | check` (WAITING-228): the entry point, after the global
-/// `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus group, and ask
-/// rows name it in the ledger (WAITING-232 A).
+/// `harness goal add | list | show | close | reword | check` (WAITING-228): the entry point, after the
+/// global `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus group, and
+/// ask rows name it in the ledger (WAITING-232 A).
 pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
         eprintln!("{GOAL_USAGE}");
@@ -741,6 +877,7 @@ pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
         "list" => list_cmd(rest, testmode),
         "show" => show_cmd(rest, testmode),
         "close" => close_cmd(rest, testmode),
+        "reword" => reword_cmd(rest, testmode),
         "check" => check_cmd(rest, testmode),
         _ => {
             eprintln!("{GOAL_USAGE}");

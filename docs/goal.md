@@ -4,7 +4,8 @@ A goal is the parent of tickets with its own finish line, one per focus group (W
 spans tickets had no record and no finish line: the ticket schema (`ticket.rs`, its key list) and the plan
 index (`plan_index.rs`, its eight keys) have no goal or parent field, so work under "video 1" kept going into
 new tools. The goal store is the small ledger that fixes that: an add row when the operator says yes to a
-goal, and a close row when it is met (with proof pointers) or dropped (with a reason).
+goal, a reword row when its finish line moves, and a close row when it is met (with proof pointers) or
+dropped (with a reason).
 
 **The store file is not in this repo.** It lives in the private overlay, like the owed store and the friction
 inbox. It is named by `--store <absolute-file>` on each verb (a relative value is exit 2); there is no config
@@ -13,16 +14,18 @@ start a second store. The file is append-only JSON lines. No clock runs in these
 
 ## The rows
 
-Two row shapes, each one JSON object of string values, keys written in this order (a reader accepts any key
+Three row shapes, each one JSON object of string values, keys written in this order (a reader accepts any key
 order but exactly the key set of its op; any other key set is store damage):
 
 ```
 {"op":"add","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"video 1 ships","done_when":"the first video is published","source":"pr:owner/repo#7"}
+{"op":"reword","id":"gs-video-1","at":"2026-11-27T00:40:00Z","by":"orch-a","done_when":"the first video is published and linked from the menu","reason":"WAITING-229: the operator asked for a link"}
 {"op":"close","id":"gs-harness","at":"2026-11-27T01:16:00Z","by":"orch-a","status":"met","ref":"pr:owner/repo#9","reason":""}
 ```
 
 Both keys `ref` and `reason` are present on a close row; the one that does not apply is empty. The state of
-an id is `open` after its add row, and `met` or `dropped` after its close row.
+an id is `open` after its add row, and `met` or `dropped` after its close row; a reword row does not change
+it.
 
 | field | rule |
 |---|---|
@@ -38,9 +41,14 @@ an id is `open` after its add row, and `met` or `dropped` after its close row.
 Pairing: `met` needs `--ref` and takes no `--reason`; `dropped` needs `--reason` and takes no `--ref`.
 Pairing is judged on values: an empty `--ref` or `--reason` counts as not given. A close row is checked in the
 order id, at, by, status, pairing, then ref (met) or reason (dropped); an add row in the order id, at, by,
-title, done_when, source. No refusal message echoes a field value, except the id in the stdout
-`goal refused id=<id> reason=<reason>` line of `check` and `show` (the id is scanned against the privacy list
-first).
+title, done_when, source; a reword row in the order id, at, by, done_when, reason. No refusal message echoes
+a field value, except the id in the stdout `goal refused id=<id> reason=<reason>` line of `check` and `show`
+(the id is scanned against the privacy list first).
+
+**The finish line and its changes (WAITING-229 Q4 A: reword, keep history).** The current finish line of a
+goal is the `done_when` of its last reword row, else of its add row. Each reword row carries the new line and
+the reason it moved; the line it replaced stays where it was, in the add row or in the reword row before,
+with its own time. `goal show` counts the changes and prints each old line (see `harness goal show`).
 
 **The id convention.** One id per focus group, named for the group: `gs-video-1`, `bw-harness-running`. The
 id is the one goal id rule; the ticket side (T2) uses the same rule. A new goal needs the operator's yes in
@@ -59,6 +67,7 @@ harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> -
 harness goal list --store <absolute-file> [--open]
 harness goal show --store <absolute-file> --id <id>
 harness goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>)
+harness goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line>
 harness goal check --store <absolute-file> --id <id>
 ```
 
@@ -119,6 +128,24 @@ added <at> by <by> source: <source>
 For a closed goal the first line has `state=<met|dropped>` and one last line follows:
 `closed <at> by <by> ref: <ref>` (met) or `closed <at> by <by> reason: <reason>` (dropped).
 
+**A goal with no reword row shows exactly as above**: the output of `show` is unchanged by `reword` when
+there is no reword row, with no count line. With n reword rows (n >= 1), `done_when:` prints the current
+line (the line of the last reword row), the next line is `done_when_changes: <n>`, and after the `added`
+line comes one line per reword in store order, `reworded <at> by <by> was: <the line before it> reason:
+<reason>`, then the closed line if any. For two rewords of the goal above:
+
+```
+goal id=gs-video-1 state=open
+title: video 1 ships
+done_when: the first video is published, linked and reviewed
+done_when_changes: 2
+added 2026-11-26T23:49:00Z by orch-a source: pr:owner/repo#7
+reworded 2026-11-27T00:40:00Z by orch-a was: the first video is published reason: WAITING-229: the operator asked for a link
+reworded 2026-11-27T02:00:00Z by orch-a was: the first video is published and linked from the menu reason: the review step was added
+```
+
+The first `was:` line is the `done_when` of the add row; each next one is the line of the reword row before.
+
 **A chosen difference from the owed store:** `show` prints stored text (title, done_when, source, ref,
 reason), which `owed list` never does. The rows were scanned on write, and every read scans every stored row
 again (see Privacy), so nothing reaches stdout that has not passed the scan under the list of this run.
@@ -130,13 +157,39 @@ field rules (a `--status` other than `met` or `dropped`, a bad `--ref` pointer, 
 `--reason` that is blank, holds a control character or is over 500 bytes: exit 1 naming the field); the
 privacy list; the privacy scan of id, at, by, status, ref, reason; steps (6) to (9) of add; then, exit 1
 with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the time the id
-was added` (both times have one fixed format, so a string compare is a time compare; an open goal has one
-earlier row, its add row); then one close row is written and synced. Success: exit 0, stdout
-`goal closed id=<id> state=<met|dropped>`.
+was added` (both times have one fixed format, so a string compare is a time compare; the time compared is
+the one of the last row of the id, its add row or, once the finish line moved, its last reword row); then
+one close row is written and synced. Success: exit 0, stdout `goal closed id=<id> state=<met|dropped>`.
 
 A close of `met` needs a valid `--ref` (plan 5.14: "a close row is `met` with proof pointers (the inbox proof
 grammar)"; the WAITING-229 pass field): the gs-video-1 goal closes only with a proof pointer. `met` with no
 `--ref`, an empty `--ref`, or a `--ref` that is not a pointer list is exit 1.
+
+### `harness goal reword`
+
+A finish line that moves is changed with `reword`, never by a second add row of the id (that is exit 1,
+repeated id) and never by editing the store: the old line stays, with its time and reason (WAITING-229 Q4
+A: "Reword, keep history"). `list` and `check` do not change with a reword row: `list` prints ids, states
+and counts, and `check` judges open or closed only.
+
+Checks, in this order: flags (an unknown option, an unexpected argument, a flag given twice or missing its
+value is exit 2; a missing required flag is exit 2 in usage order: store, id, at, by, done-when, reason);
+`--store` absolute; the reword-row field rules, exit 1 naming the field:
+
+- `id` and `by`: the token rule (a malformed id such as `A63` is exit 1 before the privacy list is looked for)
+- `at`: a real UTC time (so `2026-02-30T00:00:00Z` is refused)
+- `done_when`: the add rule: one non-blank line of at most 500 bytes, no control character (a tab is one),
+  and not only `-`, `tbd` or `?`
+- `reason`: one non-blank line of at most 500 bytes (never empty: a moved line has a reason)
+
+then the privacy list (exit 2 without it: an unscanned row is never stored); the privacy scan of id, at,
+by, done_when, reason (exit 1 naming the field and the classes); steps (6) to (9) of add; then, exit 1 with
+the store unchanged: `id is not in the store`, `id is already closed` (a `met` or `dropped` goal is history),
+`at is before the last row of the id` (earlier than the add row or than the last reword row; the same time
+is accepted), `done_when is the current finish line of the id` (a reword must move the line; the line of an
+earlier reword is a line the goal may move back to); then one reword row is written and synced. Success:
+exit 0, stdout `goal reworded id=<id> changes=<n>`, where n is the number of reword rows of the id after this
+one. A refusal in any step before the write leaves the store byte for byte unchanged.
 
 ### `harness goal check`
 
@@ -161,8 +214,8 @@ set, else `HARNESS_PRIVACY_LIST`; `HARNESS_PRIVACY_OLD_LIST` adds the drift chec
 exits 2 for a call with valid flags and fields. As in `owed add`, the field rules come first: a call with a
 bad field or a malformed id exits 1 before the privacy list is looked for.
 
-- add and close scan every field of the new row before the store is opened: a hit is exit 1 naming the field
-  and the classes, and nothing is written.
+- add, close and reword scan every field of the new row before the store is opened: a hit is exit 1 naming
+  the field and the classes, and nothing is written.
 - Every verb scans every stored row on every read, as the owed store lint does. A stored row that holds a
   token of the list (for example a token added to the list after the row was written) makes every verb exit
   2 with `the goal store has a privacy hit at line <n> in field <name> (<classes>)`, naming the line and the
@@ -181,11 +234,13 @@ One criterion for every verb: at most 4194305 bytes are read through the locked 
 - `harness: error: the goal store is not utf-8`
 - `harness: error: the goal store has a torn last line at line <n>` (a last line with no newline)
 - `harness: error: the goal store has a bad row at line <n>: <reason>` for the first bad line, where
-  `<reason>` is one of: `not one JSON object of strings` (a CR LF line end is such a row), `op must be add or
-  close`, `the keys are not the key set of its op`, a field rule reason (a blank `done_when`, or one that is
-  only `-`, `tbd` or `?`, is one: add never writes such a row; a blank or multi-line `reason` on a stored
-  close row is one too), `id is added twice`, `close names no earlier added id`, `id is closed twice`,
-  `close is before the time the id was added`
+  `<reason>` is one of: `not one JSON object of strings` (a CR LF line end is such a row), `op must be add,
+  close or reword`, `the keys are not the key set of its op`, a field rule reason (a blank `done_when`, or
+  one that is only `-`, `tbd` or `?`, is one on an add row or on a reword row: neither writes such a row; a
+  blank or multi-line `reason` on a stored close row or reword row is one too), `id is added twice`, `close
+  names no earlier added id`, `id is closed twice`, `close is before the time the id was added`, `reword
+  names no earlier added id` (a reword row before the add row of its id), `reword follows the close of its
+  id`, `reword is before the last row of its id` (earlier than the add row or than the reword row before)
 - `harness: error: the goal store has a privacy hit at line <n> in field <name> (<classes>)` for the first
   hit over the stored fields in line order
 
@@ -200,6 +255,8 @@ trimmed by hand.
 - `source` is required and is a pointer list: a new goal needs the operator's yes.
 - Two more verbs: `show` prints the stored text; `check` gives the open or not-open verdict of one goal on
   stdout.
+- One more verb and a third row: `reword` moves the finish line of a goal and keeps each old line with its
+  time and reason; the owed store has no such row.
 - No `--ask` and no `--group` flag.
 
 A value that starts with `--` is taken as the value. The one exception is the global flag: `harness` takes
@@ -210,5 +267,5 @@ or the value of the flag before it.
 
 ## Not in scope here
 
-`goal reword` (T1b); any change to the ticket schema or intake (T2); bw (T3); the live store and the first
-goal records (T4). Tracking is in the plan (plan 5.14: "Tracked in the Job log rows of the goal tickets").
+Any change to the ticket schema or intake (T2); bw (T3); the live store and the first goal records (T4).
+Tracking is in the plan (plan 5.14: "Tracked in the Job log rows of the goal tickets").
