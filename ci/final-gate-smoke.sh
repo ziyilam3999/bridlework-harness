@@ -675,7 +675,7 @@ ltwin final-gate-job-renamed $FG $FG 's#^    runs-on: ubuntu-latest$#    name: F
 lclean step-named-gate rust-test.yml rust-test.yml 's#name: Build and test#name: gate#'
 lclean step-named-final-gate rust-test.yml rust-test.yml 's#name: Build and test#name: final-gate#'
 
-# C5 merge key, every workflow: `<<` as a key refuses with merge-key in each spelling (plain, "quoted", 'quoted', a space
+# C5 merge key (the forms the lint lists at MERGE_KEY_RE): `<<` as a key refuses with merge-key in each spelling (plain, "quoted", 'quoted', a space
 # before the colon, a `- ` list item, a flow mapping on the pull_request: line); a `<<` inside a comment, or inside a value
 # with a letter before it, is not a key. The planted copies are built from the live rust-test.yml, one line under pull_request.
 RT=rust-test.yml
@@ -686,7 +686,13 @@ ltwin merge-key-space-before-colon $RT $RT 's#^  pull_request:$#  pull_request:\
 ltwin merge-key-list-item $RT $RT 's#^  pull_request:$#  pull_request:\n    - <<: x#' merge-key
 ltwin merge-key-flow $RT $RT 's#^  pull_request:$#  pull_request: {<<: *f}#' merge-key
 ltwin merge-key-flow-quoted $RT $RT 's#^  pull_request:$#  pull_request: {"<<": *f}#' merge-key
-lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
+# the four forms of fix round 2: a `<<` key after a quoted ` #` in a flow mapping, an explicit key `? <<` (its `:` on the next
+# line), a double-quoted key with a backslash escape (`\x3c<` reads as `<<`), and a leading byte order mark before `<<` on line 1
+ltwin merge-key-after-quoted-hash $RT $RT 's|^  pull_request:$|  pull_request: {"a #": 1, <<: *f}|' merge-key
+ltwin merge-key-explicit-key $RT $RT 's#^  pull_request:$#  pull_request:\n    ? <<\n    : {paths: [x]}#' merge-key
+ltwin merge-key-escaped-key $RT $RT 's#^  pull_request:$#  pull_request:\n    "\\x3c<": {paths: [x]}#' merge-key
+ltwin merge-key-bom-line-1 $RT $RT "1s#^#$(printf '\357\273\277')<<: *x\n#" merge-key
+lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|' $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
 lclean merge-key-trailing-comment $RT $RT 's|^    branches: \[master\]$|& # <<: x|'
 lclean merge-key-inside-a-value $RT $RT 's#^(        run: sh ci/rust-test\.sh)$#        run: echo "a<<:b"#'
 # the committed fixture: a copy of rust-test.yml with the plain merge key under pull_request (line 5)

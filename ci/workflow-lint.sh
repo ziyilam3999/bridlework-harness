@@ -3,7 +3,9 @@
 # Layout assumed: jobs at 2 spaces, job keys at 4, steps ("- ") at 6.
 # Exit 0 clean, 1 at least one refusal (file:line:rule printed, never content), 2 usage or unreadable file.
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
-# and the files named after it are still linted. A YAML merge key (`<<` as a key) is refused as merge-key in every file.
+# and the files named after it are still linted. A YAML merge key is refused as merge-key in every file, in the forms listed
+# at MERGE_KEY_RE (`<<` as a key in its plain, quoted and flow spellings, `? <<`, a double-quoted key with a backslash
+# escape), after a leading byte order mark is dropped; other YAML spellings of the key are not refused.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 if [ "$#" -eq 0 ]; then
   # GitHub runs both spellings, so the default list covers both (a missing pattern is skipped, not an error).
@@ -36,13 +38,20 @@ SECRET_WD = "core/rust"        # the engine build dir: allowed as a working-dire
 FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore", "types"}
 # A YAML mapping key, with optional quotes and optional space before the colon: `if: x`, `"if": x`, `'if' : x`.
 KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s*:(?:\s+(.*))?$""")
-# A YAML merge key, in every workflow file (KEY_RE does not match `<<`, so the rules that read a key never saw it, and only
-# final-gate.yml refused it by its strict line shape): `<<` as a key, quoted with " or ' or not, with or without `- ` before
-# it, with or without a space before the colon, at the start of a line or inside a flow mapping `{...}`. Whether GitHub
-# honours a merge key was not measured, so the lint refuses it. Read on the comment-stripped line (code()), so a `<<` inside a
-# comment is not a refusal. The char before the key is the line start, a space, `{` or `,`, never a letter, a digit or a
-# quote: `run: echo "a<<:b"` is a value, not a key.
-MERGE_KEY_RE = re.compile(r"""(?:^|[\s{,])(?:-\s+)?(?:"<<"|'<<'|<<)\s*:""")
+# A YAML merge key (KEY_RE does not match `<<`, so the rules that read a key never saw it, and only final-gate.yml refused it
+# by its strict line shape). Whether GitHub honours a merge key was not measured, so the lint refuses these forms in every
+# workflow file, rule merge-key (merge_key() below; the leading BOM of a file is dropped first):
+#   - `<<` as a key, quoted with " or ' or not, with or without `- ` before it, with or without a space before the colon,
+#     at the start of a line or inside a flow mapping `{...}`, also after a flow-mapping key that holds ` #` in quotes;
+#   - an explicit key `? <<` (plain or quoted), whose `:` is on a later line;
+#   - any double-quoted key that holds a backslash escape (`"\x3c<": v` reads as `<<`; the lint cannot tell what an escape
+#     decodes to, so it refuses them all), also as an explicit key `? "..."`.
+# Not refused: other YAML spellings of the key (an alias, an anchor or a tag standing for it, a block-scalar line, a key
+# split over lines), and a `<<` inside a comment. The char before the key is the line start, a space, `{` or `,`, never a
+# letter, a digit or a quote: `run: echo "a<<:b"` is a value, not a key.
+MERGE_KEY_RE = re.compile(r"""(?:^|[\s{,])(?:[-?]\s+)?(?:"<<"|'<<'|<<)\s*:""")
+MERGE_EXPLICIT_RE = re.compile(r"""(?:^|[\s{,])\?\s+(?:"<<"|'<<'|<<)\s*(?:$|[,}:])""")
+QKEY_RE = re.compile(r"""(?:^|[\s{,])(\?\s+|-\s+)?("(?:[^"\\]|\\.)*")\s*(:|$|[,}])""")
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
@@ -97,6 +106,62 @@ def code(line):
     return re.sub(r"\s+#.*$", "", line.rstrip())
 
 
+def live(line):
+    """The line without its YAML comment: cut at the first `#` that is at the line start or after a space or tab and is not
+    inside a quoted scalar. A quote opens a scalar only where a scalar starts (line start, after `- `, `? `, `: `, `{`, `[`,
+    `,`, or after an anchor or tag); an unterminated quote keeps the rest of the line (more text is read, never less)."""
+    n = len(line)
+    i = 0
+    start = True
+    tok = ""
+    while i < n:
+        ch = line[i]
+        if ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+        if start and ch in "\"'":
+            i += 1
+            while i < n:
+                if ch == '"' and line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == ch:
+                    if ch == "'" and line[i + 1:i + 2] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+            i += 1
+            start = False
+            tok = ""
+            continue
+        if ch in " \t":
+            if tok[:1] in ("&", "!"):
+                start = True
+            tok = ""
+        elif ch in "{[,":
+            start = True
+            tok = ""
+        elif ch in "-?:" and line[i + 1:i + 2] in ("", " ", "\t"):
+            start = True
+            tok = ""
+        else:
+            start = False
+            tok += ch
+        i += 1
+    return line
+
+
+def merge_key(line):
+    """True when the raw line holds a merge key in one of the refused forms (see MERGE_KEY_RE)."""
+    c = live(line)
+    if MERGE_KEY_RE.search(c) or MERGE_EXPLICIT_RE.search(c):
+        return True
+    for m in QKEY_RE.finditer(c):
+        if "\\" in m.group(2) and (m.group(3) == ":" or (m.group(1) or "").startswith("?")):
+            return True
+    return False
+
+
 def indent(line):
     n = len(line) - len(line.lstrip())
     if line.lstrip().startswith("- "):
@@ -131,8 +196,8 @@ def section(cl, key):
     return (start, len(cl)) if start is not None else None
 
 
-def lint_14c(path, cl):
-    """Rules that stop a gate being switched off. All file-local."""
+def lint_14c(path, cl, lines):
+    """Rules that stop a gate being switched off. All file-local. cl: the comment-stripped lines; lines: the raw ones."""
     bad = []
     name = os.path.basename(path)
     fg = name == "final-gate.yml"
@@ -159,6 +224,9 @@ def lint_14c(path, cl):
                 in_pr = True
                 pr_ind = k[0]
     for i, c in enumerate(cl):
+        # merge key, the refused forms, read on the raw line (its own comment cut), in every workflow
+        if merge_key(lines[i]):
+            bad.append((i + 1, "merge-key"))
         if not c.strip():
             continue
         n = i + 1
@@ -166,9 +234,6 @@ def lint_14c(path, cl):
         # fail-swallow, every workflow
         if re.search(r"\|\|\s*(true|exit\s+0)\s*[\"']?\s*$", c):
             bad.append((n, "fail-swallow"))
-        # merge key, every workflow
-        if MERGE_KEY_RE.search(c):
-            bad.append((n, "merge-key"))
         # caches
         if re.search(r"uses[\"']?\s*:\s*[\"']?[^\s\"']*cache", c, re.I):
             bad.append((n, "cache-action"))
@@ -376,7 +441,10 @@ def read_text(path):
     or (None, line): the 1-based line of the first byte that is not valid UTF-8. Nothing is printed here."""
     data = open(path, "rb").read()
     try:
-        return re.sub(r"\r\n?", "\n", data.decode("utf-8")), None
+        text = data.decode("utf-8")
+        if text.startswith("﻿"):
+            text = text[1:]     # a leading byte order mark is not part of line 1 (`\s` does not match it)
+        return re.sub(r"\r\n?", "\n", text), None
     except UnicodeDecodeError as e:
         return None, data[:e.start].count(b"\n") + 1
 
@@ -463,7 +531,7 @@ def lint(path, lines):
     for i, c in enumerate(cl):
         if "secrets." in c and i not in covered:
             bad.append((i + 1, "secret-outside-scan-step"))
-    bad.extend(lint_14c(path, cl))
+    bad.extend(lint_14c(path, cl, lines))
     # by name, or by content (a renamed or copied workflow that reads the list secret is held to the same rule)
     if os.path.basename(path) in SECRET_WORKFLOWS or "PRIVACY_LIST" in "\n".join(lines):
         bad.extend(secret_keys_bad(cl, rel_ok))
