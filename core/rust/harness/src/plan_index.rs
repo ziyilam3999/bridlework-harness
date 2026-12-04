@@ -35,7 +35,8 @@ fn pr_name_ok(s: &str) -> bool {
 /// A PR pointer, the one other form of a `tickets` element: exactly `pr:<owner>/<repo>#<n>`. Owner and repo are 1 to 100
 /// bytes of ASCII letters, digits, dot, underscore or hyphen each, with one slash between; n is 1 to 9 digits with no leading
 /// zero. Lower-case `pr:` only, no blank. A pointer is proof the plan writer recorded for a row built by a pull request: the
-/// reader makes no network call and does not judge the pull request. Only `tickets` takes it; `id_ok` is the rule everywhere else.
+/// reader makes no network call and does not judge the pull request. Only `tickets` takes it; a row `id`, a ticket's
+/// `main_plan_ref` elements, `--ticket`, and ticket and done record file names still require `id_ok`.
 pub fn pr_pointer_ok(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("pr:") else { return false };
     let Some((name, number)) = rest.split_once('#') else { return false };
