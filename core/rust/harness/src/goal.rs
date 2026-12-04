@@ -150,12 +150,13 @@ impl Goal {
         }
     }
 
-    /// True when a pause mark of the id is open (written, and not unmarked or closed).
-fn is_paused(&self) -> bool {
-    self.paused
-}
+    /// True when a pause mark was written on the id and not unmarked; callers check the goal's status first,
+    /// since closing a goal leaves this flag unchanged.
+    fn is_paused(&self) -> bool {
+        self.paused
+    }
 
-/// A block mark of the id is open at `at`: one was written, no block unmark ended it, and `at` is before
+    /// A block mark of the id is open at `at`: one was written, no block unmark ended it, and `at` is before
     /// its `until` (both have one fixed format, so a string compare is a time compare). One past its `until`
     /// is ended, and may be renewed by a new mark.
     fn block_open_at(&self, at: &str) -> bool {

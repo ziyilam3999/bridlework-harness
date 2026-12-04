@@ -257,9 +257,9 @@ one. A refusal in any step before the write leaves the store byte for byte uncha
 Checks, in this order:
 
 - flags, exit 2: a missing required flag in usage order (store, id, at, by, kind), then for `block` waiting
-  and until, for `pause` ref; a missing `--kind`, or one other than `block` or `pause`, is `kind must be block
-  or pause`; a flag of the other kind is refused (`--ref` with `block`, `--waiting` or `--until` with `pause`),
-  as is an unknown option;
+  and until, for `pause` ref; a missing `--kind` is `--kind is required`; one other than `block` or `pause` is
+  `kind must be block or pause`; a flag of the other kind is refused (`--ref` with `block`, `--waiting` or
+  `--until` with `pause`), as is an unknown option;
 - `--store` absolute, else exit 2;
 - the mark-row rules, exit 1 naming the field: the token rule for `id` and `by`; `at` a real UTC time;
   `waiting` is `WAITING-` then 1 to 9 digits with no leading zero; `until` a real UTC time, later than `at`
