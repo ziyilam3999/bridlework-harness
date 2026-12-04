@@ -1,11 +1,11 @@
 # The goal store (WAITING-228)
 
 A goal is the parent of tickets with its own finish line, one per focus group (WAITING-232 A). A goal that
-spans tickets had no record and no finish line: the ticket schema (`ticket.rs`, its key list) and the plan
-index (`plan_index.rs`, its eight keys) have no goal or parent field, so work under "video 1" kept going into
-new tools. The goal store is the small ledger that fixes that: an add row when the operator says yes to a
-goal, a reword row when its finish line moves, and a close row when it is met (with proof pointers) or
-dropped (with a reason).
+spans tickets had no record and no finish line: the ticket schema and the plan index had no goal or parent
+field, so work under "video 1" kept going into new tools. The goal store is the small ledger that fixes that:
+an add row when the operator says yes to a goal, a reword row when its finish line moves, and a close row when
+it is met (with proof pointers) or dropped (with a reason). A ticket names its goal in its `goal` key, judged by
+`ticket intake --goal-store` (see the ticket side below).
 
 **The store file is not in this repo.** It lives in the private overlay, like the owed store and the friction
 inbox. It is named by `--store <absolute-file>` on each verb (a relative value is exit 2); there is no config
@@ -51,8 +51,8 @@ the reason it moved; the line it replaced stays where it was, in the add row or 
 with its own time. `goal show` counts the changes and prints each old line (see `harness goal show`).
 
 **The id convention.** One id per focus group, named for the group: `gs-video-1`, `bw-harness-running`. The
-id is the one goal id rule; the ticket side (T2) uses the same rule. A new goal needs the operator's yes in
-`--source`: the pointer names where the yes was given.
+id is the one goal id rule, and the `goal` key of a ticket uses it too (see the ticket side below). A new goal
+needs the operator's yes in `--source`: the pointer names where the yes was given.
 
 **There is no `--ask` and no `--group` flag.** The goal is the focus group, and ask rows name it in the
 ledger (WAITING-232 A); there is no friction-group goal (WAITING-233 A). Either one is an unknown option,
@@ -224,6 +224,9 @@ bad field or a malformed id exits 1 before the privacy list is looked for.
   of the id (exit 1) come before the store is read.
 - `show` and `check` print the id, so the id is scanned too: an id holding a deny token is exit 1 on stderr
   and is never printed.
+- `ticket intake --goal-store` scans the `goal` value of the ticket before it asks the store: a hit is exit 1
+  `harness: ticket refused: goal: privacy hit (<classes>)`, and the value is never printed. The store rows
+  are scanned on that read as on every other.
 
 ## The store lint
 
@@ -267,5 +270,5 @@ or the value of the flag before it.
 
 ## Not in scope here
 
-Any change to the ticket schema or intake (T2); bw (T3); the live store and the first goal records (T4).
+bw (T3); the live store and the first goal records (T4).
 Tracking is in the plan (plan 5.14: "Tracked in the Job log rows of the goal tickets").

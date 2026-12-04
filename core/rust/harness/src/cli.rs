@@ -508,15 +508,23 @@ fn session_record_start(rest: &[String]) -> i32 {
     }
 }
 
-const TICKET_USAGE: &str = "usage: harness ticket intake <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] [--plan-index <absolute-file>] | ticket gate <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --base <full-sha> --result-dir <absolute-dir> --caps-dir <absolute-dir> [--log <absolute-path>] | ticket finalize <ticket-file> --manifest-dir <absolute-dir> --repo-dir <absolute-dir> --workspace-root <absolute-dir> --quarantine-dir <absolute-dir> --result-dir <absolute-dir> --caps-dir <absolute-dir> --log <absolute-path> --role <token> --model <token> [--grace-ms <n>] [--ts-ms <n>] | ticket merge-text <ticket-file> --pr <n> --body-file <absolute-file> --out-dir <absolute-dir> | ticket words-only --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> | ticket body-cites --repo-dir <absolute-dir> --head <full-sha> --base <full-sha> --body-file <absolute-file> [--cite-ok \"<cite or token>\"]... | ticket review-fail <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --caps-dir <absolute-dir> --head <full-sha> | ticket fix-round-check <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --caps-dir <absolute-dir> --role <token> --model <token> | ticket risk <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override <low|high> --by <jev|model|human> --reason <text> --log <absolute-file>] | ticket plan-gate <ticket-file> --plan-records <absolute-dir>";
+const TICKET_USAGE: &str = "usage: harness ticket intake <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] [--plan-index <absolute-file>] [--goal-store <absolute-file> [--goal-before <absolute-file>]] | ticket gate <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --base <full-sha> --result-dir <absolute-dir> --caps-dir <absolute-dir> [--log <absolute-path>] | ticket finalize <ticket-file> --manifest-dir <absolute-dir> --repo-dir <absolute-dir> --workspace-root <absolute-dir> --quarantine-dir <absolute-dir> --result-dir <absolute-dir> --caps-dir <absolute-dir> --log <absolute-path> --role <token> --model <token> [--grace-ms <n>] [--ts-ms <n>] | ticket merge-text <ticket-file> --pr <n> --body-file <absolute-file> --out-dir <absolute-dir> | ticket words-only --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> | ticket body-cites --repo-dir <absolute-dir> --head <full-sha> --base <full-sha> --body-file <absolute-file> [--cite-ok \"<cite or token>\"]... | ticket review-fail <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --caps-dir <absolute-dir> --head <full-sha> | ticket fix-round-check <ticket-file> --repo-map <repo_id>=<absolute-dir> [--repo-map ...] --caps-dir <absolute-dir> --role <token> --model <token> | ticket risk <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override <low|high> --by <jev|model|human> --reason <text> --log <absolute-file>] | ticket plan-gate <ticket-file> --plan-records <absolute-dir>";
 /// One byte over the 1 MiB ticket cap: an oversize file is read no further than this, then refused by the strict reader.
 const TICKET_READ_LIMIT: u64 = 1024 * 1024 + 1;
 
-/// `harness ticket intake <ticket-file> --repo-map <id>=<dir> [--repo-map ...] [--plan-index <absolute-file>]`. Exit 0 accepted
-/// (one stdout line: `ticket=<id> repo_id=<id> head=<sha>`); 1 the ticket is refused (stdout empty, stderr names the field, the
-/// repo id or the plan link); 2 usage error, a plan index refusal, or the ticket file cannot be read (stdout empty). The repo comes from the ticket and the map only, never from the
-/// working folder. Read-only. No folder (mapped or ticket file) is ever printed.
-fn ticket_cmd(a: &[String]) -> i32 {
+/// `harness ticket intake <ticket-file> --repo-map <id>=<dir> [--repo-map ...] [--plan-index <absolute-file>] [--goal-store <absolute-file>
+/// [--goal-before <absolute-file>]]`. Exit 0 accepted (one stdout line: `ticket=<id> repo_id=<id> head=<sha>`); 1 the ticket is refused (stdout
+/// empty, stderr names the field, the repo id, the plan link or the goal); 2 usage error, a plan index refusal, the ticket file cannot be
+/// read, or the goal step cannot run: no privacy list, or the goal store or the before-list is missing, unreadable or damaged (stdout
+/// empty). The repo comes from the ticket and the map only, never from the working folder. Read-only. No folder (mapped, ticket file,
+/// goal store or before-list) is ever printed.
+///
+/// The goal step runs only with `--goal-store` (`docs/goal.md`): before the ticket is judged, the goal store is read as `harness goal check`
+/// reads it and the before-list is read, and any problem is exit 2 whatever the ticket. Then a ticket with a `goal` key must name an open goal
+/// of the store (exit 1 `goal: unknown` or `goal: closed`; a goal value with a privacy hit is exit 1 `goal: privacy hit (<classes>)`), and a
+/// ticket with no goal passes only when `--goal-before` lists its id with the sha256 of its unchanged bytes (exit 1 `goal: none given`,
+/// `goal: not on the before-list` or `goal: changed since the before-list`). Without `--goal-store` a goal key is read and not judged.
+fn ticket_cmd(a: &[String], testmode: bool) -> i32 {
     use crate::intake::{intake, RepoMap};
     use crate::ticket::Ticket;
     let fail = |m: &str| {
@@ -584,6 +592,8 @@ fn ticket_cmd(a: &[String]) -> i32 {
     let mut map = RepoMap::new();
     let mut file: Option<&str> = None;
     let mut index: Option<&str> = None;
+    let mut goal_store: Option<&str> = None;
+    let mut goal_before: Option<&str> = None;
     let mut it = a[1..].iter();
     while let Some(arg) = it.next() {
         if arg == "--repo-map" {
@@ -600,6 +610,16 @@ fn ticket_cmd(a: &[String]) -> i32 {
             if !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir) {
                 return fail("--plan-index must be an absolute path with no .. part");
             }
+        } else if arg == "--goal-store" || arg == "--goal-before" {
+            let Some(v) = it.next() else { return fail(&format!("{arg} is missing its value")) };
+            let slot = if arg == "--goal-store" { &mut goal_store } else { &mut goal_before };
+            if slot.replace(v.as_str()).is_some() {
+                return fail(&format!("{arg} was given twice"));
+            }
+            let p = std::path::Path::new(v);
+            if !p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir) {
+                return fail(&format!("{arg} must be an absolute path with no .. part"));
+            }
         } else if arg.starts_with("--") {
             return fail("unknown option");
         } else if file.replace(arg.as_str()).is_some() {
@@ -610,11 +630,34 @@ fn ticket_cmd(a: &[String]) -> i32 {
         eprintln!("{}", TICKET_USAGE);
         return 2;
     };
+    // The rules of the goal flags, before anything is read: the before-list comes only with the store, and the two name two files.
+    if goal_before.is_some() && goal_store.is_none() {
+        return fail("--goal-before needs --goal-store");
+    }
+    if let (Some(a), Some(b)) = (goal_store, goal_before) {
+        let same = std::path::Path::new(a) == std::path::Path::new(b) || matches!((std::path::Path::new(a).canonicalize(), std::path::Path::new(b).canonicalize()), (Ok(x), Ok(y)) if x == y);
+        if same {
+            return fail("--goal-store and --goal-before must not name the same file");
+        }
+    }
+    #[cfg(not(unix))]
+    if goal_store.is_some() {
+        return fail("ticket intake --goal-store is not available on this platform");
+    }
     let plan_rows = match index {
         Some(p) => match crate::plan_index::read(std::path::Path::new(p)) {
             Ok(rows) if crate::plan_index::repeated_ids(&rows).is_empty() => Some(rows),
             Ok(_) => return fail("plan index: an id appears on more than one row"),
             Err(e) => return fail(&format!("plan index: {e}")),
+        },
+        None => None,
+    };
+    // The goal step's inputs are read before the ticket is, so a damaged store or before-list is exit 2 whatever the ticket holds.
+    #[cfg(unix)]
+    let goal = match goal_store {
+        Some(s) => match crate::intake::goal_step::Gate::load(std::path::Path::new(s), goal_before.map(std::path::Path::new), testmode) {
+            Ok(g) => Some(g),
+            Err(m) => return fail(&m),
         },
         None => None,
     };
@@ -632,6 +675,14 @@ fn ticket_cmd(a: &[String]) -> i32 {
     };
     if let Some(rows) = &plan_rows {
         if let Err(e) = crate::intake::plan_link(&ticket, rows) {
+            eprintln!("harness: ticket refused: {}", e);
+            return 1;
+        }
+    }
+    // The goal step, after the plan link and before the repo map and the head check.
+    #[cfg(unix)]
+    if let Some(gate) = &goal {
+        if let Err(e) = gate.judge(&ticket, &bytes) {
             eprintln!("harness: ticket refused: {}", e);
             return 1;
         }
@@ -685,7 +736,7 @@ pub fn run(mut args: Vec<String>) -> i32 {
         return session_cmd(&args[1..]);
     }
     if !args.is_empty() && args[0] == "ticket" {
-        return ticket_cmd(&args[1..]);
+        return ticket_cmd(&args[1..], testmode);
     }
     if !args.is_empty() && args[0] == "manifest" {
         return manifest_cmd(&args[1..]);
