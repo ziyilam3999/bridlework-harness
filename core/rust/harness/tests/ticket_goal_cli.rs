@@ -541,8 +541,8 @@ fn second_path() {
     // the copy under another file name
     let copy = fx.file("renamed-copy.json", &bytes);
     accepted(&fx, &intake(&fx, &copy, &flags), "old-1");
-    // a new ticket that reuses the id with other bytes
-    let reuse = fx.file("old-1.json", ticket_bytes("old-1", &[("title", "\"Another title\"")]));
+    // a new ticket that reuses the id with other bytes, under a file name that is not the listed id
+    let reuse = fx.file("new-ticket.json", ticket_bytes("old-1", &[("title", "\"Another title\"")]));
     let o = intake(&fx, &reuse, &flags);
     refused1(&o, CHANGED);
     // a listed id whose ticket now holds a goal key of a closed goal: the list does not excuse a goal
