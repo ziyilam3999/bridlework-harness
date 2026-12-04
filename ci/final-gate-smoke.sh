@@ -2,7 +2,8 @@
 # Smoke for the remote final gate (P1A-14b). Usage: ci/final-gate-smoke.sh
 # Builds scratch git repos in a temp folder from ci/fixtures/final-gate/ (a planted failing gate, a clean gate, maps) and
 # runs the REAL entry (ci/final-gate.sh) against them; also checks the real workflow file, the real path map and the
-# workflow lint, each with a planted failing twin. The planted gate lives only in the fixture folder.
+# workflow lint, each with a planted failing twin; and runs the gate-secret smoke's static arm (ci/gate-secret-smoke.sh
+# static), which no workflow runs on its own. The planted gate lives only in the fixture folder.
 # Prints "ok <id>" / "FAIL <id>" per arm. Exit 0 only if every arm holds, 1 otherwise, 2 on a setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 root=$(CDPATH= cd -- "$here/.." && pwd) || exit 2
@@ -387,6 +388,18 @@ else
 fi
 if sh "$here/workflow-lint.sh"; then ok B5-lint-passes-all-workflows; else bad B5-lint-passes-all-workflows; fi
 
+# B6s the gate-secret smoke's static arm (every step, job and top-level key of the four list-secret workflows is modelled or
+# allowed, triggers, environment, timeouts). It runs in no workflow of its own, so it runs here and needs no engine: the arm
+# must exit 0 and report 0 failed; any other exit (a broken check, or its own setup error 2) fails this smoke. The arm's
+# output is printed, one prefixed line per line, only when it fails.
+gso=$(sh "$here/gate-secret-smoke.sh" static 2>&1); grc=$?
+if [ "$grc" -eq 0 ] && printf '%s\n' "$gso" | tail -n 1 | grep -qE '^[0-9]+ ok, 0 failed$'; then
+  ok B6s-gate-secret-static-arm
+else
+  printf '%s\n' "$gso" | sed 's/^/gate-secret-smoke: /'
+  bad B6s-gate-secret-static-arm
+fi
+
 # planted twins for the checklist: each is a scratch copy of the real workflow with one form added; the checklist must go red.
 wtwin() { # NAME SED-EXPR
   sed -E "$2" "$wf" > "$tmp/wf-$1.yml"
@@ -661,6 +674,47 @@ ltwin job-id-final-gate-other-workflow rust-test.yml rust-test.yml 's#^  test:$#
 ltwin final-gate-job-renamed $FG $FG 's#^    runs-on: ubuntu-latest$#    name: Final gate\n    runs-on: ubuntu-latest#' final-gate-job-name
 lclean step-named-gate rust-test.yml rust-test.yml 's#name: Build and test#name: gate#'
 lclean step-named-final-gate rust-test.yml rust-test.yml 's#name: Build and test#name: final-gate#'
+
+# C5 merge key, every workflow: `<<` as a key refuses with merge-key in each spelling (plain, "quoted", 'quoted', a space
+# before the colon, a `- ` list item, a flow mapping on the pull_request: line); a `<<` inside a comment, or inside a value
+# with a letter before it, is not a key. The planted copies are built from the live rust-test.yml, one line under pull_request.
+RT=rust-test.yml
+ltwin merge-key $RT $RT "s#$PRL#  pull_request:\n    <<: {paths: [x]}#" merge-key
+ltwin merge-key-double-quoted $RT $RT "s#$PRL#  pull_request:\n    \"<<\": {paths: [x]}#" merge-key
+ltwin merge-key-single-quoted $RT $RT "s#$PRL#  pull_request:\n    '<<': {paths: [x]}#" merge-key
+ltwin merge-key-space-before-colon $RT $RT 's#^  pull_request:$#  pull_request:\n    << : {paths: [x]}#' merge-key
+ltwin merge-key-list-item $RT $RT 's#^  pull_request:$#  pull_request:\n    - <<: x#' merge-key
+ltwin merge-key-flow $RT $RT 's#^  pull_request:$#  pull_request: {<<: *f}#' merge-key
+ltwin merge-key-flow-quoted $RT $RT 's#^  pull_request:$#  pull_request: {"<<": *f}#' merge-key
+lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
+lclean merge-key-trailing-comment $RT $RT 's|^    branches: \[master\]$|& # <<: x|'
+lclean merge-key-inside-a-value $RT $RT 's#^(        run: sh ci/rust-test\.sh)$#        run: echo "a<<:b"#'
+# the committed fixture: a copy of rust-test.yml with the plain merge key under pull_request (line 5)
+lo=$(sh "$here/workflow-lint.sh" "$here/fixtures/workflow-lint/merge-key.yml" 2>&1); lrc=$?
+if [ "$lrc" -eq 1 ] && printf '%s\n' "$lo" | grep -qE '^merge-key\.yml:5:merge-key$'; then ok C-twin-fixture-merge-key-refused
+else bad C-twin-fixture-merge-key-refused; fi
+
+# C6 input that is not valid UTF-8: one file:line:rule line (<name>:4:not-utf8, the line of the first bad byte), exit 1, and
+# no traceback on stderr. nu NAME COMMENT : a scratch copy of rust-test.yml whose line 4 carries one byte 0xff, in the value
+# of pull_request: or in a comment line that replaces it.
+nu() {
+  d="$tmp/nu-$1"; mkdir "$d" || { bad "C-twin-$1-not-built"; return; }
+  {
+    sed -n '1,3p' "$root/.github/workflows/rust-test.yml"
+    if [ "$2" = comment ]; then printf '    # a\377b\n'; else printf '  pull_request: a\377b\n'; fi
+    sed -n '5,$p' "$root/.github/workflows/rust-test.yml"
+  } > "$d/rust-test.yml"
+  lo=$(sh "$here/workflow-lint.sh" "$d/rust-test.yml" 2>&1); lrc=$?
+  if [ "$lrc" -eq 1 ] && has "$lo" "rust-test.yml:4:not-utf8" && ! has "$lo" "Traceback"; then ok "C-twin-$1-refused"
+  else bad "C-twin-$1-refused"; fi
+}
+nu utf8-value value
+nu utf8-comment comment
+# a file that cannot be decoded does not stop the lint: named first, before a file with a merge key, both refusals print
+lo=$(sh "$here/workflow-lint.sh" "$tmp/nu-utf8-value/rust-test.yml" "$tmp/lt-merge-key/rust-test.yml" 2>&1); lrc=$?
+if [ "$lrc" -eq 1 ] && has "$lo" "rust-test.yml:4:not-utf8" && printf '%s\n' "$lo" | grep -qE '^rust-test\.yml:5:merge-key$' \
+  && ! has "$lo" "Traceback"; then ok C-twin-utf8-then-merge-key-both-printed
+else bad C-twin-utf8-then-merge-key-both-printed; fi
 
 if [ "$fails" -eq 0 ]; then
   echo "final-gate smoke: all arms ok ($oks arms)"

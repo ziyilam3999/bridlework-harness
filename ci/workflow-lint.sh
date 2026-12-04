@@ -2,6 +2,8 @@
 # Workflow lint. Usage: ci/workflow-lint.sh [workflow file ...]   (default: every workflow in .github/workflows)
 # Layout assumed: jobs at 2 spaces, job keys at 4, steps ("- ") at 6.
 # Exit 0 clean, 1 at least one refusal (file:line:rule printed, never content), 2 usage or unreadable file.
+# A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
+# and the files named after it are still linted. A YAML merge key (`<<` as a key) is refused as merge-key in every file.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 if [ "$#" -eq 0 ]; then
   # GitHub runs both spellings, so the default list covers both (a missing pattern is skipped, not an error).
@@ -34,6 +36,13 @@ SECRET_WD = "core/rust"        # the engine build dir: allowed as a working-dire
 FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore", "types"}
 # A YAML mapping key, with optional quotes and optional space before the colon: `if: x`, `"if": x`, `'if' : x`.
 KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s*:(?:\s+(.*))?$""")
+# A YAML merge key, in every workflow file (KEY_RE does not match `<<`, so the rules that read a key never saw it, and only
+# final-gate.yml refused it by its strict line shape): `<<` as a key, quoted with " or ' or not, with or without `- ` before
+# it, with or without a space before the colon, at the start of a line or inside a flow mapping `{...}`. Whether GitHub
+# honours a merge key was not measured, so the lint refuses it. Read on the comment-stripped line (code()), so a `<<` inside a
+# comment is not a refusal. The char before the key is the line start, a space, `{` or `,`, never a letter, a digit or a
+# quote: `run: echo "a<<:b"` is a value, not a key.
+MERGE_KEY_RE = re.compile(r"""(?:^|[\s{,])(?:-\s+)?(?:"<<"|'<<'|<<)\s*:""")
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
@@ -157,6 +166,9 @@ def lint_14c(path, cl):
         # fail-swallow, every workflow
         if re.search(r"\|\|\s*(true|exit\s+0)\s*[\"']?\s*$", c):
             bad.append((n, "fail-swallow"))
+        # merge key, every workflow
+        if MERGE_KEY_RE.search(c):
+            bad.append((n, "merge-key"))
         # caches
         if re.search(r"uses[\"']?\s*:\s*[\"']?[^\s\"']*cache", c, re.I):
             bad.append((n, "cache-action"))
@@ -359,9 +371,18 @@ def secret_keys_bad(cl, allowed=frozenset()):
     return bad
 
 
-def lint(path):
+def read_text(path):
+    """(text, None): the file read as UTF-8 with the line endings a text-mode read gives (CRLF and a lone CR become LF);
+    or (None, line): the 1-based line of the first byte that is not valid UTF-8. Nothing is printed here."""
+    data = open(path, "rb").read()
+    try:
+        return re.sub(r"\r\n?", "\n", data.decode("utf-8")), None
+    except UnicodeDecodeError as e:
+        return None, data[:e.start].count(b"\n") + 1
+
+
+def lint(path, lines):
     bad = []
-    lines = open(path, encoding="utf-8").read().split("\n")
     cl = [code(x) for x in lines]
     has_perm = False
     rel_ok, rel_bad = release_publish(path, cl)
@@ -463,7 +484,13 @@ for f in sys.argv[1:]:
     if not os.path.isfile(f):
         sys.stderr.write("workflow-lint: unreadable file\n")
         sys.exit(2)
-    for n, rule in sorted(set(lint(f))):
+    text, badline = read_text(f)
+    if text is None:
+        # not UTF-8: one file:line:rule line and no traceback; the files named after this one are still linted
+        print("%s:%d:not-utf8" % (os.path.basename(f), badline))
+        rc = 1
+        continue
+    for n, rule in sorted(set(lint(f, text.split("\n")))):
         print("%s:%d:%s" % (os.path.basename(f), n, rule))
         rc = 1
 sys.exit(rc)
