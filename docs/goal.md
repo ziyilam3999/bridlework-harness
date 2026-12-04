@@ -3,9 +3,10 @@
 A goal is the parent of tickets with its own finish line, one per focus group (WAITING-232 A). A goal that
 spans tickets had no record and no finish line: the ticket schema and the plan index had no goal or parent
 field, so work under "video 1" kept going into new tools. The goal store is the small ledger that fixes that:
-an add row when the operator says yes to a goal, a reword row when its finish line moves, and a close row when
-it is met (with proof pointers) or dropped (with a reason). A ticket names its goal in its `goal` key, judged by
-`ticket intake --goal-store` (see the ticket side below).
+an add row when the operator says yes to a goal, a reword row when its finish line moves, a close row when
+it is met (with proof pointers) or dropped (with a reason), a mark row while a goal waits (a block, for at
+most 4 hours) or is set aside (a pause), and an unmark row when that ends. A ticket names its goal in its
+`goal` key, judged by `ticket intake --goal-store` (see the ticket side below).
 
 **The store file is not in this repo.** It lives in the private overlay, like the owed store and the friction
 inbox. It is named by `--store <absolute-file>` on each verb (a relative value is exit 2); there is no config
@@ -14,18 +15,26 @@ start a second store. The file is append-only JSON lines. No clock runs in these
 
 ## The rows
 
-Three row shapes, each one JSON object of string values, keys written in this order (a reader accepts any key
+Five row shapes, each one JSON object of string values, keys written in this order (a reader accepts any key
 order but exactly the key set of its op; any other key set is store damage):
 
 ```
 {"op":"add","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"video 1 ships","done_when":"the first video is published","source":"pr:owner/repo#7"}
 {"op":"reword","id":"gs-video-1","at":"2026-11-27T00:40:00Z","by":"orch-a","done_when":"the first video is published and linked from the menu","reason":"WAITING-229: the operator asked for a link"}
 {"op":"close","id":"gs-harness","at":"2026-11-27T01:16:00Z","by":"orch-a","status":"met","ref":"pr:owner/repo#9","reason":""}
+{"op":"mark","id":"gs-video-1","at":"2026-11-27T02:00:00Z","by":"orch-a","kind":"block","waiting":"WAITING-343","until":"2026-11-27T06:00:00Z"}
+{"op":"mark","id":"gs-video-1","at":"2026-11-27T02:00:00Z","by":"orch-a","kind":"pause","ref":"pr:owner/repo#9"}
+{"op":"unmark","id":"gs-video-1","at":"2026-11-27T03:00:00Z","by":"orch-a","kind":"pause"}
 ```
+
+The last three rows are three shapes of one kind: a block mark, a pause mark and an unmark (they are three
+examples, not one history). A block mark is written with `kind` `block` and holds `waiting` and `until`; a
+pause mark is written with `kind` `pause` and holds `ref`; neither holds the keys of the other. An unmark
+holds `kind` only.
 
 Both keys `ref` and `reason` are present on a close row; the one that does not apply is empty. The state of
 an id is `open` after its add row, and `met` or `dropped` after its close row; a reword row does not change
-it.
+it, and neither does a mark or an unmark row.
 
 | field | rule |
 |---|---|
@@ -35,15 +44,37 @@ it.
 | `done_when` | the line rule of `title`, and not only `-`, `tbd` or `?` (any case, after trimming): a goal needs a finish line |
 | `source` | `; `-separated proof pointers, the proof grammar of `docs/friction-inbox.md` (never empty) |
 | `status` | `met` or `dropped` |
-| `ref` | `; `-separated proof pointers, the proof grammar of `docs/friction-inbox.md` |
+| `ref` | `; `-separated proof pointers, the proof grammar of `docs/friction-inbox.md` (never empty on a pause mark) |
 | `reason` | the line rule of `title` |
+| `kind` | `block` or `pause` (a mark row and an unmark row) |
+| `waiting` | `WAITING-` then 1 to 9 digits with no leading zero, so `WAITING-0` and `WAITING-007` are refused (a block mark) |
+| `until` | a UTC instant in the `at` form, later than `at` and at most 4 hours after it (a block mark; exactly 4 hours is accepted) |
 
 Pairing: `met` needs `--ref` and takes no `--reason`; `dropped` needs `--reason` and takes no `--ref`.
 Pairing is judged on values: an empty `--ref` or `--reason` counts as not given. A close row is checked in the
 order id, at, by, status, pairing, then ref (met) or reason (dropped); an add row in the order id, at, by,
-title, done_when, source; a reword row in the order id, at, by, done_when, reason. No refusal message echoes
+title, done_when, source; a reword row in the order id, at, by, done_when, reason; a block mark row in the
+order id, at, by, waiting, until; a pause mark row in the order id, at, by, ref; an unmark row in the order
+id, at, by, kind. No refusal message echoes
 a field value, except the id in the stdout `goal refused id=<id> reason=<reason>` line of `check` and `show`
 (the id is scanned against the privacy list first).
+
+**Block and pause marks (WAITING-343 A, WAITING-337 A).** A mark names one goal and its kind. A block mark
+carries the WAITING number the goal waits on and an end time, `until`, at most 4 hours after its `at`; the
+limit is checked when the row is written, and the store lint refuses a stored row past it, so a reader takes
+`until` as the end. A pause mark carries proof pointers and has no end time. A pause mark is open from its
+row until an unmark of kind `pause` or the close of the id. A block mark is open from its row until an unmark
+of kind `block`, the close of the id, or its `until`; a block past its `until` may be renewed by a new mark,
+and an unmark of it is refused once it has ended. A goal holds one open block mark and one open pause mark at
+the most: a second mark of a kind already open is refused. A paused or blocked goal stays `open`: `list`,
+`check` and `ticket intake --goal-store` judge it as before, so a ticket for a paused goal is accepted.
+
+**The cap on active goals (WAITING-335 A: "keep 3, your rule. A 4th goal is refused until you pause or close
+one").** A goal is active when it is open and not paused; a block-marked goal is active. When 3 or more goals
+are active, `goal add` of a new goal exits 1 and names the active ones, and `goal unmark --kind pause` is
+refused the same way while 3 other goals are active, since the unmarked goal would be a 4th. The cap is not a
+lint rule: a store that holds 4 active goals, written by hand or before this rule, lints, and its next add
+is refused.
 
 **The finish line and its changes (WAITING-229 Q4 A: reword, keep history).** The current finish line of a
 goal is the `done_when` of its last reword row, else of its add row. Each reword row carries the new line and
@@ -69,6 +100,9 @@ harness goal show --store <absolute-file> --id <id>
 harness goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>)
 harness goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line>
 harness goal check --store <absolute-file> --id <id>
+harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ>
+harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers>
+harness goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause>
 ```
 
 | code | meaning | line |
@@ -92,8 +126,10 @@ create, with `O_NOFOLLOW` and `O_NONBLOCK`: the open itself refuses a link, so a
 stat and the open is exit 2 `the goal store cannot be opened` and nothing is written through it; the handle
 is re-checked to be a regular file; (8) a blocking exclusive lock on that handle, held from the read to the
 write, no time limit; (9) the store lint, exit 2; (10) the id is already in the store (open or closed), exit
-1; (11) one line is written and synced. Success: exit 0, stdout `goal added id=<id> state=open`. A refusal
-in steps 1 to 10 leaves the store byte for byte unchanged and creates no file. Parent folders of the store
+1; (11) the cap: 3 or more goals are active, exit 1 `3 goals are active: <id>, <id>, <id>` with every active
+id in add-row order (the number is the count, so a hand-written store of four names four); (12) one line is
+written and synced. Success: exit 0, stdout `goal added id=<id> state=open`. A refusal in steps 1 to 11
+leaves the store byte for byte unchanged and creates no file. Parent folders of the store
 path are followed, so a linked parent folder is accepted; only the last part must not be a link: the stat
 refuses it in step 6, and the open of step 7 is the backstop for a link swapped in after the stat. No test
 can drive a verb to the open with a link in place, because the stat refuses it first, so that backstop
@@ -129,8 +165,9 @@ For a closed goal the first line has `state=<met|dropped>` and one last line fol
 `closed <at> by <by> ref: <ref>` (met) or `closed <at> by <by> reason: <reason>` (dropped).
 
 **A goal with no reword row shows exactly as above**: the output of `show` is unchanged by `reword` when
-there is no reword row, with no count line. With n reword rows (n >= 1), `done_when:` prints the current
-line (the line of the last reword row), the next line is `done_when_changes: <n>`, and after the `added`
+there is no reword row, and by `mark` and `unmark` when there is no mark row, with no count line. With n
+reword rows (n >= 1), `done_when:` prints the current line (the line of the last reword row), the next line
+is `done_when_changes: <n>`, and after the `added`
 line comes one line per reword in store order, `reworded <at> by <by> was: <the line before it> reason:
 <reason>`, then the closed line if any. For two rewords of the goal above:
 
@@ -146,6 +183,24 @@ reworded 2026-11-27T02:00:00Z by orch-a was: the first video is published and li
 
 The first `was:` line is the `done_when` of the add row; each next one is the line of the reword row before.
 
+With mark rows, the reword, mark and unmark lines come after the `added` line in store order, then the closed
+line if any. Each mark row prints one line, `marked <at> by <by> block waiting=<WAITING-n> until=<UTC>` or
+`marked <at> by <by> pause ref: <ref>`, and each unmark row one line, `unmarked <at> by <by> <block|pause>`.
+A mark that has ended still prints: `show` prints the history. For a goal that was blocked, then unblocked,
+then paused:
+
+```
+goal id=gs-video-1 state=open
+title: video 1 ships
+done_when: the first video is published
+added 2026-11-26T23:49:00Z by orch-a source: pr:owner/repo#7
+marked 2026-11-27T02:00:00Z by orch-a block waiting=WAITING-343 until=2026-11-27T06:00:00Z
+unmarked 2026-11-27T05:00:00Z by orch-a block
+marked 2026-11-27T06:00:00Z by orch-a pause ref: pr:owner/repo#9
+```
+
+The pause mark's line prints its stored `ref`, as the `met` close line does.
+
 **A chosen difference from the owed store:** `show` prints stored text (title, done_when, source, ref,
 reason), which `owed list` never does. The rows were scanned on write, and every read scans every stored row
 again (see Privacy), so nothing reaches stdout that has not passed the scan under the list of this run.
@@ -158,7 +213,8 @@ field rules (a `--status` other than `met` or `dropped`, a bad `--ref` pointer, 
 privacy list; the privacy scan of id, at, by, status, ref, reason; steps (6) to (9) of add; then, exit 1
 with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the last row of
 the id` (both times have one fixed format, so a string compare is a time compare; the time compared is
-the one of the last row of the id, its add row or, once the finish line moved, its last reword row); then
+the one of the last row of the id: its add row, its last reword row once the finish line moved, or its
+last mark or unmark row); then
 one close row is written and synced. Success: exit 0, stdout `goal closed id=<id> state=<met|dropped>`.
 
 A close of `met` needs a valid `--ref` (plan 5.14: "a close row is `met` with proof pointers (the inbox proof
@@ -185,11 +241,55 @@ value is exit 2; a missing required flag is exit 2 in usage order: store, id, at
 then the privacy list (exit 2 without it: an unscanned row is never stored); the privacy scan of id, at,
 by, done_when, reason (exit 1 naming the field and the classes); steps (6) to (9) of add; then, exit 1 with
 the store unchanged: `id is not in the store`, `id is already closed` (a `met` or `dropped` goal is history),
-`at is before the last row of the id` (earlier than the add row or than the last reword row; the same time
-is accepted), `done_when is the current finish line of the id` (a reword must move the line; the line of an
+`at is before the last row of the id` (earlier than the add row, than the last reword row or than the last
+mark or unmark row; the same time is accepted), `done_when is the current finish line of the id` (a reword
+must move the line; the line of an
 earlier reword is a line the goal may move back to); then one reword row is written and synced. Success:
 exit 0, stdout `goal reworded id=<id> changes=<n>`, where n is the number of reword rows of the id after this
 one. A refusal in any step before the write leaves the store byte for byte unchanged.
+
+### `harness goal mark`
+
+`harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block
+--waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ>` writes a block mark; the same call with `--kind pause
+--ref <pointers>` writes a pause mark. `--kind` decides which flags the verb takes, so it is judged first.
+
+Checks, in this order:
+
+- flags, exit 2: a missing required flag in usage order (store, id, at, by, kind), then for `block` waiting
+  and until, for `pause` ref; a missing `--kind`, or one other than `block` or `pause`, is `kind must be block
+  or pause`; a flag of the other kind is refused (`--ref` with `block`, `--waiting` or `--until` with `pause`),
+  as is an unknown option;
+- `--store` absolute, else exit 2;
+- the mark-row rules, exit 1 naming the field: the token rule for `id` and `by`; `at` a real UTC time;
+  `waiting` is `WAITING-` then 1 to 9 digits with no leading zero; `until` a real UTC time, later than `at`
+  and at most 4 hours after it; `ref` a pointer list, never empty;
+- the privacy list (exit 2 without it: an unscanned row is never stored);
+- the privacy scan of id, at, by, kind, waiting, until, ref (exit 1 naming the field and the classes);
+- steps (6) to (9) of add;
+- then, exit 1 with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the
+  last row of the id`, `a block mark of the id is open`, `the id is paused`;
+- then one mark row is written and synced.
+
+Success: exit 0, stdout `goal marked id=<id> kind=<block|pause>`. The cap is not checked here: a mark adds
+no goal.
+
+### `harness goal unmark`
+
+`harness goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind
+<block|pause>` ends the open mark of that kind.
+
+Checks, in this order: flags (a missing required flag is exit 2 in usage order: store, id, at, by, kind);
+`--store` absolute; the unmark-row rules, exit 1 naming the field (the token rule for `id` and `by`, a real
+UTC `at`, `kind must be block or pause`); the privacy list; the privacy scan of id, at, by, kind; steps (6)
+to (9) of add; then, exit 1 with the store unchanged: `id is not in the store`, `id is already closed`, `at
+is before the last row of the id`, `no block mark of the id is open` or `no pause mark of the id is open`
+(never written, already ended, or a block past its `until`); for a pause, the cap: with 3 or more other goals
+active the refusal is `3 goals are active: <id>, <id>, <id>`, since the unmarked goal would be a 4th; then
+one unmark row is written and synced. Success: exit 0, stdout `goal unmarked id=<id> kind=<block|pause>`.
+
+A close or a reword of a goal is dated at or after its last row, marks and unmarks included: one dated before
+a mark or an unmark row of the id is exit 1 `at is before the last row of the id`.
 
 ### `harness goal check`
 
@@ -214,8 +314,8 @@ set, else `HARNESS_PRIVACY_LIST`; `HARNESS_PRIVACY_OLD_LIST` adds the drift chec
 exits 2 for a call with valid flags and fields. As in `owed add`, the field rules come first: a call with a
 bad field or a malformed id exits 1 before the privacy list is looked for.
 
-- add, close and reword scan every field of the new row before the store is opened: a hit is exit 1 naming
-  the field and the classes, and nothing is written.
+- add, close, reword, mark and unmark scan every field of the new row before the store is opened: a hit is
+  exit 1 naming the field and the classes, and nothing is written.
 - Every verb scans every stored row on every read, as the owed store lint does. A stored row that holds a
   token of the list (for example a token added to the list after the row was written) makes every verb exit
   2 with `the goal store has a privacy hit at line <n> in field <name> (<classes>)`, naming the line and the
@@ -237,13 +337,22 @@ One criterion for every verb: at most 4194305 bytes are read through the locked 
 - `harness: error: the goal store is not utf-8`
 - `harness: error: the goal store has a torn last line at line <n>` (a last line with no newline)
 - `harness: error: the goal store has a bad row at line <n>: <reason>` for the first bad line, where
-  `<reason>` is one of: `not one JSON object of strings` (a CR LF line end is such a row), `op must be add,
-  close or reword`, `the keys are not the key set of its op`, a field rule reason (a blank `done_when`, or
+  `<reason>` is one of: `not one JSON object of strings` (a CR LF line end is such a row), `op must be add, close, reword, mark or unmark`,
+  `the keys are not the key set of its op`, a field rule reason (a blank `done_when`, or
   one that is only `-`, `tbd` or `?`, is one on an add row or on a reword row: neither writes such a row; a
-  blank or multi-line `reason` on a stored close row or reword row is one too), `id is added twice`, `close
+  blank or multi-line `reason` on a stored close row or reword row is one too; so are the field rule reasons
+  of `kind`, `waiting`, `until` and `ref` on a stored mark row), `id is added twice`, `close
   names no earlier added id`, `id is closed twice`, `close is before the last row of its id`, `reword
   names no earlier added id` (a reword row before the add row of its id), `reword follows the close of its
-  id`, `reword is before the last row of its id` (earlier than the add row or than the reword row before)
+  id`, `reword is before the last row of its id` (earlier than the add row or than the reword row before),
+  `mark names no earlier added id` (a mark row before the add row of its id), `mark follows the close of its
+  id`, `mark is before the last row of its id` (earlier than the last reword, mark or unmark row of its id),
+  `a block mark while another block mark of its id is open`, `a pause mark while its id is paused`,
+  `unmark names no open mark of its kind` (an unmark before the add row of its id, after the close of its id,
+  dated before the last row of its id, or with no mark of its kind open: never written, already ended, or a
+  block past its `until`). A close or a reword dated before a mark or an unmark row of its id is one too:
+  `close is before the last row of its id` or `reword is before the last row of its id`.
+  The cap is not a lint rule: a store with 4 active goals lints.
 - `harness: error: the goal store has a privacy hit at line <n> in field <name> (<classes>)` for the first
   hit over the stored fields in line order
 
@@ -339,6 +448,9 @@ From then on the goal step judges an old ticket by the list:
   stdout.
 - One more verb and a third row: `reword` moves the finish line of a goal and keeps each old line with its
   time and reason; the owed store has no such row.
+- Two more verbs and two more rows: `mark` and `unmark` record a block (at most 4 hours, with its WAITING
+  number) or a pause; the owed store has no such rows.
+- A cap on active goals: at most 3 are open and not paused.
 - No `--ask` and no `--group` flag.
 
 A value that starts with `--` is taken as the value. The one exception is the global flag: `harness` takes

@@ -618,7 +618,7 @@ fn damaged_stores() -> Vec<(&'static str, String)> {
     vec![
         ("the goal store has a torn last line at line 2", format!("{good}{{\"op\":\"add\",\"id\":\"gs-2\"")),
         ("the goal store has a bad row at line 1: done_when must be one non-blank line of at most 500 bytes", planted_add("gs-video-1", "t", "")),
-        ("the goal store has a bad row at line 1: op must be add, close or reword", format!("{}\n", good.replace("\"op\":\"add\"", "\"op\":\"reopen\""))),
+        ("the goal store has a bad row at line 1: op must be add, close, reword, mark or unmark", format!("{}\n", good.replace("\"op\":\"add\"", "\"op\":\"reopen\""))),
     ]
 }
 

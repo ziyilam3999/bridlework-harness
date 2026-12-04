@@ -1,4 +1,4 @@
-//! `harness goal add | list | show | close | reword | check` (std only, Unix; `docs/goal.md` is the contract). A goal is
+//! `harness goal add | list | show | close | reword | check | mark | unmark` (std only, Unix; `docs/goal.md` is the contract). A goal is
 //! the parent of tickets with its own finish line, one per focus group (WAITING-232 A): goals that span tickets
 //! had no record and no finish line (WAITING-228), because the ticket schema and the plan index hold no goal or
 //! parent field. This module is the small store of goals, modelled on the owed store (`owed.rs`). The store file
@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id>";
+pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers> | goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause>";
 
 /// At most this many bytes plus one are read; a store over this is a damaged store (exit 2).
 const STORE_CAP: u64 = 4 * 1024 * 1024;
@@ -25,6 +25,10 @@ const STORE_CAP: u64 = 4 * 1024 * 1024;
 const TOKEN_CAP: usize = 64;
 /// `title`, `done_when` and `reason` are at most this many bytes.
 const LINE_CAP: usize = 500;
+/// A block mark ends at most this many seconds after it is written (WAITING-337 A).
+const BLOCK_MAX_SECS: i64 = 4 * 60 * 60;
+/// At most this many goals are active: `add` of one more and the unmark of a pause are refused (WAITING-335 A).
+const ACTIVE_CAP: usize = 3;
 
 /// One add row: `{"op":"add","id":..,"at":..,"by":..,"title":..,"done_when":..,"source":..}`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -61,8 +65,46 @@ pub struct RewordRow {
     pub reason: String,
 }
 
+/// One mark row (WAITING-343 A): a block mark is `{"op":"mark","id":..,"at":..,"by":..,"kind":"block",
+/// "waiting":..,"until":..}`, a pause mark `{"op":"mark","id":..,"at":..,"by":..,"kind":"pause","ref":..}`. The
+/// keys of the other kind are absent, so `waiting`, `until` and `reference` are empty where they do not apply.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MarkRow {
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    /// `block` or `pause`.
+    pub kind: String,
+    /// A block mark: its WAITING number, `WAITING-` then 1 to 9 digits with no leading zero.
+    pub waiting: String,
+    /// A block mark: its end time, later than `at` and at most 4 hours after it.
+    pub until: String,
+    /// A pause mark: its proof pointers.
+    pub reference: String,
+}
+
+/// One unmark row: `{"op":"unmark","id":..,"at":..,"by":..,"kind":..}` ends the open mark of that kind.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UnmarkRow {
+    pub id: String,
+    pub at: String,
+    pub by: String,
+    /// `block` or `pause`.
+    pub kind: String,
+}
+
+/// A row of an open goal after its add row: the three rows `show` prints between the `added` line and the
+/// closed line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Reword(RewordRow),
+    Mark(MarkRow),
+    Unmark(UnmarkRow),
+}
+
 /// One goal as the store holds it: added once, `open` until its close row sets `met` or `dropped`. `done_when`
-/// is the line of the add row; the current finish line is the one of the last reword row, else that one.
+/// is the line of the add row; the current finish line is the one of the last reword row, else that one. A
+/// paused or blocked goal stays `open`: a pause mark hides it from the active count only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Goal {
     pub id: String,
@@ -72,22 +114,52 @@ pub struct Goal {
     pub add_at: String,
     pub source: String,
     pub status: String,
-    /// The reword rows of the id, in store order.
-    pub rewords: Vec<RewordRow>,
+    /// The reword, mark and unmark rows of the id, in store order.
+    pub events: Vec<Event>,
     /// The close row, once the goal is `met` or `dropped`.
     pub close: Option<CloseRow>,
+    /// The last block mark that no block unmark has ended; whether it is still open depends on the time asked of it.
+    block: Option<MarkRow>,
+    /// A pause mark was written and no pause unmark has ended it.
+    paused: bool,
 }
 
 impl Goal {
-    /// The current finish line: the `done_when` of the last reword row, else of the add row.
-    fn current_done_when(&self) -> &str {
-        self.rewords.last().map(|r| r.done_when.as_str()).unwrap_or(&self.done_when)
+    /// The reword rows of the id, in store order.
+    fn rewords(&self) -> impl Iterator<Item = &RewordRow> {
+        self.events.iter().filter_map(|e| match e {
+            Event::Reword(r) => Some(r),
+            _ => None,
+        })
     }
 
-    /// The `at` of the last row of the id, its last reword row or its add row. A close row and a reword row
-    /// compare their `at` with it.
+    /// The current finish line: the `done_when` of the last reword row, else of the add row.
+    fn current_done_when(&self) -> &str {
+        self.rewords().last().map(|r| r.done_when.as_str()).unwrap_or(&self.done_when)
+    }
+
+    /// The `at` of the last row of the id: its last reword, mark or unmark row, else its add row. Every row
+    /// is written at or after it, so it is the last row in store order. A close, a reword, a mark and an
+    /// unmark compare their `at` with it.
     fn last_at(&self) -> &str {
-        self.rewords.last().map(|r| r.at.as_str()).unwrap_or(&self.add_at)
+        match self.events.last() {
+            Some(Event::Reword(r)) => &r.at,
+            Some(Event::Mark(m)) => &m.at,
+            Some(Event::Unmark(u)) => &u.at,
+            None => &self.add_at,
+        }
+    }
+
+    /// True when a pause mark of the id is open (written, and not unmarked or closed).
+fn is_paused(&self) -> bool {
+    self.paused
+}
+
+/// A block mark of the id is open at `at`: one was written, no block unmark ended it, and `at` is before
+    /// its `until` (both have one fixed format, so a string compare is a time compare). One past its `until`
+    /// is ended, and may be renewed by a new mark.
+    fn block_open_at(&self, at: &str) -> bool {
+        self.block.as_ref().is_some_and(|b| at < b.until.as_str())
     }
 }
 
@@ -95,6 +167,8 @@ enum Row {
     Add(AddRow),
     Close(CloseRow),
     Reword(RewordRow),
+    Mark(MarkRow),
+    Unmark(UnmarkRow),
 }
 
 // ---------------------------------------------------------------- field rules (one message each)
@@ -151,6 +225,48 @@ fn ref_problem(s: &str) -> Option<String> {
     proof_problem(s).map(|_| "ref is not a valid pointer list".to_string())
 }
 
+/// `waiting` is `WAITING-` then 1 to 9 digits with no leading zero (so `WAITING-0` and `WAITING-007` are none).
+fn waiting_problem(s: &str) -> Option<String> {
+    const BAD: &str = "waiting must be WAITING- then 1 to 9 digits with no leading zero";
+    let ok = s.strip_prefix("WAITING-").is_some_and(|d| (1..=9).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()) && !d.starts_with('0'));
+    if ok { None } else { Some(BAD.to_string()) }
+}
+
+/// The days since the epoch of a time that passed `at_ok` (Howard Hinnant's `days_from_civil`).
+fn days(t: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| t[r].parse::<i64>().unwrap_or(0);
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Seconds since the epoch of a time that passed `at_ok`.
+fn epoch(t: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| t[r].parse::<i64>().unwrap_or(0);
+    days(t) * 86400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)
+}
+
+/// `until` is a UTC time in the `at` form, later than `at` and at most 4 hours after it (exactly 4 hours is
+/// accepted).
+fn until_problem(at: &str, until: &str) -> Option<String> {
+    if !at_ok(until) {
+        Some("until must be a UTC time written YYYY-MM-DDTHH:MM:SSZ".to_string())
+    } else if epoch(until) <= epoch(at) || epoch(until) - epoch(at) > BLOCK_MAX_SECS {
+        Some("until must be later than at and at most 4 hours after it".to_string())
+    } else {
+        None
+    }
+}
+
+fn kind_problem(s: &str) -> Option<String> {
+    if s == "block" || s == "pause" { None } else { Some("kind must be block or pause".to_string()) }
+}
+
 /// Pairing, judged on values: an empty `ref` or `reason` counts as not given.
 fn pairing_problem(status: &str, r: &str, reason: &str) -> Option<String> {
     match status {
@@ -190,6 +306,19 @@ fn reword_row_problem(r: &RewordRow) -> Option<String> {
         .or_else(|| line_problem(&r.reason, "reason"))
 }
 
+/// The mark-row rules, in the order they are checked: id, at, by, then waiting and until (block) or ref (pause).
+fn mark_row_problem(r: &MarkRow) -> Option<String> {
+    token_problem(&r.id, "id")
+        .or_else(|| at_problem(&r.at))
+        .or_else(|| token_problem(&r.by, "by"))
+        .or_else(|| if r.kind == "block" { waiting_problem(&r.waiting).or_else(|| until_problem(&r.at, &r.until)) } else { ref_problem(&r.reference) })
+}
+
+/// The unmark-row rules, in the order they are checked: id, at, by, kind.
+fn unmark_row_problem(r: &UnmarkRow) -> Option<String> {
+    token_problem(&r.id, "id").or_else(|| at_problem(&r.at)).or_else(|| token_problem(&r.by, "by")).or_else(|| kind_problem(&r.kind))
+}
+
 // ---------------------------------------------------------------- encode and parse
 
 /// The add row as one line without its newline, keys in the order this module writes.
@@ -221,6 +350,20 @@ fn encode_close(r: &CloseRow) -> String {
 /// The reword row as one line without its newline, keys in the order this module writes.
 fn encode_reword(r: &RewordRow) -> String {
     format!("{{\"op\":\"reword\",\"id\":{},\"at\":{},\"by\":{},\"done_when\":{},\"reason\":{}}}", jstr(&r.id), jstr(&r.at), jstr(&r.by), jstr(&r.done_when), jstr(&r.reason))
+}
+
+/// The mark row as one line without its newline, keys in the order this module writes: the keys of its kind only.
+fn encode_mark(r: &MarkRow) -> String {
+    if r.kind == "block" {
+        format!("{{\"op\":\"mark\",\"id\":{},\"at\":{},\"by\":{},\"kind\":\"block\",\"waiting\":{},\"until\":{}}}", jstr(&r.id), jstr(&r.at), jstr(&r.by), jstr(&r.waiting), jstr(&r.until))
+    } else {
+        format!("{{\"op\":\"mark\",\"id\":{},\"at\":{},\"by\":{},\"kind\":\"pause\",\"ref\":{}}}", jstr(&r.id), jstr(&r.at), jstr(&r.by), jstr(&r.reference))
+    }
+}
+
+/// The unmark row as one line without its newline, keys in the order this module writes.
+fn encode_unmark(r: &UnmarkRow) -> String {
+    format!("{{\"op\":\"unmark\",\"id\":{},\"at\":{},\"by\":{},\"kind\":{}}}", jstr(&r.id), jstr(&r.at), jstr(&r.by), jstr(&r.kind))
 }
 
 /// Strict decode of one stored line without its newline. The reason is one of the store lint's literal
@@ -277,7 +420,41 @@ fn parse_row(line: &str) -> Result<Row, String> {
             }
             Ok(Row::Reword(row))
         }
-        _ => Err("op must be add, close or reword".to_string()),
+        Some("mark") => {
+            // The key set is the one of the kind; a mark of another kind has no key set to be.
+            let mut want = match get("kind").as_deref() {
+                Some("block") => vec!["op", "id", "at", "by", "kind", "waiting", "until"],
+                Some("pause") => vec!["op", "id", "at", "by", "kind", "ref"],
+                _ => return Err("kind must be block or pause".to_string()),
+            };
+            if !same_set(&mut want) {
+                return Err("the keys are not the key set of its op".to_string());
+            }
+            let row = MarkRow {
+                id: get("id").unwrap(),
+                at: get("at").unwrap(),
+                by: get("by").unwrap(),
+                kind: get("kind").unwrap(),
+                waiting: get("waiting").unwrap_or_default(),
+                until: get("until").unwrap_or_default(),
+                reference: get("ref").unwrap_or_default(),
+            };
+            if let Some(m) = mark_row_problem(&row) {
+                return Err(m);
+            }
+            Ok(Row::Mark(row))
+        }
+        Some("unmark") => {
+            if !same_set(&mut vec!["op", "id", "at", "by", "kind"]) {
+                return Err("the keys are not the key set of its op".to_string());
+            }
+            let row = UnmarkRow { id: get("id").unwrap(), at: get("at").unwrap(), by: get("by").unwrap(), kind: get("kind").unwrap() };
+            if let Some(m) = unmark_row_problem(&row) {
+                return Err(m);
+            }
+            Ok(Row::Unmark(row))
+        }
+        _ => Err("op must be add, close, reword, mark or unmark".to_string()),
     }
 }
 
@@ -287,6 +464,8 @@ fn row_hit(ctx: &crate::scan::Ctx, row: &Row) -> Option<(&'static str, String)> 
         Row::Add(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("title", r.title.as_str()), ("done_when", r.done_when.as_str()), ("source", r.source.as_str())],
         Row::Close(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("status", r.status.as_str()), ("ref", r.reference.as_str()), ("reason", r.reason.as_str())],
         Row::Reword(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("done_when", r.done_when.as_str()), ("reason", r.reason.as_str())],
+        Row::Mark(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("kind", r.kind.as_str()), ("waiting", r.waiting.as_str()), ("until", r.until.as_str()), ("ref", r.reference.as_str())],
+        Row::Unmark(r) => vec![("id", r.id.as_str()), ("at", r.at.as_str()), ("by", r.by.as_str()), ("kind", r.kind.as_str())],
     };
     fields.iter().find_map(|(name, value)| {
         let hits = crate::scan::scan_text(ctx, "goal.store", value);
@@ -328,7 +507,8 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
             start = i + 1;
         }
     }
-    // The cross rules, row by row in file order (a close row and a reword row name an earlier add row).
+    // The cross rules, row by row in file order (every row after an add names an earlier add row). A row with
+    // a cross problem is not applied: the goal keeps the state its good rows gave it.
     let mut goals: Vec<Goal> = Vec::new();
     for (line, row) in &rows {
         match row {
@@ -344,8 +524,10 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
                         add_at: a.at.clone(),
                         source: a.source.clone(),
                         status: "open".to_string(),
-                        rewords: Vec::new(),
+                        events: Vec::new(),
                         close: None,
+                        block: None,
+                        paused: false,
                     });
                 }
             }
@@ -359,8 +541,53 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
                 } else if r.at.as_str() < goals[pos].last_at() {
                     problems.push((*line, "reword is before the last row of its id".to_string()));
                 } else {
-                    goals[pos].rewords.push(r.clone());
+                    goals[pos].events.push(Event::Reword(r.clone()));
                 }
+            }
+            Row::Mark(m) => {
+                let Some(pos) = goals.iter().position(|g| g.id == m.id) else {
+                    problems.push((*line, "mark names no earlier added id".to_string()));
+                    continue;
+                };
+                let g = &mut goals[pos];
+                if g.status != "open" {
+                    problems.push((*line, "mark follows the close of its id".to_string()));
+                } else if m.at.as_str() < g.last_at() {
+                    problems.push((*line, "mark is before the last row of its id".to_string()));
+                } else if m.kind == "block" && g.block_open_at(&m.at) {
+                    problems.push((*line, "a block mark while another block mark of its id is open".to_string()));
+                } else if m.kind == "pause" && g.paused {
+                    problems.push((*line, "a pause mark while its id is paused".to_string()));
+                } else {
+                    if m.kind == "block" {
+                        // a block past its until is renewed: the new mark is the open one
+                        g.block = Some(m.clone());
+                    } else {
+                        g.paused = true;
+                    }
+                    g.events.push(Event::Mark(m.clone()));
+                }
+            }
+            Row::Unmark(u) => {
+                // Each case of an unmark that ends nothing is one reason: an unknown id, a closed id, a time
+                // before the last row, and a mark of its kind that is not open (never written, ended, or a
+                // block past its until).
+                let Some(pos) = goals.iter().position(|g| g.id == u.id) else {
+                    problems.push((*line, "unmark names no open mark of its kind".to_string()));
+                    continue;
+                };
+                let g = &mut goals[pos];
+                let open = g.status == "open" && u.at.as_str() >= g.last_at() && if u.kind == "block" { g.block_open_at(&u.at) } else { g.paused };
+                if !open {
+                    problems.push((*line, "unmark names no open mark of its kind".to_string()));
+                    continue;
+                }
+                if u.kind == "block" {
+                    g.block = None;
+                } else {
+                    g.paused = false;
+                }
+                g.events.push(Event::Unmark(u.clone()));
             }
             Row::Close(c) => {
                 let Some(pos) = goals.iter().position(|g| g.id == c.id) else {
@@ -443,7 +670,8 @@ fn append_line(f: &mut fs::File, line: &str) -> Result<(), ()> {
 
 // ---------------------------------------------------------------- flags
 
-/// The `--flag value` parser of add, close, reword, show and check: each listed flag at most once, one value
+/// The `--flag value` parser of add, close, reword, show, check, mark and unmark: each listed flag at most
+/// once, one value
 /// (a value that starts with `--` is taken as the value; a first `--testmode` and its word were taken by the
 /// global parser).
 fn take_value_flags(a: &[String], allowed: &[&str]) -> Result<std::collections::HashMap<String, String>, String> {
@@ -567,11 +795,19 @@ fn refuse(m: &str) -> i32 {
 
 const TOKEN_RULE: &str = "id must be a plain token: lowercase letters, digits, dash, underscore or dot, at most 64 bytes, not . or ..";
 
+/// The cap over the given goals (WAITING-335 A): a goal is active when it is open and not paused, a
+/// block-marked goal is active. With 3 or more of them active, the answer is the refusal, naming every
+/// active id in add-row order.
+fn at_cap<'a>(goals: impl Iterator<Item = &'a Goal>) -> Option<String> {
+    let ids: Vec<&str> = goals.filter(|g| g.status == "open" && !g.paused).map(|g| g.id.as_str()).collect();
+    (ids.len() >= ACTIVE_CAP).then(|| format!("{} goals are active: {}", ids.len(), ids.join(", ")))
+}
+
 /// `harness goal add --store <absolute-file> --id <id> --at <t> --by <tag> --title <text> --done-when <line>
 /// --source <pointers>`: flags (2), store path (2), the field rules (1), the privacy list (2), the scan of
 /// the new row (1), the store stat and open (2), the exclusive lock (2), the store lint (2), the repeated-id
-/// check (1), then one appended, synced line. A refusal in any step before the write leaves the store
-/// byte-identical and creates no file.
+/// check (1), the cap (1: 3 or more goals active), then one appended, synced line. A refusal in any step
+/// before the write leaves the store byte-identical and creates no file.
 fn add_cmd(rest: &[String], testmode: bool) -> i32 {
     let o = match take_value_flags(rest, &["store", "id", "at", "by", "title", "done-when", "source"]) {
         Ok(o) => o,
@@ -604,6 +840,9 @@ fn add_cmd(rest: &[String], testmode: bool) -> i32 {
     };
     if goals.iter().any(|g| g.id == row.id) {
         return refuse("id is already in the store");
+    }
+    if let Some(m) = at_cap(goals.iter()) {
+        return refuse(&m);
     }
     match append_line(&mut file, &encode_add(&row)) {
         Ok(()) => {
@@ -657,9 +896,10 @@ fn list_cmd(rest: &[String], testmode: bool) -> i32 {
 /// `harness goal show --store <absolute-file> --id <id>`: flags (2), store path (2), the id rule (1), the
 /// privacy list (2), the scan of the id (1: it is printed), the stat, the read-only open and the shared lock
 /// (2), the store lint (2), then the goal's lines. Unlike `owed list`, `show` prints the stored text; the
-/// rows were scanned on write and are scanned again on this read. A goal with no reword row prints as it
-/// always did; with n reword rows the current line is the `done_when`, a `done_when_changes: <n>` line
-/// follows it, and one `reworded` line per reword comes after the `added` line.
+/// rows were scanned on write and are scanned again on this read. A goal with no reword and no mark row
+/// prints as it always did; with n reword rows the current line is the `done_when`, a `done_when_changes:
+/// <n>` line follows it, and after the `added` line come the reword, mark and unmark lines in store order,
+/// then the closed line.
 fn show_cmd(rest: &[String], testmode: bool) -> i32 {
     let o = match take_value_flags(rest, &["store", "id"]) {
         Ok(o) => o,
@@ -697,14 +937,23 @@ fn show_cmd(rest: &[String], testmode: bool) -> i32 {
     println!("goal id={} state={}", g.id, g.status);
     println!("title: {}", g.title);
     println!("done_when: {}", g.current_done_when());
-    if !g.rewords.is_empty() {
-        println!("done_when_changes: {}", g.rewords.len());
+    let n_rewords = g.rewords().count();
+    if n_rewords > 0 {
+        println!("done_when_changes: {n_rewords}");
     }
     println!("added {} by {} source: {}", g.add_at, g.added_by, g.source);
     // Each reword line names the line it replaced: the one of the reword row before, else of the add row.
-    for (i, r) in g.rewords.iter().enumerate() {
-        let was = if i == 0 { g.done_when.as_str() } else { g.rewords[i - 1].done_when.as_str() };
-        println!("reworded {} by {} was: {was} reason: {}", r.at, r.by, r.reason);
+    let mut was = g.done_when.as_str();
+    for e in &g.events {
+        match e {
+            Event::Reword(r) => {
+                println!("reworded {} by {} was: {was} reason: {}", r.at, r.by, r.reason);
+                was = &r.done_when;
+            }
+            Event::Mark(m) if m.kind == "block" => println!("marked {} by {} block waiting={} until={}", m.at, m.by, m.waiting, m.until),
+            Event::Mark(m) => println!("marked {} by {} pause ref: {}", m.at, m.by, m.reference),
+            Event::Unmark(u) => println!("unmarked {} by {} {}", u.at, u.by, u.kind),
+        }
     }
     if let Some(c) = &g.close {
         if c.status == "met" {
@@ -820,7 +1069,172 @@ fn reword_cmd(rest: &[String], testmode: bool) -> i32 {
     }
     match append_line(&mut file, &encode_reword(&row)) {
         Ok(()) => {
-            println!("goal reworded id={} changes={}", row.id, g.rewords.len() + 1);
+            println!("goal reworded id={} changes={}", row.id, g.rewords().count() + 1);
+            0
+        }
+        Err(()) => fail("the goal store cannot be written"),
+    }
+}
+
+/// The flags of `mark`, read once: `--kind` is judged first, because it decides which flags the verb takes.
+/// A missing `--kind`, one other than `block` or `pause`, or a flag of the other kind is exit 2 (usage).
+fn mark_flags(rest: &[String]) -> Result<(PathBuf, MarkRow), i32> {
+    const ALL: [&str; 8] = ["store", "id", "at", "by", "kind", "waiting", "until", "ref"];
+    let o = match take_value_flags(rest, &ALL) {
+        Ok(o) => o,
+        Err(m) => return Err(fail(&m)),
+    };
+    for k in ["store", "id", "at", "by", "kind"] {
+        if !o.contains_key(k) {
+            return Err(fail(&format!("--{k} is required")));
+        }
+    }
+    let store = match store_path(&o["store"]) {
+        Ok(p) => p,
+        Err(m) => return Err(fail(&m)),
+    };
+    let kind = o["kind"].clone();
+    if kind != "block" && kind != "pause" {
+        return Err(fail("kind must be block or pause"));
+    }
+    let only = |flag: &str, k: &str| match o.contains_key(flag) {
+        true => Some(fail(&format!("--{flag} is taken only with --kind {k}"))),
+        false => None,
+    };
+    if kind == "block" {
+        if let Some(c) = only("ref", "pause") {
+            return Err(c);
+        }
+        for k in ["waiting", "until"] {
+            if !o.contains_key(k) {
+                return Err(fail(&format!("--{k} is required")));
+            }
+        }
+    } else {
+        for flag in ["waiting", "until"] {
+            if let Some(c) = only(flag, "block") {
+                return Err(c);
+            }
+        }
+        if !o.contains_key("ref") {
+            return Err(fail("--ref is required"));
+        }
+    }
+    let row = MarkRow { id: o["id"].clone(), at: o["at"].clone(), by: o["by"].clone(), kind, waiting: o.get("waiting").cloned().unwrap_or_default(), until: o.get("until").cloned().unwrap_or_default(), reference: o.get("ref").cloned().unwrap_or_default() };
+    Ok((store, row))
+}
+
+/// `harness goal mark --store <absolute-file> --id <id> --at <t> --by <tag> --kind block --waiting <WAITING-n>
+/// --until <t> | ... --kind pause --ref <pointers>`: flags (2: `--kind` first, it names the flags the verb
+/// takes), store path (2), the mark-row rules (1), the privacy list (2), the scan of the new row (1), steps
+/// (6) to (9) of add, then, exit 1 with the store unchanged: `id is not in the store`, `id is already
+/// closed`, `at is before the last row of the id`, a block mark while one of the id is open at `--at` (one
+/// past its `until` may be renewed), a pause mark while the id is paused; then one mark row, written and
+/// synced. Success: exit 0, stdout `goal marked id=<id> kind=<block|pause>`. The cap is not checked here: a
+/// mark adds no goal.
+fn mark_cmd(rest: &[String], testmode: bool) -> i32 {
+    let (store, row) = match mark_flags(rest) {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    if let Some(m) = mark_row_problem(&row) {
+        return refuse(&m);
+    }
+    let list = match privacy_list(false) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    let ctx = crate::scan::Ctx { list: &list, testmode };
+    if let Some(m) = scan_hit(&ctx, "goal.mark", &[("id", &row.id), ("at", &row.at), ("by", &row.by), ("kind", &row.kind), ("waiting", &row.waiting), ("until", &row.until), ("ref", &row.reference)]) {
+        return refuse(&m);
+    }
+    let (mut file, goals) = match locked_goals(&store, true, &ctx) {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let Some(g) = goals.iter().find(|g| g.id == row.id) else {
+        return refuse("id is not in the store");
+    };
+    if g.status != "open" {
+        return refuse("id is already closed");
+    }
+    if row.at.as_str() < g.last_at() {
+        return refuse("at is before the last row of the id");
+    }
+    if row.kind == "block" && g.block_open_at(&row.at) {
+        return refuse("a block mark of the id is open");
+    }
+    if row.kind == "pause" && g.is_paused() {
+        return refuse("the id is paused");
+    }
+    match append_line(&mut file, &encode_mark(&row)) {
+        Ok(()) => {
+            println!("goal marked id={} kind={}", row.id, row.kind);
+            0
+        }
+        Err(()) => fail("the goal store cannot be written"),
+    }
+}
+
+/// `harness goal unmark --store <absolute-file> --id <id> --at <t> --by <tag> --kind <block|pause>`: flags
+/// (2), store path (2), the unmark-row rules (1: a `--kind` other than `block` or `pause` is exit 1 once the
+/// flags hold it), the privacy list (2), the scan of the new row (1), steps (6) to (9) of add, then, exit 1
+/// with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the last row
+/// of the id`, no mark of the kind open at `--at` (never written, already ended, or a block past its
+/// `until`); for a pause, the cap over the other goals: 3 or more of them active refuses the unmark, since
+/// the goal would be a 4th; then one unmark row, written and synced. Success: exit 0, stdout `goal unmarked
+/// id=<id> kind=<block|pause>`.
+fn unmark_cmd(rest: &[String], testmode: bool) -> i32 {
+    let o = match take_value_flags(rest, &["store", "id", "at", "by", "kind"]) {
+        Ok(o) => o,
+        Err(m) => return fail(&m),
+    };
+    for k in ["store", "id", "at", "by", "kind"] {
+        if !o.contains_key(k) {
+            return fail(&format!("--{k} is required"));
+        }
+    }
+    let store = match store_path(&o["store"]) {
+        Ok(p) => p,
+        Err(m) => return fail(&m),
+    };
+    let row = UnmarkRow { id: o["id"].clone(), at: o["at"].clone(), by: o["by"].clone(), kind: o["kind"].clone() };
+    if let Some(m) = unmark_row_problem(&row) {
+        return refuse(&m);
+    }
+    let list = match privacy_list(false) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+    let ctx = crate::scan::Ctx { list: &list, testmode };
+    if let Some(m) = scan_hit(&ctx, "goal.unmark", &[("id", &row.id), ("at", &row.at), ("by", &row.by), ("kind", &row.kind)]) {
+        return refuse(&m);
+    }
+    let (mut file, goals) = match locked_goals(&store, true, &ctx) {
+        Ok(v) => v,
+        Err(c) => return c,
+    };
+    let Some(g) = goals.iter().find(|g| g.id == row.id) else {
+        return refuse("id is not in the store");
+    };
+    if g.status != "open" {
+        return refuse("id is already closed");
+    }
+    if row.at.as_str() < g.last_at() {
+        return refuse("at is before the last row of the id");
+    }
+    let open = if row.kind == "block" { g.block_open_at(&row.at) } else { g.is_paused() };
+    if !open {
+        return refuse(&format!("no {} mark of the id is open", row.kind));
+    }
+    if row.kind == "pause" {
+        if let Some(m) = at_cap(goals.iter().filter(|g| g.id != row.id)) {
+            return refuse(&m);
+        }
+    }
+    match append_line(&mut file, &encode_unmark(&row)) {
+        Ok(()) => {
+            println!("goal unmarked id={} kind={}", row.id, row.kind);
             0
         }
         Err(()) => fail("the goal store cannot be written"),
@@ -878,9 +1292,9 @@ fn check_cmd(rest: &[String], testmode: bool) -> i32 {
     }
 }
 
-/// `harness goal add | list | show | close | reword | check` (WAITING-228): the entry point, after the
-/// global `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus group, and
-/// ask rows name it in the ledger (WAITING-232 A).
+/// `harness goal add | list | show | close | reword | check | mark | unmark` (WAITING-228): the entry point,
+/// after the global `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus
+/// group, and ask rows name it in the ledger (WAITING-232 A).
 pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
         eprintln!("{GOAL_USAGE}");
@@ -893,6 +1307,8 @@ pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
         "close" => close_cmd(rest, testmode),
         "reword" => reword_cmd(rest, testmode),
         "check" => check_cmd(rest, testmode),
+        "mark" => mark_cmd(rest, testmode),
+        "unmark" => unmark_cmd(rest, testmode),
         _ => {
             eprintln!("{GOAL_USAGE}");
             2
