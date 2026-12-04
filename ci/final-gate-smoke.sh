@@ -688,7 +688,7 @@ ltwin merge-key-list-item $RT $RT 's#^  pull_request:$#  pull_request:\n    - <<
 ltwin merge-key-flow $RT $RT 's#^  pull_request:$#  pull_request: {<<: *f}#' merge-key
 ltwin merge-key-flow-quoted $RT $RT 's#^  pull_request:$#  pull_request: {"<<": *f}#' merge-key
 # the four forms of fix round 2: a `<<` key after a quoted ` #` in a flow mapping, an explicit key `? <<` (its `:` on the next
-# line), a double-quoted key with a backslash escape (`\x3c<` reads as `<<`), and a leading byte order mark before `<<` on line 1
+# line), a line holding an escape that decodes to `<` (`\x3c<` reads as `<<`), and a leading byte order mark before `<<` on line 1
 ltwin merge-key-after-quoted-hash $RT $RT 's|^  pull_request:$|  pull_request: {"a #": 1, <<: *f}|' merge-key
 ltwin merge-key-explicit-key $RT $RT 's#^  pull_request:$#  pull_request:\n    ? <<\n    : {paths: [x]}#' merge-key
 ltwin merge-key-escaped-key $RT $RT 's#^  pull_request:$#  pull_request:\n    "\\x3c<": {paths: [x]}#' merge-key
@@ -709,6 +709,16 @@ ltwin merge-key-escaped-explicit-key-comment $RT $RT 's|^  pull_request:$|  pull
 ltwin merge-key-escaped-explicit-key-tab-comment $RT $RT "s|^  pull_request:\$|  pull_request:\n    ? \"\\\\x3c<\"$(printf '\t')# c\n    : {paths: [x]}|" merge-key
 ltwin merge-key-escaped-explicit-key-flow-comment $RT $RT 's|^  pull_request:$|  pull_request: {? "\\x3c<" # c\n    : *f}|' merge-key
 ltwin merge-key-explicit-key-trailing-comment $RT $RT 's|^  pull_request:$|  pull_request:\n    ? << # c\n    : {paths: [x]}|' merge-key
+# fix round 7: the escape check reads no quotes, so a stray quote before the escaped key cannot hide it (with and without
+# `?`); the other two spellings of the escape; a clean twin holds a double-quoted key with another escape (`\t`)
+ltwin merge-key-escaped-after-stray-dq-single-quoted $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, \"\\\\x3c<\": *f}|" merge-key
+ltwin merge-key-escaped-after-stray-dq-plain $RT $RT 's|^  pull_request:$|  pull_request: {a: x "y, "\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-explicit-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, ? \"\\\\x3c<\" : *f}|" merge-key
+ltwin merge-key-escaped-explicit-no-colon-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, ? \"\\\\x3c<\"}|" merge-key
+ltwin merge-key-escaped-nested-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request:\n    'a \"b': {\"\\\\x3c<\": 1}|" merge-key
+ltwin merge-key-escaped-u-upper-hex $RT $RT 's|^  pull_request:$|  pull_request:\n    "\\u003C<": {paths: [x]}|' merge-key
+ltwin merge-key-escaped-big-u $RT $RT 's|^  pull_request:$|  pull_request:\n    "\\U0000003c<": {paths: [x]}|' merge-key
+lclean merge-key-other-escape-key-clean $RT $RT 's|^(        run: sh ci/rust-test\.sh)$|\1\n        env:\n          "a\\tb": x|'
 # fix round 4: the rule reads no YAML quoting (a match anywhere on the line refuses), so a quote or a flow bracket before the
 # `<<` key cannot hide it: a quoted ` #` before it (double, single, with an escaped quote), a flow mapping over two lines,
 # and a flow sequence

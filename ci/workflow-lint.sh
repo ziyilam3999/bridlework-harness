@@ -5,10 +5,10 @@
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
 # and the files named after it are still linted. A YAML merge key is refused as merge-key in the files this lint reads, in
 # these shapes (see merge_key()): `<<` (plain or with a closing quote), spaces or tabs, `:`; `? <<` (plain or quoted); a
-# double-quoted key with a backslash escape, as `"..." :` or after `?`. The check reads no YAML quoting, so these shapes
-# are also refused inside a value or a trailing comment; a line whose first non-space character is `#` is skipped. A leading
-# byte order mark is dropped first. A merge key in any other shape is not refused, for example an alias, anchor or tag
-# standing for the key, `?` alone on its line with `<<` on the next, a block-scalar key, a `<<` key split over lines.
+# line holding an escape that decodes to `<` (`\x3c`, `<`, `\U0000003c`). The check reads no YAML quoting, so these
+# shapes are also refused inside a value or a trailing comment; a line whose first non-space character is `#` is skipped. A
+# leading byte order mark is dropped first. A merge key in any other shape is not refused, for example an alias, anchor or
+# tag standing for the key, `?` alone on its line with `<<` on the next, a block-scalar key, a `<<` key split over lines.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 if [ "$#" -eq 0 ]; then
   # GitHub runs both spellings, so the default list covers both (a missing pattern is skipped, not an error).
@@ -50,15 +50,15 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 #     in a block mapping, a flow mapping or a flow sequence (`{<<: *f}`, `[<<: *f]`);
 #   - `?`, optional spaces, `<<` plain or quoted, then the line end, a trailing comment, `,`, `}`, `]` or `:`
 #     (MERGE_EXPLICIT_RE; the `:` may be on a later line);
-#   - a double-quoted string that holds a backslash escape (QKEY_RE; `"\x3c<"` reads as `<<`), when `:` follows it or when
-#     `?` precedes it (after `?`, whatever follows the string on the line).
+#   - a line holding an escape that decodes to `<` (ESC_LT_RE: `\x3c`, `<`, `\U0000003c`, hex digits in either case),
+#     anywhere on the line, also inside values and trailing comments (`"\x3c<"` reads as `<<` as a key).
 # A merge key in any other shape is not refused. Named: an alias, anchor or tag standing for the key (`? &a <<`,
 # `? !!merge <<`), `?` alone on its line with `<<` on the next line, a block-scalar key (`? |-` then a line holding `<<`),
-# a `<<` key split over lines, and a line whose first non-space character is `#` (one inside a multi-line quoted scalar
-# too). A shell heredoc `<<'EOF'` has no `:` after it and is not refused.
+# a `<<` key whose escapes or quotes are split over lines, and a line whose first non-space character is `#` (one inside a
+# multi-line quoted scalar too). A shell heredoc `<<'EOF'` has no `:` after it and is not refused.
 MERGE_KEY_RE = re.compile(r"""<<["']?[ \t]*:""")
 MERGE_EXPLICIT_RE = re.compile(r"""(?:^|[\s{,\[])\?\s*(?:"<<"|'<<'|<<)(?:\s*(?:$|[,}\]:])|\s+\#)""")
-QKEY_RE = re.compile(r"""(?:^|[\s{,\[])(\?\s*|-\s+)?("(?:[^"\\]|\\.)*")\s*(:)?""")
+ESC_LT_RE = re.compile(r"""\\(?:x3[cC]|u003[cC]|U0000003[cC])""")
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
@@ -117,13 +117,7 @@ def merge_key(line):
     """True when the raw line holds a refused merge-key shape (see MERGE_KEY_RE); a line whose first non-space char is `#` is skipped."""
     if line.lstrip(" \t").startswith("#"):
         return False
-    c = line
-    if MERGE_KEY_RE.search(c) or MERGE_EXPLICIT_RE.search(c):
-        return True
-    for m in QKEY_RE.finditer(c):
-        if "\\" in m.group(2) and (m.group(3) == ":" or (m.group(1) or "").startswith("?")):
-            return True
-    return False
+    return bool(MERGE_KEY_RE.search(line) or MERGE_EXPLICIT_RE.search(line) or ESC_LT_RE.search(line))
 
 
 def indent(line):
