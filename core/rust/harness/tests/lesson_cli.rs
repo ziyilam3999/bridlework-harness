@@ -428,6 +428,81 @@ fn non_space_blanks_around_the_tier_are_refused() {
     let _ = fs::remove_dir_all(&d);
 }
 
+// ---- Effectiveness lines: label, then colon; and no whole label in the engine bytes ----
+
+/// The good page with its four Effectiveness lines replaced by `lines`.
+fn eff_page(lines: &[&str]) -> String {
+    good_page().replace("- metric: stall-count\n- value: 0\n- date: 2026-01-03\n- source: synthetic dashboard\n", &(lines.join("\n") + "\n"))
+}
+
+/// The label a page line starts with, and the problem line of the lint when the colon does not follow it.
+#[test]
+fn effectiveness_lines_start_with_the_label_and_then_the_colon() {
+    let d = tmp("eff");
+    let f = d.join("ISSUE-101-e.md");
+    let m = "- metric: stall-count";
+    let s = "- source: synthetic dashboard";
+    let refused = |line: usize, problem: &str| format!("ISSUE-101-e.md: EFFECTIVENESS line {} {}\n", line, problem);
+    let cases: [([&str; 4], i32, String); 11] = [
+        (["- metric: stall-count", "- value: 5", "- date: 2026-01-03", s], 0, "lesson-lint ok pages=1\n".to_string()),
+        ([m, "- value:5", "- date: 2026-01-03", s], 0, "lesson-lint ok pages=1\n".to_string()),
+        ([m, "- value::x", "- date: 2026-01-03", s], 0, "lesson-lint ok pages=1\n".to_string()),
+        ([m, "- value 5", "- date: 2026-01-03", s], 1, refused(2, "must start with - value:")),
+        ([m, "- values: 5", "- date: 2026-01-03", s], 1, refused(2, "must start with - value:")),
+        (["- metric stall-count", "- value: 5", "- date: 2026-01-03", s], 1, refused(1, "must start with - metric:")),
+        ([m, "- value: 5", "- date 2026-01-03", s], 1, refused(3, "must start with - date:")),
+        ([m, "- value: 5", "- date: 2026-01-03", "- sourced: dashboard"], 1, refused(4, "must start with - source:")),
+        ([m, "- value:", "- date: 2026-01-03", s], 1, refused(2, "has an empty value")),
+        (["- metric:", "- value: 5", "- date: 2026-01-03", s], 1, refused(1, "has an empty value")),
+        ([m, "- value: 5", "- date: 2026-02-31", s], 1, refused(3, "holds 2026-02-31 which is not a date YYYY-MM-DD")),
+    ];
+    for (lines, code, want) in cases {
+        fs::write(&f, eff_page(&lines)).unwrap();
+        let o = run(&["lesson", "lint", f.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(code), "{:?}: {}{}", lines, stdout(&o), stderr(&o));
+        assert_eq!(stdout(&o), want, "{:?}", lines);
+    }
+    // three of the four lines
+    let three = [m, "- value: 5", "- date: 2026-01-03", ""];
+    fs::write(&f, eff_page(&three)).unwrap();
+    let o = run(&["lesson", "lint", f.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "ISSUE-101-e.md: EFFECTIVENESS the section must hold the four lines - metric:, - value:, - date:, - source:\n");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// The Effectiveness labels without the colon; the test builds each needle at run time.
+const ENGINE_LABELS: [&str; 4] = ["- metric", "- value", "- date", "- source"];
+
+/// Does `bytes` hold `needle` as one run of bytes?
+fn holds(bytes: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The labels, colon included, that `bytes` hold as one run of bytes.
+fn packed_labels(bytes: &[u8]) -> Vec<String> {
+    ENGINE_LABELS.iter().map(|l| format!("{}{}", l, ':')).filter(|n| holds(bytes, n.as_bytes())).collect()
+}
+
+/// The engine binary that this test run builds holds none of the four labels as one piece. The release scan
+/// reads the engine bytes, and a label that ends in a colon next to a long mixed run reads as a credential
+/// (the Release smoke step goes red). `EFFECTIVENESS` must be in the bytes: an empty or wrong file does not pass.
+#[test]
+fn the_engine_bytes_hold_no_whole_effectiveness_label() {
+    let bytes = fs::read(BIN).unwrap();
+    assert!(holds(&bytes, b"EFFECTIVENESS"), "{} is not the engine: {} bytes read, the rule word is not in them", BIN, bytes.len());
+    // the checker: a built needle is found, and nothing is found in no bytes
+    assert!(packed_labels(b"").is_empty());
+    for l in ENGINE_LABELS {
+        let mut v = b"zz".to_vec();
+        v.extend_from_slice(format!("{}{}", l, ':').as_bytes());
+        v.extend_from_slice(b" tail");
+        assert_eq!(packed_labels(&v), vec![format!("{}{}", l, ':')], "{}", l);
+    }
+    let found = packed_labels(&bytes);
+    assert!(found.is_empty(), "the engine bytes hold {:?} as one piece: keep the label and its colon apart in the source", found);
+}
+
 /// A front matter key written twice is refused, whichever line holds the good value.
 #[test]
 fn a_repeated_front_matter_key_is_refused() {

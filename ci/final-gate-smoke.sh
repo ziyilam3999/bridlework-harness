@@ -2,7 +2,8 @@
 # Smoke for the remote final gate (P1A-14b). Usage: ci/final-gate-smoke.sh
 # Builds scratch git repos in a temp folder from ci/fixtures/final-gate/ (a planted failing gate, a clean gate, maps) and
 # runs the REAL entry (ci/final-gate.sh) against them; also checks the real workflow file, the real path map and the
-# workflow lint, each with a planted failing twin. The planted gate lives only in the fixture folder.
+# workflow lint, each with a planted failing twin; and runs the gate-secret smoke's static arm (ci/gate-secret-smoke.sh
+# static), which no workflow runs on its own. The planted gate lives only in the fixture folder.
 # Prints "ok <id>" / "FAIL <id>" per arm. Exit 0 only if every arm holds, 1 otherwise, 2 on a setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 root=$(CDPATH= cd -- "$here/.." && pwd) || exit 2
@@ -387,6 +388,18 @@ else
 fi
 if sh "$here/workflow-lint.sh"; then ok B5-lint-passes-all-workflows; else bad B5-lint-passes-all-workflows; fi
 
+# B6s the gate-secret smoke's static arm (every step, job and top-level key of the four list-secret workflows is modelled or
+# allowed, triggers, environment, timeouts). It runs in no workflow of its own, so it runs here and needs no engine: the arm
+# must exit 0 and report 0 failed; any other exit (a broken check, or its own setup error 2) fails this smoke. The arm's
+# output is printed, one prefixed line per line, only when it fails.
+gso=$(sh "$here/gate-secret-smoke.sh" static 2>&1); grc=$?
+if [ "$grc" -eq 0 ] && printf '%s\n' "$gso" | tail -n 1 | grep -qE '^[0-9]+ ok, 0 failed$'; then
+  ok B6s-gate-secret-static-arm
+else
+  printf '%s\n' "$gso" | sed 's/^/gate-secret-smoke: /'
+  bad B6s-gate-secret-static-arm
+fi
+
 # planted twins for the checklist: each is a scratch copy of the real workflow with one form added; the checklist must go red.
 wtwin() { # NAME SED-EXPR
   sed -E "$2" "$wf" > "$tmp/wf-$1.yml"
@@ -661,6 +674,95 @@ ltwin job-id-final-gate-other-workflow rust-test.yml rust-test.yml 's#^  test:$#
 ltwin final-gate-job-renamed $FG $FG 's#^    runs-on: ubuntu-latest$#    name: Final gate\n    runs-on: ubuntu-latest#' final-gate-job-name
 lclean step-named-gate rust-test.yml rust-test.yml 's#name: Build and test#name: gate#'
 lclean step-named-final-gate rust-test.yml rust-test.yml 's#name: Build and test#name: final-gate#'
+
+# C5 merge key (the shapes the lint lists at MERGE_KEY_RE): `<<` as a key refuses with merge-key in each spelling (plain,
+# "quoted", 'quoted', a space before the colon, a `- ` list item, a flow mapping or sequence on the pull_request: line); the
+# rule reads no YAML quoting, so the same shape inside a value or a trailing comment refuses too; a line whose first non-space
+# character is `#` stays clean. The planted copies are built from the live rust-test.yml, one line under pull_request.
+RT=rust-test.yml
+ltwin merge-key $RT $RT "s#$PRL#  pull_request:\n    <<: {paths: [x]}#" merge-key
+ltwin merge-key-double-quoted $RT $RT "s#$PRL#  pull_request:\n    \"<<\": {paths: [x]}#" merge-key
+ltwin merge-key-single-quoted $RT $RT "s#$PRL#  pull_request:\n    '<<': {paths: [x]}#" merge-key
+ltwin merge-key-space-before-colon $RT $RT 's#^  pull_request:$#  pull_request:\n    << : {paths: [x]}#' merge-key
+ltwin merge-key-list-item $RT $RT 's#^  pull_request:$#  pull_request:\n    - <<: x#' merge-key
+ltwin merge-key-flow $RT $RT 's#^  pull_request:$#  pull_request: {<<: *f}#' merge-key
+ltwin merge-key-flow-quoted $RT $RT 's#^  pull_request:$#  pull_request: {"<<": *f}#' merge-key
+# the four forms of fix round 2: a `<<` key after a quoted ` #` in a flow mapping, an explicit key `? <<` (its `:` on the next
+# line), a line holding an escape that decodes to `<` (`\x3c<` reads as `<<`), and a leading byte order mark before `<<` on line 1
+ltwin merge-key-after-quoted-hash $RT $RT 's|^  pull_request:$|  pull_request: {"a #": 1, <<: *f}|' merge-key
+ltwin merge-key-explicit-key $RT $RT 's#^  pull_request:$#  pull_request:\n    ? <<\n    : {paths: [x]}#' merge-key
+ltwin merge-key-escaped-key $RT $RT 's#^  pull_request:$#  pull_request:\n    "\\x3c<": {paths: [x]}#' merge-key
+ltwin merge-key-bom-line-1 $RT $RT "1s#^#$(printf '\357\273\277')<<: *x\n#" merge-key
+# fix round 5: the BOM drop is tested by the `? <<` twin (that shape needs the `?` at the start of the line, so a kept BOM
+# hides it; the `<<:` twin above is found anywhere on the line and does not test the drop); the escaped key right after a
+# quoted scalar and `,` (four spellings: no space, a value before it, a space before the comma, a flow sequence), and an
+# explicit key closed by `]`
+ltwin merge-key-bom-explicit-key $RT $RT "1s#^#$(printf '\357\273\277')? <<\n: *x\n#" merge-key
+ltwin merge-key-escaped-key-after-comma $RT $RT 's|^  pull_request:$|  pull_request: {"a","\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-after-value $RT $RT 's|^  pull_request:$|  pull_request: {"k": " x","\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-after-space-comma $RT $RT 's|^  pull_request:$|  pull_request: {"a" ,"\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: ["a","\\x3c<": *f]|' merge-key
+ltwin merge-key-explicit-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: [? <<]|' merge-key
+# fix round 6: an escaped double-quoted string after `?` refuses whatever follows it on the line (a trailing comment, a tab
+# and a comment, a flow mapping, no `:` on the line), and `? <<` ended by a trailing comment
+ltwin merge-key-escaped-explicit-key-comment $RT $RT 's|^  pull_request:$|  pull_request:\n    ? "\\x3c<" # c\n    : {paths: [x]}|' merge-key
+ltwin merge-key-escaped-explicit-key-tab-comment $RT $RT "s|^  pull_request:\$|  pull_request:\n    ? \"\\\\x3c<\"$(printf '\t')# c\n    : {paths: [x]}|" merge-key
+ltwin merge-key-escaped-explicit-key-flow-comment $RT $RT 's|^  pull_request:$|  pull_request: {? "\\x3c<" # c\n    : *f}|' merge-key
+ltwin merge-key-explicit-key-trailing-comment $RT $RT 's|^  pull_request:$|  pull_request:\n    ? << # c\n    : {paths: [x]}|' merge-key
+# fix round 7: the escape check reads no quotes, so a stray quote before the escaped key cannot hide it (with and without
+# `?`); the other two spellings of the escape; a clean twin holds a double-quoted key with another escape (`\t`)
+ltwin merge-key-escaped-after-stray-dq-single-quoted $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, \"\\\\x3c<\": *f}|" merge-key
+ltwin merge-key-escaped-after-stray-dq-plain $RT $RT 's|^  pull_request:$|  pull_request: {a: x "y, "\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-explicit-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, ? \"\\\\x3c<\" : *f}|" merge-key
+ltwin merge-key-escaped-explicit-no-colon-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request: {'a \"b': 1, ? \"\\\\x3c<\"}|" merge-key
+ltwin merge-key-escaped-nested-after-stray-dq $RT $RT "s|^  pull_request:\$|  pull_request:\n    'a \"b': {\"\\\\x3c<\": 1}|" merge-key
+ltwin merge-key-escaped-u-upper-hex $RT $RT 's|^  pull_request:$|  pull_request:\n    "\\u003C<": {paths: [x]}|' merge-key
+ltwin merge-key-escaped-big-u $RT $RT 's|^  pull_request:$|  pull_request:\n    "\\U0000003c<": {paths: [x]}|' merge-key
+lclean merge-key-other-escape-key-clean $RT $RT 's|^(        run: sh ci/rust-test\.sh)$|\1\n        env:\n          "a\\tb": x|'
+# fix round 4: the rule reads no YAML quoting (a match anywhere on the line refuses), so a quote or a flow bracket before the
+# `<<` key cannot hide it: a quoted ` #` before it (double, single, with an escaped quote), a flow mapping over two lines,
+# and a flow sequence
+ltwin merge-key-after-dq-hash-no-space $RT $RT 's|^  pull_request:$|  pull_request: {"a":"x #", <<: *f}|' merge-key
+ltwin merge-key-after-sq-hash-no-space $RT $RT "s|^  pull_request:\$|  pull_request: {'a':'x #', <<: *f}|" merge-key
+ltwin merge-key-after-escaped-quote-hash $RT $RT 's|^  pull_request:$|  pull_request: {"a\\" #": 1, <<: *f}|' merge-key
+ltwin merge-key-two-line-flow-map $RT $RT 's|^  pull_request:$|  pull_request: {"a": "x\n    y #", <<: *f}|' merge-key
+ltwin merge-key-flow-sequence $RT $RT 's|^  pull_request:$|  pull_request: [<<: *f]|' merge-key
+ltwin merge-key-flow-map-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: {a: [<<: *f]}|' merge-key
+# changed on purpose in fix round 4 (clean before): the shape inside a value or a trailing comment is refused now (safe side);
+# a line whose first non-space character is `#` stays clean
+ltwin merge-key-trailing-comment $RT $RT 's|^    branches: \[master\]$|& # <<: x|' merge-key
+ltwin merge-key-in-value-after-quote-comma $RT $RT "s#^(        run: sh ci/rust-test\.sh)\$#        run: echo a, 'b \# <<: c#" merge-key
+ltwin merge-key-inside-a-value $RT $RT 's#^(        run: sh ci/rust-test\.sh)$#        run: echo "a<<:b"#' merge-key
+lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
+lclean merge-key-comment-line-tab $RT $RT "s|^  pull_request:\$|  pull_request:\n$(printf '\t')# <<: x|"
+# a shell heredoc is not followed by `:`
+lclean merge-key-heredoc-not-a-key $RT $RT "s#^(        run: sh ci/rust-test\.sh)\$#        run: cat <<'EOF'#"
+# the committed fixture: a copy of rust-test.yml with the plain merge key under pull_request (line 5)
+lo=$(sh "$here/workflow-lint.sh" "$here/fixtures/workflow-lint/merge-key.yml" 2>&1); lrc=$?
+if [ "$lrc" -eq 1 ] && printf '%s\n' "$lo" | grep -qE '^merge-key\.yml:5:merge-key$'; then ok C-twin-fixture-merge-key-refused
+else bad C-twin-fixture-merge-key-refused; fi
+
+# C6 input that is not valid UTF-8: one file:line:rule line (<name>:4:not-utf8, the line of the first bad byte), exit 1, and
+# no traceback on stderr. nu NAME COMMENT : a scratch copy of rust-test.yml whose line 4 carries one byte 0xff, in the value
+# of pull_request: or in a comment line that replaces it.
+nu() {
+  d="$tmp/nu-$1"; mkdir "$d" || { bad "C-twin-$1-not-built"; return; }
+  {
+    sed -n '1,3p' "$root/.github/workflows/rust-test.yml"
+    if [ "$2" = comment ]; then printf '    # a\377b\n'; else printf '  pull_request: a\377b\n'; fi
+    sed -n '5,$p' "$root/.github/workflows/rust-test.yml"
+  } > "$d/rust-test.yml"
+  lo=$(sh "$here/workflow-lint.sh" "$d/rust-test.yml" 2>&1); lrc=$?
+  if [ "$lrc" -eq 1 ] && has "$lo" "rust-test.yml:4:not-utf8" && ! has "$lo" "Traceback"; then ok "C-twin-$1-refused"
+  else bad "C-twin-$1-refused"; fi
+}
+nu utf8-value value
+nu utf8-comment comment
+# a file that cannot be decoded does not stop the lint: named first, before a file with a merge key, both refusals print
+lo=$(sh "$here/workflow-lint.sh" "$tmp/nu-utf8-value/rust-test.yml" "$tmp/lt-merge-key/rust-test.yml" 2>&1); lrc=$?
+if [ "$lrc" -eq 1 ] && has "$lo" "rust-test.yml:4:not-utf8" && printf '%s\n' "$lo" | grep -qE '^rust-test\.yml:5:merge-key$' \
+  && ! has "$lo" "Traceback"; then ok C-twin-utf8-then-merge-key-both-printed
+else bad C-twin-utf8-then-merge-key-both-printed; fi
 
 if [ "$fails" -eq 0 ]; then
   echo "final-gate smoke: all arms ok ($oks arms)"
