@@ -579,8 +579,8 @@ fn check(o: &Opts) -> Result<Out, Fault> {
         return Err("the entry cwd is not the tree".into());
     }
     if state == "stopped" {
-        // Built at run time: as one literal, its bytes ran into the next literal of the engine and the release scan read the two
-        // together as an assigned secret (f-20261204-30). t9b in session_watch_cli reads the engine bytes.
+        // Built at run time: as one literal, on a Linux release build its bytes ran into the next literal of the engine and the
+        // release scan read the two together as an assigned secret (f-20261204-30). t9b in session_watch_cli reads the engine bytes.
         return Ok(out("stopped", &s, &format!(" by{}host", '='), None));
     }
     if !matches!(state, "working" | "done" | "blocked" | "idle") {

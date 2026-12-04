@@ -825,8 +825,8 @@ fn holds(b: &[u8], needle: &[u8]) -> bool {
 
 #[test]
 fn t9b_the_engine_bytes_hold_no_by_host() {
-    // The release scan reads the packed engine's string literals end to end, so `by=host` followed by the next literal reads as an
-    // assigned secret (f-20261204-30). The cwd refusal text is the positive control: a file without it is not the engine.
+    // The release scan reads the packed engine's string literals end to end, so `by=host` followed by the next literal can read as an
+    // assigned secret (it did on a Linux release build, f-20261204-30). The cwd refusal text is the positive control: a file without it is not the engine.
     let b = engine_bytes();
     assert!(holds(&b, b"the entry cwd is not the tree"), "the engine bytes do not hold the cwd refusal text");
     assert!(!holds(&b, b"by=host"), "the engine bytes hold by=host: the host-stopped reason is one literal again");
