@@ -1,8 +1,8 @@
-//! Process-level tests for `harness goal add | list | show | close | check` (ticket goal-store, WAITING-228).
-//! The checks run the real binary as a child process and read the real store file, so the exit-code contract
-//! (0 ok, 1 a refused input, 2 usage, setup or a damaged store) is tested end to end. Rows, markers and the
-//! deny words are synthetic; the privacy list is injected on the child only, and no test reads a deny-list
-//! variable or path.
+//! Process-level tests for `harness goal add | list | show | close | reword | check` (ticket goal-store,
+//! WAITING-228; reword is A63, WAITING-229 Q4 A). The checks run the real binary as a child process and read
+//! the real store file, so the exit-code contract (0 ok, 1 a refused input, 2 usage, setup or a damaged
+//! store) is tested end to end. Rows, markers and the deny words are synthetic; the privacy list is injected
+//! on the child only, and no test reads a deny-list variable or path.
 #![cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -23,12 +23,22 @@ const PTR2: &str = "pr:owner/repo#9";
 const TOKEN_LINE: &str = "harness: goal refused: id must be a plain token: lowercase letters, digits, dash, underscore or dot, at most 64 bytes, not . or ..";
 const KEY_SET_LINE: &str = "harness: error: the goal store has a bad row at line 1: the keys are not the key set of its op";
 const NOT_REGULAR: &str = "harness: error: the goal store is not a regular file";
+const TOKEN_RULE: &str = "id must be a plain token: lowercase letters, digits, dash, underscore or dot, at most 64 bytes, not . or ..";
+const BY_RULE: &str = "by must be a plain token: lowercase letters, digits, dash, underscore or dot, at most 64 bytes, not . or ..";
+const DONE_LINE: &str = "done_when must be one non-blank line of at most 500 bytes";
+const PLACE_LINE: &str = "done_when must be one non-blank line of at most 500 bytes, not only -, tbd or ?";
+const REASON_LINE: &str = "reason must be one non-blank line of at most 500 bytes";
+/// A time between `T0` and `T1`.
+const T05: &str = "2026-11-27T00:30:00Z";
 
 /// The head of the top-level usage line, pinned before this ticket's verb was registered: the text of
 /// cli.rs from `usage: harness --version` up to and including `owed add|list|close ...`.
 const USAGE_HEAD: &str = "usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ...";
 
-const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal check --store <absolute-file> --id <id>";
+/// The goal verbs named by the top-level usage line after `owed add|list|close ...`.
+const USAGE_GOAL: &str = "| goal add|list|show|close|reword|check ...";
+
+const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id>";
 
 struct Tmp(PathBuf);
 
@@ -175,18 +185,25 @@ fn check_args(store: &Path, id: &str) -> Vec<String> {
     vec![s("goal"), s("check"), s("--store"), ss(store), s("--id"), s(id)]
 }
 
+fn reword_args(store: &Path, id: &str, at: &str, by: &str, done: &str, reason: &str) -> Vec<String> {
+    vec![
+        s("goal"), s("reword"), s("--store"), ss(store), s("--id"), s(id), s("--at"), s(at), s("--by"), s(by), s("--done-when"), s(done), s("--reason"), s(reason),
+    ]
+}
+
 /// A valid add of `gs-video-1` (the id every planted store holds).
 fn seed(store: &Path) -> Output {
     run(&add_args(store, "gs-video-1", T0, "orch-a", "video 1 ships", "the first video is published", PTR))
 }
 
-/// The five verbs, each called with valid flags, on one store path, under one injected list.
+/// The six verbs, each called with valid flags, on one store path, under one injected list.
 fn every_verb(store: &Path, list: &str) -> Vec<Output> {
     let calls = [
         add_args(store, "gs-new", T2, "orch-a", "a second goal", "the line is done", PTR),
         list_args(store),
         show_args(store, "gs-video-1"),
         close_args(store, "gs-video-1", T2, "orch-a", "met", PTR2, ""),
+        reword_args(store, "gs-video-1", T2, "orch-a", "the line moved", "the operator moved it"),
         check_args(store, "gs-video-1"),
     ];
     calls.iter().map(|a| run_with(a, list)).collect()
@@ -217,6 +234,29 @@ fn planted_add(id: &str, at: &str, title: &str, done: &str, source: &str) -> Str
 fn planted_close(id: &str, at: &str, status: &str, r: &str, reason: &str) -> String {
     format!("{{\"op\":\"close\",\"id\":\"{id}\",\"at\":\"{at}\",\"by\":\"orch-a\",\"status\":\"{status}\",\"ref\":\"{r}\",\"reason\":\"{reason}\"}}\n")
 }
+
+/// One planted reword row (with its newline) for a hand-written store.
+fn planted_reword(id: &str, at: &str, done: &str, reason: &str) -> String {
+    format!("{{\"op\":\"reword\",\"id\":\"{id}\",\"at\":\"{at}\",\"by\":\"orch-a\",\"done_when\":\"{done}\",\"reason\":\"{reason}\"}}\n")
+}
+
+/// One good planted reword row of `gs-video-1`, written as the binary writes it.
+fn reword1() -> String {
+    planted_reword("gs-video-1", T1, "the line moved once", "the operator asked for it")
+}
+
+/// The number of stored rows of one op, counted on the bytes of the store.
+fn rows_of(body: &str, op: &str) -> usize {
+    body.lines().filter(|l| l.contains(&format!("{{\"op\":\"{op}\",\"id\":\"gs-video-1\""))).count()
+}
+
+/// The show lines of a goal with no reword row: the text the goal-store tests pinned before reword existed.
+const SHOW_OPEN_1: &str = "goal id=gs-video-1 state=open\ntitle: video 1 ships\ndone_when: the first video is published\nadded 2026-11-26T23:49:00Z by orch-a source: pr:owner/repo#7\n";
+const SHOW_MET: &str = "goal id=gs-harness state=met\ntitle: harness runs clean\ndone_when: the gate passes on the new head\nadded 2026-11-26T23:49:00Z by orch-a source: ~/notes/ask-228\nclosed 2026-11-27T01:16:00Z by orch-a ref: pr:owner/repo#9\n";
+const SHOW_DROPPED: &str =
+    "goal id=bw-harness-running state=dropped\ntitle: bw keeps a seat running\ndone_when: a seat ends by itself\nadded 2026-11-26T23:49:00Z by orch-a source: cmd:harness goal list\nclosed 2026-11-27T01:16:00Z by orch-a reason: folded into the harness goal\n";
+const LIST_THREE: &str = "goal id=gs-video-1 state=open\ngoal id=gs-harness state=met\ngoal id=bw-harness-running state=dropped\ngoal open=1 met=1 dropped=1\n";
+const LIST_OPEN_THREE: &str = "goal id=gs-video-1 state=open\ngoal open=1\n";
 
 const ADD1: &str = r#"{"op":"add","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"video 1 ships","done_when":"the first video is published","source":"pr:owner/repo#7"}"#;
 
@@ -254,7 +294,7 @@ fn usage_line_names_the_goal_verbs() {
     assert!(out(&o).is_empty());
     let e = err(&o);
     assert!(e.starts_with(USAGE_HEAD), "stderr: {e}");
-    assert!(e.contains("| goal add|list|show|close|check ..."), "stderr: {e}");
+    assert!(e.contains(USAGE_GOAL), "stderr: {e}");
 }
 
 // ---------------------------------------------------------------- the worked case (exact bytes)
@@ -289,39 +329,25 @@ fn worked_case_bytes() {
 
 // ---------------------------------------------------------------- list and show (exact stdout)
 
+/// A byte-exact stdout: exit 0, the whole text, nothing on stderr.
+fn stdout_is(o: &Output, want: &str) {
+    assert_eq!(code(o), 0, "{}", err(o));
+    assert_eq!(out(o), want);
+    assert!(err(o).is_empty());
+}
+
 #[test]
 fn list_and_show_of_three_goals() {
     let t = Tmp::new();
     let store = t.store();
     three_goals(&store);
-    let o = run(&list_args(&store));
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert_eq!(out(&o), "goal id=gs-video-1 state=open\ngoal id=gs-harness state=met\ngoal id=bw-harness-running state=dropped\ngoal open=1 met=1 dropped=1\n");
-    assert!(err(&o).is_empty());
+    stdout_is(&run(&list_args(&store)), LIST_THREE);
     let mut a = list_args(&store);
     a.push(s("--open"));
-    let o = run(&a);
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert_eq!(out(&o), "goal id=gs-video-1 state=open\ngoal open=1\n");
-    assert!(err(&o).is_empty());
-    let o = run(&show_args(&store, "gs-video-1"));
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert_eq!(out(&o), "goal id=gs-video-1 state=open\ntitle: video 1 ships\ndone_when: the first video is published\nadded 2026-11-26T23:49:00Z by orch-a source: pr:owner/repo#7\n");
-    assert!(err(&o).is_empty());
-    let o = run(&show_args(&store, "gs-harness"));
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert_eq!(
-        out(&o),
-        "goal id=gs-harness state=met\ntitle: harness runs clean\ndone_when: the gate passes on the new head\nadded 2026-11-26T23:49:00Z by orch-a source: ~/notes/ask-228\nclosed 2026-11-27T01:16:00Z by orch-a ref: pr:owner/repo#9\n"
-    );
-    assert!(err(&o).is_empty());
-    let o = run(&show_args(&store, "bw-harness-running"));
-    assert_eq!(code(&o), 0, "{}", err(&o));
-    assert_eq!(
-        out(&o),
-        "goal id=bw-harness-running state=dropped\ntitle: bw keeps a seat running\ndone_when: a seat ends by itself\nadded 2026-11-26T23:49:00Z by orch-a source: cmd:harness goal list\nclosed 2026-11-27T01:16:00Z by orch-a reason: folded into the harness goal\n"
-    );
-    assert!(err(&o).is_empty());
+    stdout_is(&run(&a), LIST_OPEN_THREE);
+    stdout_is(&run(&show_args(&store, "gs-video-1")), SHOW_OPEN_1);
+    stdout_is(&run(&show_args(&store, "gs-harness")), SHOW_MET);
+    stdout_is(&run(&show_args(&store, "bw-harness-running")), SHOW_DROPPED);
     // an unknown id: the refusal line is on stdout, stderr is empty
     let o = run(&show_args(&store, "gs-nope"));
     assert_eq!(code(&o), 1, "{}", err(&o));
@@ -556,39 +582,57 @@ fn q(p: &str) -> String {
 /// after the last spawn: a fraction of a second, some hundred thousand spins, far from the bound.
 const SPINS: u32 = 50_000_000;
 
-/// Start N child adds of one id at once, then wait for all: (exit code, stderr) per child. Each child
-/// waits on a start flag before it runs the verb, so the N adds are truly in flight together: spawned one
-/// after another, a child is done before the next one reaches its read, and no race is ever made.
-fn race_adds(flag: &Path, store: &Path, id: &str, n: usize) -> Vec<(Option<i32>, String)> {
-    let script = format!(
-        "i=0; while [ ! -e {flag} ] && [ $i -lt {spins} ]; do i=$((i+1)); done; [ -e {flag} ] || exit 99; exec {bin} goal add --store {store} --id {id} --at {at} --by orch-a --title 'one goal' --done-when 'the line is done' --source {ptr}",
-        flag = q(&ss(flag)),
-        spins = SPINS,
-        bin = q(BIN),
-        store = q(&ss(store)),
-        id = q(id),
-        at = T0,
-        ptr = q(PTR)
-    );
-    let kids: Vec<_> = (0..n)
-        .map(|_| {
+/// One child of a race: wait on the start flag (bounded by `SPINS`), then run the verb. The verb replaces
+/// the shell, so the child's exit code and stderr are the verb's own.
+fn wait_script(flag: &Path, cmd: &str) -> String {
+    format!("i=0; while [ ! -e {flag} ] && [ $i -lt {spins} ]; do i=$((i+1)); done; [ -e {flag} ] || exit 99; exec {cmd}", flag = q(&ss(flag)), spins = SPINS, cmd = cmd)
+}
+
+/// Spawn one child per script, then start them all at once (the flag is written after the last spawn). The
+/// children are in flight together: spawned one after another, a child is done before the next one reaches
+/// its read, and no race is ever made.
+fn spawn_together(flag: &Path, scripts: &[String]) -> Vec<std::process::Child> {
+    let kids: Vec<_> = scripts
+        .iter()
+        .map(|script| {
             let mut c = bare("sh");
-            c.args(["-c", &script])
+            c.args(["-c", script])
                 .env("HARNESS_PRIVACY_LIST_SECRET", DENY)
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             c.spawn().unwrap()
         })
         .collect();
     // every child is started at once
     fs::write(flag, "").unwrap();
+    kids
+}
+
+/// Wait for every child: (exit code, stderr) per child, in spawn order.
+fn wait_all(kids: Vec<std::process::Child>) -> Vec<(Option<i32>, String)> {
     kids.into_iter()
         .map(|k| {
             let o = k.wait_with_output().unwrap();
             (o.status.code(), String::from_utf8_lossy(&o.stderr).to_string())
         })
         .collect()
+}
+
+/// Start N child adds of one id at once, then wait for all: (exit code, stderr) per child.
+fn race_adds(flag: &Path, store: &Path, id: &str, n: usize) -> Vec<(Option<i32>, String)> {
+    let script = wait_script(
+        flag,
+        &format!(
+            "{bin} goal add --store {store} --id {id} --at {at} --by orch-a --title 'one goal' --done-when 'the line is done' --source {ptr}",
+            bin = q(BIN),
+            store = q(&ss(store)),
+            id = q(id),
+            at = T0,
+            ptr = q(PTR)
+        ),
+    );
+    wait_all(spawn_together(flag, &vec![script; n]))
 }
 
 #[test]
@@ -719,7 +763,7 @@ fn close_unknown_early_and_double() {
     refused_unchanged(&store, &o, 1, "harness: goal refused: id is not in the store", &copy);
     // earlier than the add row, the last row of the id
     let o = run(&close_args(&store, "gs-video-1", "2026-11-26T23:00:00Z", "orch-a", "met", PTR, ""));
-    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the time the id was added", &copy);
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
     let o = run(&close_args(&store, "gs-video-1", T1, "orch-a", "met", PTR, ""));
     assert_eq!(code(&o), 0, "{}", err(&o));
     let copy = t.copy_of(&store);
@@ -947,10 +991,10 @@ fn planted_bad_rows_refuse_every_verb() {
     let mut v: Vec<Bad> = Vec::new();
     // an unknown op, and no op
     for row in [
-        r#"{"op":"reword","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"t","done_when":"a line","source":"pr:owner/repo#7"}"#.to_string(),
+        r#"{"op":"reopen","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"t","done_when":"a line","source":"pr:owner/repo#7"}"#.to_string(),
         r#"{"id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"t","done_when":"a line","source":"pr:owner/repo#7"}"#.to_string(),
     ] {
-        v.push(bad(&bad_row(1, "op must be add or close"), format!("{row}\n")));
+        v.push(bad(&bad_row(1, "op must be add, close or reword"), format!("{row}\n")));
     }
     // the keys are not the key set of its op: one key too many, one missing, on both ops
     v.push(bad(KEY_SET_LINE, format!("{}\n", ADD1.replace("\"source\":", "\"x\":\"\",\"source\":"))));
@@ -970,7 +1014,7 @@ fn planted_bad_rows_refuse_every_verb() {
     // the cross rules
     v.push(bad(&bad_row(2, "id is added twice"), format!("{}{}", add1(), planted_add("gs-video-1", T1, "two", "a line", PTR))));
     v.push(bad(&bad_row(1, "close names no earlier added id"), planted_close("gs-video-1", T1, "met", PTR, "")));
-    v.push(bad(&bad_row(2, "close is before the time the id was added"), format!("{}{}", add1(), planted_close("gs-video-1", "2026-11-26T23:00:00Z", "met", PTR, ""))));
+    v.push(bad(&bad_row(2, "close is before the last row of its id"), format!("{}{}", add1(), planted_close("gs-video-1", "2026-11-26T23:00:00Z", "met", PTR, ""))));
     v.push(bad(&bad_row(3, "id is closed twice"), format!("{}{}{}", add1(), planted_close("gs-video-1", T1, "met", PTR, ""), planted_close("gs-video-1", T2, "dropped", "", "again"))));
     // a stored close row that breaks the pairing, or carries a bad ref or status
     for (row, reason) in [
@@ -1018,6 +1062,8 @@ fn flag_errors_exit_2() {
         vec![s("goal"), s("list"), s("--store"), ss(&store), s("--id"), s("gs-video-1")],
         vec![s("goal"), s("show"), s("--store"), ss(&store), s("--open")],
         vec![s("goal"), s("check"), s("--store"), ss(&store), s("--ask"), s("A63")],
+        // reword takes no --title and no --source: a finish line moves, the goal is not added again
+        vec![s("goal"), s("reword"), s("--store"), ss(&store), s("--title"), s("t")],
         // the global flag takes only the first `--testmode` and its word: a second one reaches the verb
         vec![s("--testmode"), s("synthetic-test"), s("goal"), s("check"), s("--store"), ss(&store), s("--id"), s("gs-video-1"), s("--testmode"), s("synthetic-test")],
     ] {
@@ -1035,8 +1081,379 @@ fn flag_errors_exit_2() {
         (vec![s("goal"), s("show"), s("--store"), ss(&store)], "--id is required"),
         (vec![s("goal"), s("check"), s("--store"), ss(&store)], "--id is required"),
         (vec![s("goal"), s("close"), s("--store"), ss(&store), s("--id"), s("a"), s("--at"), s(T0), s("--by"), s("b")], "--status is required"),
+        (vec![s("goal"), s("reword")], "--store is required"),
+        (vec![s("goal"), s("reword"), s("--store"), ss(&store)], "--id is required"),
+        (vec![s("goal"), s("reword"), s("--store"), ss(&store), s("--id"), s("a")], "--at is required"),
+        (vec![s("goal"), s("reword"), s("--store"), ss(&store), s("--id"), s("a"), s("--at"), s(T0)], "--by is required"),
+        (vec![s("goal"), s("reword"), s("--store"), ss(&store), s("--id"), s("a"), s("--at"), s(T0), s("--by"), s("b")], "--done-when is required"),
+        (vec![s("goal"), s("reword"), s("--store"), ss(&store), s("--id"), s("a"), s("--at"), s(T0), s("--by"), s("b"), s("--done-when"), s("a line")], "--reason is required"),
     ] {
         refused2(&run(&args), &format!("harness: error: {name}"));
     }
     assert_eq!(fs::read(&store).unwrap(), b"", "nothing was stored");
+}
+
+// ---------------------------------------------------------------- reword (A63, WAITING-229 Q4 A)
+
+const DONE1: &str = "the first video is published";
+const DONE2: &str = "the first video is published and linked from the menu";
+const DONE3: &str = "the first video is published, linked and reviewed";
+const WHY1: &str = "the operator asked for a link";
+const WHY2: &str = "the review step was added";
+const ROW2: &str = r#"{"op":"reword","id":"gs-video-1","at":"2026-11-27T01:16:00Z","by":"orch-a","done_when":"the first video is published and linked from the menu","reason":"the operator asked for a link"}"#;
+const ROW3: &str = r#"{"op":"reword","id":"gs-video-1","at":"2026-11-27T02:00:00Z","by":"orch-b","done_when":"the first video is published, linked and reviewed","reason":"the review step was added"}"#;
+
+/// The store grew by exactly the given lines, each ending in a newline: every earlier byte is unchanged.
+fn grew_by(before: &[u8], store: &Path, new_lines: &[&str]) {
+    let after = fs::read(store).unwrap();
+    assert!(after.starts_with(before), "an earlier byte of the store changed");
+    let tail = String::from_utf8(after[before.len()..].to_vec()).unwrap();
+    assert_eq!(tail, new_lines.iter().map(|l| format!("{l}\n")).collect::<String>(), "the appended bytes");
+}
+
+/// A goal with one add row and one reword row (T1), built through the binary.
+fn seeded_with_one_reword(store: &Path) {
+    assert_eq!(code(&seed(store)), 0, "{}", "the add did not store");
+    let o = run(&reword_args(store, "gs-video-1", T1, "orch-a", "the line moved once", "the operator moved it"));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+}
+
+/// Criterion 1: two rewords of an open goal each append one row and count the changes; show prints the
+/// current line, the count, and one `reworded` line per change that names the line it replaced.
+#[test]
+fn reword_ok() {
+    let t = Tmp::new();
+    let store = t.store();
+    assert_eq!(code(&seed(&store)), 0);
+    let before = t.copy_of(&store);
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", DONE2, WHY1));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "goal reworded id=gs-video-1 changes=1\n");
+    assert!(err(&o).is_empty());
+    grew_by(&before, &store, &[ROW2]);
+    let before = t.copy_of(&store);
+    let o = run(&reword_args(&store, "gs-video-1", T2, "orch-b", DONE3, WHY2));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "goal reworded id=gs-video-1 changes=2\n");
+    assert!(err(&o).is_empty());
+    grew_by(&before, &store, &[ROW3]);
+    stdout_is(
+        &run(&show_args(&store, "gs-video-1")),
+        &format!(
+            "goal id=gs-video-1 state=open\ntitle: video 1 ships\ndone_when: {DONE3}\ndone_when_changes: 2\nadded {T0} by orch-a source: {PTR}\nreworded {T1} by orch-a was: {DONE1} reason: {WHY1}\nreworded {T2} by orch-b was: {DONE2} reason: {WHY2}\n"
+        ),
+    );
+    // list and check judge open or closed only: a reword row changes neither
+    stdout_is(&run(&list_args(&store)), "goal id=gs-video-1 state=open\ngoal open=1 met=0 dropped=0\n");
+    stdout_is(&run(&check_args(&store, "gs-video-1")), "goal ok id=gs-video-1 state=open\n");
+    // the goal closes after a reword, at the time of the last reword or later, and show keeps the history
+    let o = run(&close_args(&store, "gs-video-1", T2, "orch-a", "dropped", "", "set aside"));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    stdout_is(
+        &run(&show_args(&store, "gs-video-1")),
+        &format!(
+            "goal id=gs-video-1 state=dropped\ntitle: video 1 ships\ndone_when: {DONE3}\ndone_when_changes: 2\nadded {T0} by orch-a source: {PTR}\nreworded {T1} by orch-a was: {DONE1} reason: {WHY1}\nreworded {T2} by orch-b was: {DONE2} reason: {WHY2}\nclosed {T2} by orch-a reason: set aside\n"
+        ),
+    );
+    stdout_is(&run(&list_args(&store)), "goal id=gs-video-1 state=dropped\ngoal open=0 met=0 dropped=1\n");
+}
+
+/// Criterion 2: a goal with no reword row shows as it did before reword existed, and list does not count
+/// changes: byte for byte the text the goal-store tests hold.
+#[test]
+fn reword_show_base() {
+    let t = Tmp::new();
+    let store = t.store();
+    three_goals(&store);
+    let mut open = list_args(&store);
+    open.push(s("--open"));
+    for (o, want) in [
+        (run(&show_args(&store, "gs-video-1")), SHOW_OPEN_1),
+        (run(&show_args(&store, "gs-harness")), SHOW_MET),
+        (run(&show_args(&store, "bw-harness-running")), SHOW_DROPPED),
+        (run(&list_args(&store)), LIST_THREE),
+        (run(&open), LIST_OPEN_THREE),
+    ] {
+        stdout_is(&o, want);
+        assert!(!out(&o).contains("done_when_changes:") && !out(&o).contains("reworded "), "a goal with no reword row printed a change line: {}", out(&o));
+    }
+    // a reword of one goal adds no list line and changes no other
+    let o = run(&reword_args(&store, "gs-video-1", T2, "orch-a", DONE2, WHY1));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    stdout_is(&run(&list_args(&store)), LIST_THREE);
+    stdout_is(&run(&show_args(&store, "gs-harness")), SHOW_MET);
+}
+
+/// Criterion 3: the field rules and the id checks of reword, each exit 1 with one stderr line that names
+/// the field and never the value, and the store byte-identical. The goal has one reword at T1, so the last
+/// row of the id is that reword row.
+#[test]
+fn reword_refused() {
+    let t = Tmp::new();
+    let store = t.store();
+    seeded_with_one_reword(&store);
+    let copy = t.copy_of(&store);
+    let current = "the line moved once";
+    let long = "a".repeat(501);
+    for (done, line, value) in [
+        ("", DONE_LINE, ""),
+        ("tbd", PLACE_LINE, ""),
+        ("-", PLACE_LINE, ""),
+        (" ? ", PLACE_LINE, ""),
+        (long.as_str(), DONE_LINE, long.as_str()),
+        ("a\tb", DONE_LINE, "a\tb"),
+        (current, "done_when is the current finish line of the id", current),
+    ] {
+        let o = run(&reword_args(&store, "gs-video-1", T2, "orch-a", done, WHY1));
+        refused_unchanged(&store, &o, 1, &format!("harness: goal refused: {line}"), &copy);
+        assert!(!err(&o).contains(value) || value.is_empty(), "the value is echoed: {}", err(&o));
+    }
+    let o = run(&reword_args(&store, "gs-video-1", T2, "orch-a", DONE2, ""));
+    refused_unchanged(&store, &o, 1, &format!("harness: goal refused: {REASON_LINE}"), &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T2, "orch-a", DONE2, "   "));
+    refused_unchanged(&store, &o, 1, &format!("harness: goal refused: {REASON_LINE}"), &copy);
+    let bad_at = "2026-02-30T00:00:00Z";
+    let o = run(&reword_args(&store, "gs-video-1", bad_at, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at must be a UTC time written YYYY-MM-DDTHH:MM:SSZ", &copy);
+    assert!(!err(&o).contains(bad_at), "the value is echoed");
+    let o = run(&reword_args(&store, "gs-video-1", T2, "A63", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, &format!("harness: goal refused: {BY_RULE}"), &copy);
+    assert!(!err(&o).contains("A63"), "the value is echoed");
+    let o = run(&reword_args(&store, "A63", T2, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, &format!("harness: goal refused: {TOKEN_RULE}"), &copy);
+    assert!(!err(&o).contains("A63"), "the value is echoed");
+    // the id checks
+    let unknown = "gs-unknown-goal";
+    let o = run(&reword_args(&store, unknown, T2, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: id is not in the store", &copy);
+    assert!(!err(&o).contains(unknown), "the value is echoed");
+    // earlier than the last row of the id: the reword at T1, not the add row at T0
+    let o = run(&reword_args(&store, "gs-video-1", T05, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T0, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
+    // the same time as the last row is accepted
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", DONE2, WHY1));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "goal reworded id=gs-video-1 changes=2\n");
+    // a closed id, met and dropped
+    let t = Tmp::new();
+    let store = t.store();
+    three_goals(&store);
+    let copy = t.copy_of(&store);
+    for id in ["gs-harness", "bw-harness-running"] {
+        let o = run(&reword_args(&store, id, T2, "orch-a", DONE2, WHY1));
+        refused_unchanged(&store, &o, 1, "harness: goal refused: id is already closed", &copy);
+    }
+}
+
+/// Criterion 4: after a reword at T2 the `at` of a close is compared with the last row of the id, the
+/// reword row, in the verb and in the store lint.
+#[test]
+fn reword_close_order() {
+    let t = Tmp::new();
+    let store = t.store();
+    assert_eq!(code(&seed(&store)), 0);
+    let o = run(&reword_args(&store, "gs-video-1", T2, "orch-a", DONE2, WHY1));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let copy = t.copy_of(&store);
+    // after the add row, before the reword row: refused by the verb
+    let o = run(&close_args(&store, "gs-video-1", T1, "orch-a", "met", PTR2, ""));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
+    // the same time as the last reword row is accepted
+    let o = run(&close_args(&store, "gs-video-1", T2, "orch-a", "met", PTR2, ""));
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    // a planted store that holds that close row after the reword row is damaged for every verb
+    let t = Tmp::new();
+    let planted = t.named("goal.jsonl", format!("{}{}{}", add1(), reword1(), planted_close("gs-video-1", T05, "met", PTR2, "")));
+    all_verbs_refused(&planted, &bad_row(3, "close is before the last row of its id"));
+}
+
+/// Criterion 5: a damaged reword row, a reword row out of order, or a torn line after one makes every verb
+/// exit 2, and `check` never prints `goal ok`.
+#[test]
+fn reword_damage() {
+    const REWORD_KEY_SET: &str = "the keys are not the key set of its op";
+    let no_reason = format!("{}\n", planted_reword("gs-video-1", T1, DONE2, WHY1).trim_end_matches('\n').replace(",\"reason\":\"the operator asked for a link\"", ""));
+    let with_title = format!("{}\n", planted_reword("gs-video-1", T1, DONE2, WHY1).trim_end_matches('\n').replace("\"by\":\"orch-a\",", "\"by\":\"orch-a\",\"title\":\"t\","));
+    let early = planted_reword("gs-video-1", "2026-11-26T23:00:00Z", DONE2, WHY1);
+    let v: Vec<Bad> = [
+        (bad_row(2, "the keys are not the key set of its op"), format!("{}{no_reason}", add1())),
+        (bad_row(2, REWORD_KEY_SET), format!("{}{with_title}", add1())),
+        (bad_row(2, DONE_LINE), format!("{}{}", add1(), planted_reword("gs-video-1", T1, "   ", WHY1))),
+        (bad_row(2, PLACE_LINE), format!("{}{}", add1(), planted_reword("gs-video-1", T1, "tbd", WHY1))),
+        (bad_row(1, "reword names no earlier added id"), format!("{}{}", reword1(), add1())),
+        (bad_row(3, "reword follows the close of its id"), format!("{}{}{}", add1(), planted_close("gs-video-1", T1, "met", PTR2, ""), reword1())),
+        (bad_row(3, "reword is before the last row of its id"), format!("{}{}{}", add1(), planted_reword("gs-video-1", T2, "the line moved once", "the operator moved it"), planted_reword("gs-video-1", T1, DONE3, WHY2))),
+        (bad_row(2, "reword is before the last row of its id"), format!("{}{early}", add1())),
+        ("harness: error: the goal store has a torn last line at line 3".to_string(), format!("{}{}{{\"op\":\"rew", add1(), reword1())),
+        (bad_row(2, REASON_LINE), format!("{}{}", add1(), planted_reword("gs-video-1", T1, DONE2, "   "))),
+        (bad_row(2, REASON_LINE), format!("{}{}", add1(), planted_reword("gs-video-1", T1, DONE2, &"a".repeat(501)))),
+        (bad_row(2, "reword names no earlier added id"), format!("{}{}", add1(), planted_reword("other-goal", T1, DONE2, WHY1))),
+    ]
+    .into_iter()
+    .map(|(line, body)| Bad { body, line })
+    .collect();
+    for b in &v {
+        let t = Tmp::new();
+        let store = t.named("goal.jsonl", &b.body);
+        all_verbs_refused(&store, &b.line);
+    }
+}
+
+/// A store that holds a reword row is a store like any other for the path rules: a link in the last part
+/// of the path is refused and nothing is written through it; a linked parent folder is accepted.
+#[test]
+fn reword_store_links() {
+    let t = Tmp::new();
+    let target = t.named("real.jsonl", format!("{}{}", add1(), reword1()));
+    let before = fs::read(&target).unwrap();
+    let link = t.0.join("link.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    all_verbs_refused(&link, NOT_REGULAR);
+    assert_eq!(fs::read(&target).unwrap(), before, "the link target keeps its bytes");
+    assert_eq!(lines(&link), 2, "nothing was appended through the link");
+    let t = Tmp::new();
+    let real_dir = t.0.join("real-dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    let store = real_dir.join("goal.jsonl");
+    fs::write(&store, "").unwrap();
+    let link_dir = t.0.join("link-dir");
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    let via = link_dir.join("goal.jsonl");
+    assert_eq!(code(&run(&add_args(&via, "gs-video-1", T0, "orch-a", "video 1 ships", DONE1, PTR))), 0);
+    assert_eq!(code(&run(&reword_args(&via, "gs-video-1", T1, "orch-a", DONE2, WHY1))), 0);
+    stdout_is(&run(&show_args(&via, "gs-video-1")), &format!("goal id=gs-video-1 state=open\ntitle: video 1 ships\ndone_when: {DONE2}\ndone_when_changes: 1\nadded {T0} by orch-a source: {PTR}\nreworded {T1} by orch-a was: {DONE1} reason: {WHY1}\n"));
+    assert_eq!(lines(&store), 2);
+}
+
+/// Criterion 6: reword fails closed without a privacy list, refuses a deny token in its text, and a stored
+/// reword row that holds a token listed after it was written stops every verb, naming the line and the
+/// field, never the value.
+#[test]
+fn reword_privacy() {
+    let t = Tmp::new();
+    let store = t.store();
+    assert_eq!(code(&seed(&store)), 0);
+    let copy = t.copy_of(&store);
+    let o = run_no_list(&reword_args(&store, "gs-video-1", T1, "orch-a", DONE2, WHY1));
+    refused_unchanged(&store, &o, 2, "harness: error: no privacy list configured: an unscanned row is never stored", &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", &format!("see {}", home_path()), WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: field done_when has a privacy hit (home-path)", &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", &format!("clean text, poisoned by {DENY}"), WHY1));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: field done_when has a privacy hit (deny-token)", &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", DONE2, &format!("see {}", home_path())));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: field reason has a privacy hit (home-path)", &copy);
+    let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", DONE2, &format!("clean text, poisoned by {DENY}")));
+    refused_unchanged(&store, &o, 1, "harness: goal refused: field reason has a privacy hit (deny-token)", &copy);
+    // a stored reword row that holds a token added to the list after it was written
+    for (done, reason, field) in [(format!("ship it, says {LATE_DENY}"), WHY1.to_string(), "done_when"), (DONE2.to_string(), format!("ship it, says {LATE_DENY}"), "reason")] {
+        let t = Tmp::new();
+        let store = t.store();
+        assert_eq!(code(&seed(&store)), 0);
+        // written under the first list, which does not hold the word
+        let o = run(&reword_args(&store, "gs-video-1", T1, "orch-a", &done, &reason));
+        assert_eq!(code(&o), 0, "{}", err(&o));
+        assert_eq!(code(&run(&show_args(&store, "gs-video-1"))), 0, "the row is clean under the list it was written with");
+        let copy = t.copy_of(&store);
+        let line = format!("harness: error: the goal store has a privacy hit at line 2 in field {field} (deny-token)");
+        for (i, o) in every_verb(&store, LATE_DENY).iter().enumerate() {
+            assert_eq!(code(o), 2, "verb {i}: {}", err(o));
+            assert_eq!(err(o), format!("{line}\n"), "verb {i}");
+            assert!(out(o).is_empty(), "verb {i} printed: {}", out(o));
+            assert!(!err(o).contains(LATE_DENY), "verb {i}: the value is echoed: {}", err(o));
+        }
+        cmp(&store, &copy);
+    }
+}
+
+/// Criterion 7: rewords and a close of one id in flight together. All share one `--at`, so no row is
+/// refused for its time and each writer reaches the lock: the reword rows are exactly the rewords that
+/// exited 0, every other reword is the closed-id refusal, and no reword row follows the close row.
+///
+/// The test itself holds the exclusive lock of the store while the 48 children start, so that they all
+/// reach the lock together instead of trickling in one after another (on a store of two rows the read and
+/// the write of a reword are microseconds apart, and a race that trickles never bites). No child may get
+/// through while that lock is held: a reword that wrote without the lock is red here, before the round's
+/// other checks. The lock is then released and the 48 writers serialize through it.
+#[test]
+fn reword_race() {
+    const CLOSED: &str = "harness: goal refused: id is already closed\n";
+    /// How long the lock is held: a child that honours it waits, a child that skips it is long done.
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
+    let t = Tmp::new();
+    for round in 0..4 {
+        let store = t.named(&format!("goal-{round}.jsonl"), "");
+        assert_eq!(code(&seed(&store)), 0, "{}", "the add did not store");
+        let flag = t.0.join(format!("start-{round}"));
+        let mut scripts: Vec<String> = (0..47)
+            .map(|k| {
+                wait_script(
+                    &flag,
+                    &format!("{bin} goal reword --store {store} --id gs-video-1 --at {at} --by orch-a --done-when {done} --reason 'the operator moved the line'", bin = q(BIN), store = q(&ss(&store)), at = T2, done = q(&format!("the line number {k} of the finish"))),
+                )
+            })
+            .collect();
+        scripts.push(wait_script(
+            &flag,
+            &format!("{bin} goal close --store {store} --id gs-video-1 --at {at} --by orch-a --status dropped --reason 'set aside'", bin = q(BIN), store = q(&ss(&store)), at = T2),
+        ));
+        // another process holds the exclusive lock of the store: this one
+        let holder = fs::OpenOptions::new().read(true).append(true).open(&store).unwrap();
+        holder.lock().unwrap();
+        let mut kids = spawn_together(&flag, &scripts);
+        std::thread::sleep(HOLD);
+        let copy = t.copy_of(&store);
+        for (i, k) in kids.iter_mut().enumerate() {
+            let done = k.try_wait().unwrap();
+            assert!(done.is_none(), "round {round}: child {i} exited with {done:?} while another process held the exclusive lock of the store");
+        }
+        assert_eq!(fs::read(&store).unwrap(), copy, "round {round}: a child wrote while another process held the exclusive lock of the store");
+        holder.unlock().unwrap();
+        drop(holder);
+        let res = wait_all(kids);
+        let (rew, close) = res.split_at(res.len() - 1);
+        let close = &close[0];
+        assert_eq!(close.0, Some(0), "round {round}: the close did not store: {close:?}");
+        let stored = fs::read_to_string(&store).unwrap();
+        let stored_lines: Vec<&str> = stored.lines().collect();
+        let ok = rew.iter().filter(|r| r.0 == Some(0)).count();
+        assert_eq!(rows_of(&stored, "reword"), ok, "round {round}: the reword rows are not the rewords that exited 0: {rew:?}");
+        let reword_lines: Vec<&str> = stored_lines.iter().copied().filter(|l| l.starts_with("{\"op\":\"reword\"")).collect();
+        let texts: std::collections::BTreeSet<&str> = reword_lines.iter().map(|l| l.split("\"done_when\":\"").nth(1).unwrap()).collect();
+        assert_eq!(texts.len(), ok, "round {round}: a reword row is stored twice");
+        for r in rew {
+            if r.0 == Some(0) {
+                assert!(r.1.is_empty(), "round {round}: a stored reword printed on stderr: {r:?}");
+            } else {
+                assert_eq!(r.0, Some(1), "round {round}: a loser is a refusal: {r:?}");
+                assert_eq!(r.1, CLOSED, "round {round}: {r:?}");
+            }
+        }
+        // one close row, and no row of the id after it
+        let closes: Vec<usize> = stored_lines.iter().enumerate().filter(|(_, l)| l.starts_with("{\"op\":\"close\"")).map(|(i, _)| i).collect();
+        assert_eq!(closes.len(), 1, "round {round}: one close row");
+        assert!(stored_lines[closes[0] + 1..].iter().all(|l| !l.starts_with("{\"op\":\"reword\"")), "round {round}: a reword row follows the close row");
+        assert_eq!(stored_lines.len(), 2 + ok, "round {round}: the store holds the add row, the reword rows and the close row");
+        // the store lints clean
+        let o = run(&list_args(&store));
+        assert_eq!(code(&o), 0, "round {round}: the store does not lint clean: {}", err(&o));
+        // the store lints clean, and show counts the changes that stored. A round may store no reword at all
+        // (the close took the lock before every reword): the goal then has no reword row, and show prints
+        // its count line only for a goal that has one.
+        let o = run(&show_args(&store, "gs-video-1"));
+        assert_eq!(code(&o), 0, "round {round}: {}", err(&o));
+        let shown = out(&o).lines().filter(|l| l.starts_with("reworded ")).count();
+        assert_eq!(shown, ok, "round {round}: show does not list each stored reword: {}", out(&o));
+        let count_lines = out(&o).lines().filter(|l| l.starts_with("done_when_changes:")).count();
+        if ok == 0 {
+            assert_eq!(count_lines, 0, "round {round}: a goal with no reword row printed a count line: {}", out(&o));
+        } else {
+            assert!(out(&o).contains(&format!("\ndone_when_changes: {ok}\n")), "round {round}: {}", out(&o));
+        }
+        // a second path to a new line is refused: the id is still in the store
+        let copy = t.copy_of(&store);
+        let o = run(&add_args(&store, "gs-video-1", T2, "orch-a", "t", "a line", PTR));
+        refused_unchanged(&store, &o, 1, "harness: goal refused: id is already in the store", &copy);
+    }
 }
