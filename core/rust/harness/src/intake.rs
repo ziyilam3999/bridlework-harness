@@ -1,6 +1,7 @@
 //! Ticket intake logic (std only, read-only). A ticket names its repo by id; this turns the id into a verified repo and its head commit.
 //! The repo comes from the ticket and the repo map only, never from the folder the process runs in. Nothing here writes anything.
 //! No error string carries a folder path: a refusal names the repo id at most, so a later log cannot leak a private path.
+//! The goal step (`--goal-store`, `--goal-before`) is `goal_step` below, built on Unix only like the goal store.
 
 use crate::repo_id::RepoId;
 use crate::ticket::Ticket;
@@ -134,6 +135,232 @@ pub fn intake(ticket: &Ticket, map: &RepoMap) -> Result<Accepted, Refusal> {
     Ok(Accepted { ticket_id: ticket.id.clone(), repo_id: ticket.repo_id.clone(), head_sha })
 }
 
+// ---------------------------------------------------------------- the goal step (Unix only, like the goal store)
+
+/// The goal step of `harness ticket intake --goal-store <file> [--goal-before <file>]`. A ticket built under the goal switch-on names its
+/// goal in `goal`, and the goal must be open in the store; a ticket with no goal passes only as an old ticket, one listed in the
+/// before-list with the sha256 of its unchanged bytes (`docs/goal.md`). The store is read here once, before the ticket is judged, as
+/// `goal check` reads it: the privacy list first, else nothing is read; the stat, the read-only open, the shared lock and the store lint.
+/// A problem with the store, the before-list or the privacy list is a usage error whatever the ticket. Nothing here writes anything, and
+/// no error string carries a folder path or echoes the goal value.
+#[cfg(unix)]
+pub mod goal_step {
+    use crate::goal::Goal;
+    use crate::launcher::sha256_hex;
+    use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
+    use crate::ticket::Ticket;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    /// At most this many bytes of the before-list are read plus one; a list over this is damaged.
+    const BEFORE_CAP: u64 = 1024 * 1024;
+    /// Longest ticket id on the before-list, in bytes.
+    const MAX_BEFORE_ID_BYTES: usize = 300;
+
+    /// The store and the before-list, read once for one intake. `before` is `None` when `--goal-before` was not given.
+    pub struct Gate {
+        list: crate::overlay::List,
+        testmode: bool,
+        goals: Vec<Goal>,
+        before: Option<BTreeMap<String, String>>,
+    }
+
+    /// One line of the before-list: `<ticket id> <sha256>`. `None` for a line of any other shape.
+    fn before_line(line: &str) -> Option<(&str, &str)> {
+        let (id, sha) = line.split_once(' ')?;
+        let id_ok = !id.is_empty() && id.len() <= MAX_BEFORE_ID_BYTES && !id.chars().any(|c| c.is_whitespace() || c.is_control());
+        let hex = sha.len() == 64 && sha.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9'));
+        (id_ok && hex).then_some((id, sha))
+    }
+
+    /// The before-list, read whole: a regular file (its last part is not a link), utf-8, every line ending in a newline, each line
+    /// `<ticket id> <64 lowercase hex>`, an id once. An empty file is a list of zero ids. `Err` is the message after `harness: error: `.
+    fn read_before(path: &Path) -> Result<BTreeMap<String, String>, String> {
+        let m = fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => "the goal before-list does not exist".to_string(),
+            _ => "the goal before-list cannot be opened".to_string(),
+        })?;
+        if !m.file_type().is_file() {
+            return Err("the goal before-list is not a regular file".to_string());
+        }
+        // O_NOFOLLOW and O_NONBLOCK as for the store: a link swapped in after the stat fails the open, a fifo returns at once.
+        let f = fs::OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(path).map_err(|_| "the goal before-list cannot be opened".to_string())?;
+        if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Err("the goal before-list is not a regular file".to_string());
+        }
+        let mut buf = Vec::new();
+        f.take(BEFORE_CAP + 1).read_to_end(&mut buf).map_err(|_| "the goal before-list cannot be read".to_string())?;
+        if buf.len() as u64 > BEFORE_CAP {
+            return Err(format!("the goal before-list is over {BEFORE_CAP} bytes"));
+        }
+        let text = String::from_utf8(buf).map_err(|_| "the goal before-list is not utf-8".to_string())?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            let n = text.bytes().filter(|b| *b == b'\n').count() + 1;
+            return Err(format!("the goal before-list has a torn last line at line {n}"));
+        }
+        let mut out: BTreeMap<String, String> = BTreeMap::new();
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        // An empty file (or one newline) is a list of zero ids.
+        if body.is_empty() {
+            return Ok(out);
+        }
+        for (i, line) in body.split('\n').enumerate() {
+            let Some((id, sha)) = before_line(line) else { return Err(format!("the goal before-list has a bad line at line {}", i + 1)) };
+            if out.contains_key(id) {
+                return Err(format!("the goal before-list lists an id twice at line {}", i + 1));
+            }
+            out.insert(id.to_string(), sha.to_string());
+        }
+        Ok(out)
+    }
+
+    impl Gate {
+        /// The privacy list, the store and the before-list, in that order. `Err` is the message after `harness: error: `.
+        pub fn load(store: &Path, before: Option<&Path>, testmode: bool) -> Result<Gate, String> {
+            // The privacy list comes first: a store or a goal value is never read unscanned.
+            let list = crate::overlay::load().map_err(|_| "no privacy list configured: an unscanned store is never read".to_string())?;
+            let ctx = crate::scan::Ctx { list: &list, testmode };
+            let goals = crate::goal::intake_store(store, &ctx)?;
+            let before = match before {
+                Some(p) => Some(read_before(p)?),
+                None => None,
+            };
+            Ok(Gate { list, testmode, goals, before })
+        }
+
+        /// Judge one parsed ticket against what was read. A ticket with a goal is judged by the store, whatever the before-list holds;
+        /// a ticket with no goal is judged by the before-list, by the id inside the ticket, never by its file name. `bytes` are the
+        /// bytes of the ticket file. `Err` is the text after `harness: ticket refused: `.
+        pub fn judge(&self, ticket: &Ticket, bytes: &[u8]) -> Result<(), String> {
+            let ctx = crate::scan::Ctx { list: &self.list, testmode: self.testmode };
+            match ticket.goal.as_deref() {
+                Some(goal) => {
+                    let hits = crate::scan::scan_text(&ctx, "ticket.goal", goal);
+                    if !hits.is_empty() {
+                        let classes: Vec<&str> = hits.iter().map(|h| h.class).collect();
+                        return Err(format!("goal: privacy hit ({})", classes.join(", ")));
+                    }
+                    match self.goals.iter().find(|g| g.id == goal) {
+                        None => Err("goal: unknown".to_string()),
+                        Some(g) if g.status != "open" => Err("goal: closed".to_string()),
+                        Some(_) => Ok(()),
+                    }
+                }
+                None => {
+                    let Some(before) = &self.before else { return Err("goal: none given".to_string()) };
+                    match before.get(ticket.id.as_str()) {
+                        None => Err("goal: not on the before-list".to_string()),
+                        Some(sha) if *sha != sha256_hex(bytes) => Err("goal: changed since the before-list".to_string()),
+                        Some(_) => Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        /// The test hash of this module is the launcher's, pinned elsewhere against two known answers; here one more, so a list line
+        /// built from it is a line of the stated shape.
+        #[test]
+        fn a_before_line_has_the_stated_shape() {
+            let sha = "a".repeat(64);
+            assert_eq!(before_line(&format!("ticket-goal-intake {sha}")), Some(("ticket-goal-intake", sha.as_str())));
+            assert_eq!(before_line(&format!("T-1 {sha}")), Some(("T-1", sha.as_str())));
+            for bad in [
+                "T-1".to_string(),
+                format!("T-1 {}", &sha[..63]),
+                format!("T-1 {}", sha.to_uppercase()),
+                format!("T-1  {sha}"),
+                format!("T-1 {sha} "),
+                format!("T-1 {sha}x"),
+                format!(" {sha}"),
+                format!("a b {sha}"),
+                format!("T-1 {}", sha.replace('a', "g")),
+                format!("T-1 {sha}\r"),
+                format!("{} {sha}", "i".repeat(301)),
+            ] {
+                assert_eq!(before_line(&bad), None, "{bad:?}");
+            }
+        }
+
+        #[test]
+        fn the_list_hash_is_the_known_sha256_of_abc() {
+            assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        }
+
+        struct Tmp(PathBuf);
+
+        impl Drop for Tmp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn list(body: &[u8]) -> Result<BTreeMap<String, String>, String> {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!("intake-before-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+            fs::create_dir_all(&dir).unwrap();
+            let t = Tmp(dir.canonicalize().unwrap());
+            let p = t.0.join("before.txt");
+            fs::write(&p, body).unwrap();
+            read_before(&p)
+        }
+
+        /// An empty list is a list of zero ids; one and two good lines read; each other shape is damage naming the line.
+        #[test]
+        fn the_before_list_reads_or_is_damage() {
+            let (a, b) = ("a".repeat(64), "b".repeat(64));
+            assert_eq!(list(b"").unwrap().len(), 0);
+            assert_eq!(list(b"\n").unwrap().len(), 0, "one newline is a list of zero ids");
+            assert_eq!(list(format!("t-1 {a}\n").as_bytes()).unwrap().len(), 1);
+            let two = list(format!("t-1 {a}\nt-2 {b}\n").as_bytes()).unwrap();
+            assert_eq!((two["t-1"].as_str(), two["t-2"].as_str()), (a.as_str(), b.as_str()));
+            let cases: Vec<(&str, Vec<u8>)> = vec![
+                ("a torn last line at line 1", format!("t-1 {a}").into_bytes()),
+                ("a bad line at line 2", format!("t-1 {a}\n{}\n", "x".repeat(64)).into_bytes()),
+                ("a bad line at line 2", format!("t-1 {a}\n\n").into_bytes()),
+                ("lists an id twice at line 2", format!("t-1 {a}\nt-1 {b}\n").into_bytes()),
+                ("is not utf-8", [format!("t-1 {a}\n").into_bytes(), vec![0xff, b'\n']].concat()),
+                ("is over 1048576 bytes", vec![b'\n'; 1024 * 1024 + 1]),
+            ];
+            for (want, body) in cases {
+                let err = list(&body).expect_err(want);
+                assert!(err.contains(want), "{want}: {err}");
+            }
+            let big = "t".repeat(300);
+            assert_eq!(list(format!("{big} {a}\n").as_bytes()).unwrap().len(), 1, "300 bytes is the id limit");
+        }
+
+        /// A missing file, a folder and a link in the last part are damage, and the message names no path.
+        #[test]
+        fn a_before_list_that_is_no_regular_file_is_damage() {
+            let dir = std::env::temp_dir().join(format!("intake-before-shape-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let t = Tmp(dir.canonicalize().unwrap());
+            let missing = t.0.join("missing.txt");
+            assert!(read_before(&missing).unwrap_err().contains("does not exist"));
+            let folder = t.0.join("folder.txt");
+            fs::create_dir_all(&folder).unwrap();
+            let err = read_before(&folder).unwrap_err();
+            assert!(err.contains("not a regular file") && !err.contains("folder.txt"), "{err}");
+            let real = t.0.join("real.txt");
+            fs::write(&real, "").unwrap();
+            let link = t.0.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = read_before(&link).unwrap_err();
+            assert!(err.contains("not a regular file") && !err.contains("link.txt"), "{err}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +417,7 @@ mod tests {
             main_plan_ref: None,
             off_plan: None,
             removed_tests: None,
+            goal: None,
         }
     }
 

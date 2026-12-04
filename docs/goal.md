@@ -1,11 +1,11 @@
 # The goal store (WAITING-228)
 
 A goal is the parent of tickets with its own finish line, one per focus group (WAITING-232 A). A goal that
-spans tickets had no record and no finish line: the ticket schema (`ticket.rs`, its key list) and the plan
-index (`plan_index.rs`, its eight keys) have no goal or parent field, so work under "video 1" kept going into
-new tools. The goal store is the small ledger that fixes that: an add row when the operator says yes to a
-goal, a reword row when its finish line moves, and a close row when it is met (with proof pointers) or
-dropped (with a reason).
+spans tickets had no record and no finish line: the ticket schema and the plan index had no goal or parent
+field, so work under "video 1" kept going into new tools. The goal store is the small ledger that fixes that:
+an add row when the operator says yes to a goal, a reword row when its finish line moves, and a close row when
+it is met (with proof pointers) or dropped (with a reason). A ticket names its goal in its `goal` key, judged by
+`ticket intake --goal-store` (see the ticket side below).
 
 **The store file is not in this repo.** It lives in the private overlay, like the owed store and the friction
 inbox. It is named by `--store <absolute-file>` on each verb (a relative value is exit 2); there is no config
@@ -51,8 +51,8 @@ the reason it moved; the line it replaced stays where it was, in the add row or 
 with its own time. `goal show` counts the changes and prints each old line (see `harness goal show`).
 
 **The id convention.** One id per focus group, named for the group: `gs-video-1`, `bw-harness-running`. The
-id is the one goal id rule; the ticket side (T2) uses the same rule. A new goal needs the operator's yes in
-`--source`: the pointer names where the yes was given.
+id is the one goal id rule, and the `goal` key of a ticket uses it too (see the ticket side below). A new goal
+needs the operator's yes in `--source`: the pointer names where the yes was given.
 
 **There is no `--ask` and no `--group` flag.** The goal is the focus group, and ask rows name it in the
 ledger (WAITING-232 A); there is no friction-group goal (WAITING-233 A). Either one is an unknown option,
@@ -224,6 +224,9 @@ bad field or a malformed id exits 1 before the privacy list is looked for.
   of the id (exit 1) come before the store is read.
 - `show` and `check` print the id, so the id is scanned too: an id holding a deny token is exit 1 on stderr
   and is never printed.
+- `ticket intake --goal-store` scans the `goal` value of the ticket before it asks the store: a hit is exit 1
+  `harness: ticket refused: goal: privacy hit (<classes>)`, and the value is never printed. The store rows
+  are scanned on that read as on every other.
 
 ## The store lint
 
@@ -247,6 +250,85 @@ One criterion for every verb: at most 4194305 bytes are read through the locked 
 An empty file is a store with no row. A torn last line after a crash blocks each verb until the line is
 trimmed by hand.
 
+## The ticket side
+
+`harness ticket intake --goal-store <absolute-file> [--goal-before <absolute-file>]` reads the goal store
+(`core/rust/harness/src/intake.rs`, `goal_step`; Unix only, as the store: on another build `--goal-store` is
+exit 2). A ticket names its goal in its `goal` key (`docs/ticket-contract.md`). Without `--goal-store` intake
+reads neither the store nor the before-list, and the `goal` key is checked for its shape only. With it:
+
+- Flags, exit 2 before anything is read: each of the two at most once, each path absolute with no `..` part,
+  `--goal-before` only beside `--goal-store`, and the two must not name the same file.
+- The privacy list, the store and the before-list, in that order, are read before the ticket file. The store is
+  read as `goal check` reads it: the stat, the read-only open, the shared lock, the store lint. A missing privacy
+  list, or a store or a before-list that is missing, unreadable or damaged, is exit 2 whatever the ticket holds,
+  one that fails the parse included: one stderr line `harness: error: <reason>`, nothing on stdout.
+- The goal step comes after the plan link and before the repo map and the head check. Its refusals are exit 1,
+  on stderr, with nothing on stdout:
+
+```
+harness: ticket refused: goal: privacy hit (<classes>)         (the goal value has a hit on the privacy list; the value is not printed)
+harness: ticket refused: goal: unknown                         (the id is not in the store)
+harness: ticket refused: goal: closed                          (the goal is met or dropped)
+harness: ticket refused: goal: none given                      (no goal key and no --goal-before)
+harness: ticket refused: goal: not on the before-list          (no goal key, and its id is not on the list)
+harness: ticket refused: goal: changed since the before-list   (no goal key, its id is listed with another sha256)
+```
+
+A ticket with a `goal` key is judged by the store even when its id is on the before-list.
+
+### The before-list
+
+The file passed as `--goal-before` is plain utf-8 text, one line per old ticket:
+
+```
+<ticket id> <sha256>
+```
+
+- `<ticket id>` is the `id` inside the ticket JSON: 1 to 300 bytes with no blank and no control character. The
+  list is matched by that id, not by the file name of the ticket.
+- `<sha256>` is the sha256 of the ticket file's bytes, as 64 lower-case hex digits.
+- One space between the two, a newline at the end of each line, an id on the list once.
+- An empty file is a list of zero ids; a file of one newline reads the same.
+- A list over 1048576 bytes is damage. As for the store, a linked parent folder is accepted, and the last part
+  must be a regular file.
+
+A damaged before-list is exit 2 whatever the ticket holds: one stderr line `harness: error: <reason>` and
+nothing on stdout. `<reason>` is one of:
+
+- `the goal before-list does not exist` (the path names no file, or runs through a file)
+- `the goal before-list is not a regular file` (the last part is a link, a folder or a fifo)
+- `the goal before-list cannot be opened` (a mode that bars the caller)
+- `the goal before-list cannot be read`
+- `the goal before-list is over 1048576 bytes`
+- `the goal before-list is not utf-8`
+- `the goal before-list has a torn last line at line <n>` (the file is not empty and its last line has no newline)
+- `the goal before-list has a bad line at line <n>` (a line of another shape: one field, a sha of 63 digits or
+  in upper-case, two spaces, a trailing space, a tab for the space, a blank id, a CR LF line end, a blank line)
+- `the goal before-list lists an id twice at line <n>`
+
+### The hand step
+
+The before-list is written once, by hand, when a caller first passes `--goal-store` (the switch-on). Intake
+reads it and writes nothing. The tickets filed before the switch-on hold no `goal` key, and without the list a
+goal-less ticket is `goal: none given`.
+
+The list is made from the ticket files as they stand at the switch-on:
+
+1. Take the files that hold no `goal` key.
+2. For each, write one line in the shape above: the `id` inside its JSON, one space, the sha256 of the whole
+   file.
+3. With no such file, leave the list empty.
+4. Pass the list as `--goal-before <absolute-file>` beside `--goal-store`.
+
+From then on the goal step judges an old ticket by the list:
+
+- A listed ticket passes the goal step while the bytes of its file stay as they were. One byte changed is
+  `goal: changed since the before-list`.
+- A goal-less ticket that is not on the list is refused, so a ticket filed after the switch-on carries a `goal`
+  key.
+- A listed id whose file now holds a `goal` key is judged by the store; the list does not excuse it.
+
 ## Differs from the owed store
 
 - The row shapes: an add row carries `title`, `done_when` and `source` (no `home`); a close row carries
@@ -267,5 +349,5 @@ or the value of the flag before it.
 
 ## Not in scope here
 
-Any change to the ticket schema or intake (T2); bw (T3); the live store and the first goal records (T4).
+bw (T3); the live store and the first goal records (T4).
 Tracking is in the plan (plan 5.14: "Tracked in the Job log rows of the goal tickets").

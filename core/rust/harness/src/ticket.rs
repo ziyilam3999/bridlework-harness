@@ -1,5 +1,6 @@
-//! The ticket reader (std only). One ticket is one JSON file with eleven required keys, two optional plan link keys and the optional `removed_tests` (`docs/ticket-contract.md`); `Ticket::parse` turns
-//! the text into data and runs nothing. Reading fails closed: anything the contract does not name is a refusal that names the field.
+//! The ticket reader (std only). One ticket is one JSON file with eleven required keys, two optional plan link keys, the optional `removed_tests` and the optional `goal`
+//! (`docs/ticket-contract.md`); `Ticket::parse` turns the text into data and runs nothing. Reading fails closed: anything the contract does not name is a refusal that names the field.
+//! `goal` names the goal of the ticket by id; the parser checks its shape only. Only `harness ticket intake --goal-store` judges it against the goal store (`intake.rs`, `goal.rs`).
 //! The repo comes from the ticket's `repo_id` through `RepoId`, never from the folder the reader runs in.
 
 use crate::repo_id::RepoId;
@@ -34,6 +35,8 @@ pub struct Ticket {
     pub off_plan: Option<String>,
     /// Optional: tests this ticket removes, each `<test id> -- <reason>`. As read by `parse`: 1 to 200 elements, shape checked, ids unique.
     pub removed_tests: Option<Vec<String>>,
+    /// Optional: the id of the goal this ticket builds, a goal id (the token rule of `goal.rs`). As read by `parse`: the shape only.
+    pub goal: Option<String>,
 }
 
 /// Longest `off_plan` reason, in bytes.
@@ -41,6 +44,13 @@ const MAX_OFF_PLAN_BYTES: usize = 300;
 /// Most `removed_tests` elements, and the longest test id and reason, in bytes.
 const MAX_REMOVED_TESTS: usize = 200;
 const MAX_REMOVED_PART_BYTES: usize = 300;
+/// Longest goal id, in bytes (the `id` cap of `goal.rs`).
+const MAX_GOAL_BYTES: usize = 64;
+
+/// The goal id rule of `goal.rs`, written here too because the goal store is built on Unix only and the reader is not: a plain token of at most 64 bytes.
+fn goal_id_ok(s: &str) -> bool {
+    crate::events::token_ok(s) && s.len() <= MAX_GOAL_BYTES
+}
 
 fn has_control(s: &str) -> bool {
     s.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
@@ -104,6 +114,15 @@ fn check_links(plan_ref: &Option<Vec<String>>, off_plan: &Option<String>) -> Res
         }
     }
     Ok(())
+}
+
+/// The shape rule of the optional `goal` key: a goal id. The Err names the field and no value.
+fn check_goal(goal: &Option<String>) -> Result<(), String> {
+    match goal {
+        Some(g) if goal_id_ok(g) => Ok(()),
+        Some(_) => Err("`goal`: must be a plain token: lowercase letters, digits, dash, underscore or dot, at most 64 bytes, not . or ..".to_string()),
+        None => Ok(()),
+    }
 }
 
 struct P<'a> {
@@ -222,8 +241,8 @@ fn one_of(name: &str, s: &str, list: &[&str]) -> Result<(), String> {
 }
 
 impl Ticket {
-    /// Strict parse of the ticket shape: eleven keys, each exactly once, plus the optional `main_plan_ref` and `off_plan` (not both) and `removed_tests`,
-    /// no unknown key, no default. The Err names the field. Text over 1 MiB is refused.
+    /// Strict parse of the ticket shape: eleven keys, each exactly once, plus the optional `main_plan_ref` and `off_plan` (not both), `removed_tests` and
+    /// `goal`, no unknown key, no default. The Err names the field. Text over 1 MiB is refused.
     pub fn parse(text: &str) -> Result<Ticket, String> {
         if text.len() > MAX_TICKET_BYTES {
             return Err("ticket is over 1 MiB".to_string());
@@ -234,6 +253,7 @@ impl Ticket {
         let (mut size, mut objective, mut acceptance_criteria) = (None, None, None);
         let (mut dependencies, mut risk, mut owner_role, mut evidence_links) = (None, None, None, None);
         let (mut main_plan_ref, mut off_plan, mut removed_tests) = (None, None, None);
+        let mut goal = None;
         if p.peek() == Some(b'}') {
             p.i += 1;
         } else {
@@ -255,6 +275,7 @@ impl Ticket {
                     "main_plan_ref" => once(&mut main_plan_ref, "main_plan_ref", field("main_plan_ref", p.string_array())?)?,
                     "off_plan" => once(&mut off_plan, "off_plan", field("off_plan", p.string())?)?,
                     "removed_tests" => once(&mut removed_tests, "removed_tests", field("removed_tests", p.string_array())?)?,
+                    "goal" => once(&mut goal, "goal", field("goal", p.string())?)?,
                     _ => return Err(format!("unknown key `{}`", key)),
                 }
                 match p.peek() {
@@ -295,7 +316,8 @@ impl Ticket {
         one_of("owner_role", &owner_role, &OWNER_ROLES)?;
         check_links(&main_plan_ref, &off_plan)?;
         check_removed(&removed_tests)?;
-        Ok(Ticket { id, repo_id, title, group, size, objective, acceptance_criteria, dependencies, risk, owner_role, evidence_links, main_plan_ref, off_plan, removed_tests })
+        check_goal(&goal)?;
+        Ok(Ticket { id, repo_id, title, group, size, objective, acceptance_criteria, dependencies, risk, owner_role, evidence_links, main_plan_ref, off_plan, removed_tests, goal })
     }
 
     /// Read from raw bytes: over 1 MiB and not UTF-8 are refused before any parsing.
@@ -604,5 +626,54 @@ mod tests {
         twice.push(("removed_tests", "[\"u -- r\"]"));
         let err = Ticket::parse(&render(&twice)).expect_err("key twice");
         assert!(err.contains("duplicate key `removed_tests`"), "{err}");
+    }
+
+    /// The optional `goal` key reads as a goal id; a ticket without it reads `None`.
+    #[test]
+    fn a_ticket_with_a_goal_reads() {
+        let t = Ticket::parse(&plus("goal", "\"bw-harness-running\"")).unwrap();
+        assert_eq!(t.goal.as_deref(), Some("bw-harness-running"));
+        for raw in ["\"gs-video-1\"", "\"a.b_c-9\"", &format!("\"{}\"", "a".repeat(64))] {
+            assert!(Ticket::parse(&plus("goal", raw)).is_ok(), "{raw} is a goal id");
+        }
+        assert_eq!(Ticket::parse(&render(&base())).unwrap().goal, None);
+    }
+
+    /// A goal that is not a goal id, a non-string or the key twice is refused naming `goal` and no value.
+    #[test]
+    fn a_bad_goal_is_refused_naming_the_field() {
+        let cases: Vec<String> = vec![
+            "\"\"".to_string(),
+            "\"BW\"".to_string(),
+            "\"A63\"".to_string(),
+            "\"a b\"".to_string(),
+            "\".\"".to_string(),
+            "\"..\"".to_string(),
+            "\"a/b\"".to_string(),
+            "\"a\\tb\"".to_string(),
+            format!("\"{}\"", "a".repeat(65)),
+            "5".to_string(),
+            "null".to_string(),
+            "[\"x\"]".to_string(),
+            "{}".to_string(),
+        ];
+        for raw in &cases {
+            let err = Ticket::parse(&plus("goal", raw)).unwrap_err();
+            assert!(err.contains("`goal`"), "names the field for {raw}: {err}");
+            assert!(!err.contains("BW") && !err.contains("A63"), "the value is echoed: {err}");
+        }
+        let mut twice = base();
+        twice.push(("goal", "\"gs-video-1\""));
+        twice.push(("goal", "\"gs-video-1\""));
+        let err = Ticket::parse(&render(&twice)).expect_err("key twice");
+        assert!(err.contains("duplicate key `goal`"), "{err}");
+    }
+
+    #[test]
+    fn the_schema_names_the_optional_goal_property() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let schema = std::fs::read_to_string(repo.join("schemas/ticket.schema.json")).unwrap();
+        assert!(schema.contains("\"goal\": {"), "goal is a property");
+        assert!(!required_of(&schema).iter().any(|k| k == "goal"), "goal is not required");
     }
 }

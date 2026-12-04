@@ -521,22 +521,36 @@ fn privacy_list(read: bool) -> Result<crate::overlay::List, i32> {
     })
 }
 
+/// The store opened and locked, exclusive for a write and shared for a read. `Err` is the message after `harness: error: `.
+fn open_locked(store: &Path, write: bool) -> Result<fs::File, String> {
+    let file = open_store(store, write)?;
+    // One critical section from the read to the write: the id checks below cannot race another writer.
+    let locked = if write { file.lock() } else { file.lock_shared() };
+    locked.map_err(|_| "the goal store cannot be locked".to_string())?;
+    Ok(file)
+}
+
 /// The store opened and locked (exclusive for a write, shared for a read), then linted. `Err` is the exit
 /// code already reported.
 fn locked_goals(store: &Path, write: bool, ctx: &crate::scan::Ctx) -> Result<(fs::File, Vec<Goal>), i32> {
-    let file = match open_store(store, write) {
+    let file = match open_locked(store, write) {
         Ok(f) => f,
         Err(m) => return Err(fail(&m)),
     };
-    // One critical section from the read to the write: the id checks below cannot race another writer.
-    let locked = if write { file.lock() } else { file.lock_shared() };
-    if locked.is_err() {
-        return Err(fail("the goal store cannot be locked"));
-    }
     match read_store_locked(&file, ctx) {
         Ok(v) => Ok((file, v)),
         Err(m) => Err(fail(&m)),
     }
+}
+
+/// For the goal step of `harness ticket intake --goal-store` (`intake.rs`): the store read as `check` reads
+/// it, without the verdict. The caller loads the privacy list first, as every verb does; then the stat, the
+/// read-only open, the shared lock and the store lint over the bytes of the locked handle, so a close in
+/// flight is either wholly before or wholly after this read. The handle, and with it the lock, is dropped at
+/// the return. `Err` is the message after `harness: error: `.
+pub(crate) fn intake_store(store: &Path, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, String> {
+    let file = open_locked(store, false)?;
+    read_store_locked(&file, ctx)
 }
 
 // ---------------------------------------------------------------- the verbs

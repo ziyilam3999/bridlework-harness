@@ -4,11 +4,11 @@ A ticket is one JSON file with a fixed shape. This page is the contract in plain
 
 ## Changes from v1
 
-v2 adds two optional plan link keys, `main_plan_ref` and `off_plan`. A v1 ticket (the 11 keys) reads unchanged.
+v2 adds two optional plan link keys, `main_plan_ref` and `off_plan`, and two more optional keys, `removed_tests` and `goal`. A v1 ticket (the 11 keys) reads unchanged.
 
 ## The eleven required fields
 
-The ticket has 11 required keys, two optional plan link keys and the optional `removed_tests` (below). There are no defaults.
+The ticket has 11 required keys, two optional plan link keys and the optional `removed_tests` and `goal` (below). There are no defaults.
 
 | Field | Shape |
 |---|---|
@@ -24,7 +24,7 @@ The ticket has 11 required keys, two optional plan link keys and the optional `r
 | `owner_role` | exactly one of the six role ids below |
 | `evidence_links` | array of strings, may be empty |
 
-No key outside these 11, the two plan link keys and `removed_tests` below is allowed, and no key may appear twice.
+No key outside these 11, the two plan link keys, `removed_tests` and `goal` below is allowed, and no key may appear twice.
 
 ## The plan link (optional)
 
@@ -59,6 +59,15 @@ CI cannot read the ticket file. The CI final gate (ci/final-gate.sh) reads remov
 
 No non-empty line of the base may be removed or changed (a dropped duplicate copy or empty line is not refused). The CI final gate exits 2 before any gate runs when a non-empty base line is missing at the head (an edited line, or the file deleted or renamed), when the path at the head or the base is not a regular file, when the file is not plain UTF-8 text (or holds a NUL byte), or when git cannot read it. The test-ratchet gate still requires the named ids to be exactly the lost ones. A local gate run takes the ids from the ticket, so the file and the ticket must name the same ids (reasons are not compared).
 
+## The goal (optional)
+
+A ticket may carry the optional key `goal`: a string, the id of the goal this ticket builds.
+
+- The value is a goal id, the one goal id rule of `docs/goal.md`: lowercase letters, digits, `.`, `_` or `-`, 1 to 64 bytes, never empty, never `.` or `..`. Examples: `gs-video-1`, `bw-harness-running`.
+- The reader refuses an empty value, an upper-case token, a blank, `.`, `..`, a value over 64 bytes, a non-string and the key given twice, naming `goal` and never the value.
+
+Every reader checks the shape, as for the other keys. Only `harness ticket intake --goal-store <file>` judges the value: the goal must be open in the store, and a ticket with no `goal` key is admitted only as an old ticket on the before-list (`docs/goal.md`, the ticket side). Without `--goal-store` intake reads the key and does not judge it, and the other callers do not judge it either; a ticket with no `goal` key reads as before. An engine built before this key existed refuses a ticket that holds it (unknown key).
+
 ## The repo id
 
 `repo_id` names exactly one repository. It is a plain name: lowercase letters, digits, `-`, `_` and `.`, never empty, never a path, never `.` or `..`. A ticket carries one repo id, not a list.
@@ -84,7 +93,7 @@ The plan for this work assumed five roles; the spec lists six, so all six are al
 
 ## Refusal
 
-A reader of this contract refuses, and runs nothing, on: a missing field, an unknown or duplicate field, both plan link keys, a bad plan link value, a bad `removed_tests` value, a wrongly typed value, a value outside a closed list, a malformed repo id, trailing text after the object, input that is not UTF-8, and a file over 1 MiB. A refusal names the field.
+A reader of this contract refuses, and runs nothing, on: a missing field, an unknown or duplicate field, both plan link keys, a bad plan link value, a bad `removed_tests` value, a bad `goal` value, a wrongly typed value, a value outside a closed list, a malformed repo id, trailing text after the object, input that is not UTF-8, and a file over 1 MiB. A refusal names the field.
 
 ## Future fields
 

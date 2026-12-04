@@ -1,6 +1,6 @@
 {
   "title": "ticket",
-  "description": "One ticket file. A human and tool mirror of the ticket shape in docs/ticket-contract.md (eleven required keys, two optional plan link keys, the optional removed_tests); the crate does not interpret this file, and a later test pins its required set to the reader's.",
+  "description": "One ticket file. A human and tool mirror of the ticket shape in docs/ticket-contract.md (eleven required keys, two optional plan link keys, the optional removed_tests and the optional goal); the crate does not interpret this file, and a later test pins its required set to the reader's.",
   "type": "object",
   "additionalProperties": false,
   "required": ["id", "repo_id", "title", "group", "size", "objective", "acceptance_criteria", "dependencies", "risk", "owner_role", "evidence_links"],
@@ -39,6 +39,11 @@
       "maxItems": 200,
       "items": { "type": "string", "pattern": "^[^\\s\\u0000-\\u001f\\u007f]{1,300} -- .{1,300}$" },
       "description": "Optional. Tests this ticket removes, each '<test id> -- <reason>' (split at the first ' -- '). A test id appears once. The engine hands the ids to head-only gate programs as HARNESS_GATE_REMOVED_TESTS."
+    },
+    "goal": {
+      "type": "string",
+      "pattern": "^(?!\\.{1,2}$)[a-z0-9._-]{1,64}$",
+      "description": "Optional. The id of the goal this ticket builds (the goal id rule of the goal store, docs/goal.md): lowercase letters, digits, '.', '_' or '-', 1 to 64 bytes, never '.' or '..'. Every reader checks the shape; only harness ticket intake --goal-store judges it against the store."
     }
   },
   "not": { "allOf": [{ "required": ["main_plan_ref"] }, { "required": ["off_plan"] }] }
