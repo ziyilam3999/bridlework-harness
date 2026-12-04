@@ -4,6 +4,8 @@
 //! It does not check whether a row is built; `harness ticket intake --plan-index` checks that each `main_plan_ref` element is an
 //! id of the index, and refuses an index with a repeated id. The seven states are not-built, in-build, built, deviation, later,
 //! dropped (a recorded decision not to build the row) and unknown; the reader does not judge the deviation object of a deviation or dropped row.
+//! An element of a row's `tickets` list is a ticket id or a PR pointer (`pr:<owner>/<repo>#<n>`, `pr_pointer_ok`), the proof the
+//! plan writer recorded for a row built by a pull request; the reader makes no network call.
 
 use std::io::Read;
 use std::path::Path;
@@ -20,6 +22,33 @@ const DEVIATION_KEYS: [&str; 4] = ["reason", "decided_by", "date", "source"];
 /// A row id or a ticket link element: 1 to 64 bytes of ASCII letters, digits, dot, underscore or hyphen.
 pub fn id_ok(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Largest owner or repo name of a PR pointer, in bytes.
+const MAX_PR_NAME: usize = 100;
+
+/// One owner or repo name of a PR pointer: 1 to 100 bytes of ASCII letters, digits, dot, underscore or hyphen.
+fn pr_name_ok(s: &str) -> bool {
+    (1..=MAX_PR_NAME).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A PR pointer, the one other form of a `tickets` element: exactly `pr:<owner>/<repo>#<n>`. Owner and repo are 1 to 100
+/// bytes of ASCII letters, digits, dot, underscore or hyphen each, with one slash between; n is 1 to 9 digits with no leading
+/// zero. Lower-case `pr:` only, no blank. A pointer is proof the plan writer recorded for a row built by a pull request: the
+/// reader makes no network call and does not judge the pull request. Only `tickets` takes it as a pointer (other text fields
+/// may hold the same text, unjudged); a row `id`, a ticket's `main_plan_ref` elements, `--ticket`, and ticket and done record
+/// file names still require `id_ok`.
+pub fn pr_pointer_ok(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("pr:") else { return false };
+    let Some((name, number)) = rest.split_once('#') else { return false };
+    let Some((owner, repo)) = name.split_once('/') else { return false };
+    let number_ok = matches!(number.len(), 1..=9) && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit());
+    pr_name_ok(owner) && pr_name_ok(repo) && number_ok
+}
+
+/// An element of a row's `tickets` list: a ticket id, or a PR pointer.
+pub fn ticket_element_ok(s: &str) -> bool {
+    id_ok(s) || pr_pointer_ok(s)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,12 +318,13 @@ fn wrong(n: usize, key: &str) -> String {
     format!("line {n}: field `{key}`: wrong type or value")
 }
 
-fn strings(j: J, n: usize, key: &str, ids: bool) -> Result<Vec<String>, String> {
+/// The strings of an array field; each element must pass `ok`.
+fn strings(j: J, n: usize, key: &str, ok: fn(&str) -> bool) -> Result<Vec<String>, String> {
     let J::Arr(items) = j else { return Err(wrong(n, key)) };
     items
         .into_iter()
         .map(|e| match e {
-            J::Str(s) if !ids || id_ok(&s) => Ok(s),
+            J::Str(s) if ok(&s) => Ok(s),
             _ => Err(wrong(n, key)),
         })
         .collect()
@@ -345,7 +375,7 @@ fn row(line: &[u8], n: usize) -> Result<Row, String> {
         J::Str(s) => State::parse(&s).ok_or_else(|| wrong(n, "state"))?,
         _ => return Err(wrong(n, "state")),
     };
-    let tickets = strings(take(&mut obj, "tickets", n)?, n, "tickets", true)?;
+    let tickets = strings(take(&mut obj, "tickets", n)?, n, "tickets", ticket_element_ok)?;
     let deviation = match take(&mut obj, "deviation", n)? {
         J::Null => None,
         J::Obj(fields) => {
@@ -365,7 +395,7 @@ fn row(line: &[u8], n: usize) -> Result<Row, String> {
         _ => return Err(wrong(n, "deviation")),
     };
     let trigger = opt_string(take(&mut obj, "trigger", n)?, n, "trigger")?;
-    let code = strings(take(&mut obj, "code", n)?, n, "code", false)?;
+    let code = strings(take(&mut obj, "code", n)?, n, "code", |_| true)?;
     // Optional ninth key: digits only, 0 to MAX_ESTIMATE.
     let left_estimate = match obj.iter().position(|(k, _)| k == "left_estimate") {
         None => None,
@@ -500,5 +530,63 @@ mod tests {
         assert_eq!(parse(ok.as_bytes()).unwrap()[0].title, "\u{1f600}");
         assert!(parse(ROW.replace("\"t\"", "\"\\ud83d\"").as_bytes()).is_err());
         assert!(parse(ROW.replace("\"t\"", "\"\\ude00\"").as_bytes()).is_err());
+    }
+
+    /// ROW with the given tickets list.
+    fn with_tickets(tickets: &str) -> String {
+        ROW.replace("\"tickets\":[]", &format!("\"tickets\":[{tickets}]"))
+    }
+
+    #[test]
+    fn a_pr_pointer_reads_as_one_tickets_element() {
+        for p in ["pr:owner/repo#5", "pr:a/b#1", "pr:a._-/r._-#999999999", &format!("pr:{}/{}#1", "o".repeat(100), "r".repeat(100))] {
+            assert!(pr_pointer_ok(p), "{p}");
+            let rows = parse(with_tickets(&format!("\"{p}\"")).as_bytes()).unwrap();
+            assert_eq!(rows[0].tickets, vec![p.to_string()], "{p}");
+        }
+        // Beside ticket ids, and more than one.
+        let rows = parse(with_tickets("\"T-1\",\"pr:owner/repo#5\",\"T-2\"").as_bytes()).unwrap();
+        assert_eq!(rows[0].tickets, ["T-1", "pr:owner/repo#5", "T-2"]);
+    }
+
+    #[test]
+    fn a_bad_pr_pointer_and_a_bad_id_are_refused_as_tickets() {
+        let long = "o".repeat(101);
+        let bad = [
+            "pr:owner/repo",
+            "pr:owner#5",
+            "pr:owner/repo#0",
+            "pr:owner/repo#012",
+            "pr:owner/repo#1234567890",
+            "pr:own er/repo#5",
+            "pr:/repo#5",
+            "pr:owner/#5",
+            "PR:owner/repo#5",
+            "pr:owner/repo#5 ",
+            "pr:owner/re/po#5",
+            "pr:owner/repo#5#6",
+            "pr:owner/repo#+5",
+            "pr:owner/repo#-5",
+            "pr:owner/repo#",
+            "pr:",
+            "pr:owner/repo#5\n",
+            &format!("pr:{long}/repo#5"),
+            &format!("pr:owner/{long}/repo#5"),
+            "pr:a",
+            "",
+        ];
+        for p in bad {
+            assert!(!pr_pointer_ok(p), "{p:?}");
+            assert!(!ticket_element_ok(p), "{p:?}");
+            assert_eq!(parse(with_tickets(&format!("\"{}\"", p.replace('\n', "\\n"))).as_bytes()).unwrap_err(), "line 1: field `tickets`: wrong type or value", "{p:?}");
+        }
+        // A pointer is not an id and an id is not a pointer (`pr` alone is an id).
+        assert!(!id_ok("pr:owner/repo#5"));
+        assert!(id_ok("pr"));
+        assert!(!pr_pointer_ok("T-1"));
+        // Only tickets takes a pointer: a row id keeps the id rule.
+        assert_eq!(parse(ROW.replace("\"id\":\"R-1\"", "\"id\":\"pr:a/b#1\"").as_bytes()).unwrap_err(), "line 1: field `id`: wrong type or value");
+        // A code string is not judged.
+        assert_eq!(parse(ROW.replace("\"code\":[]", "\"code\":[\"pr:owner/repo\"]").as_bytes()).unwrap()[0].code, ["pr:owner/repo"]);
     }
 }

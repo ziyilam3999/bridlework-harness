@@ -1,14 +1,15 @@
 //! `harness plan check|status` (std only, no cfg(unix); it does not use launcher.rs or ticket_gate.rs). It reads three private
 //! inputs passed by path: the plan index (`plan_index.rs`), the folder of ticket files (`<id>.json`) and the folder of done records
 //! (`<id>.done`, first line `ticket=<id>`); `check` with `--plan`, `--base-plan` and `--base-index` also reads two plan files and a base index. `check` is red when the index and the finished tickets disagree (a built row with no
-//! done ticket, a done ticket with no row and no reason, an incomplete deviation or dropped row, a repeated id, an unknown
+//! done ticket and no PR pointer, a done ticket with no row and no reason, an incomplete deviation or dropped row, a repeated id, an unknown
 //! state, or, in the three-input form, a row's line that changed at an unchanged plan_line); a dropped row (a recorded decision not to build it) is not open and needs no estimate; `status`
-//! reports rows per state and progress weighted by size (S=1, M=3, L=9); progress counts linked tickets. In whole-index
+//! reports rows per state and progress weighted by size (S=1, M=3, L=9); progress counts linked tickets. A PR pointer in a row's
+//! tickets list (`pr:<owner>/<repo>#<n>`) counts as one done link of its row and adds no points; nothing here makes a network call. In whole-index
 //! status the last line `progress-estimated` adds the optional `left_estimate` of open rows; in whole-index check an open row
 //! with no estimate is red. Both read only. They read links and states, not code.
 //! One unparsable ticket or bad done record makes check, status and ticket mode exit 2. Details: `docs/plan-index.md`.
 //! `harness plan stale-notes` (read only) lists lines in named files that hold a pending phrase and a done or built id, and
-//! in-build rows that list tickets, all done, with no estimated work left.
+//! in-build rows that list tickets, all done (a done record or a PR pointer), with no estimated work left.
 //! `harness plan fresh --index <file>` says whether the checkout holding a plan index is behind its remote default branch
 //! (`refs/remotes/origin/HEAD` resolved to its target), from local refs only: no fetch, no network. One stdout line;
 //! exit 0 current, 1 behind or diverged, 2 usage or the checkout cannot be judged (one fixed stderr line, git's own
@@ -212,6 +213,19 @@ fn points(t: &Ticket) -> u64 {
     }
 }
 
+/// A tickets element that is done by itself: a PR pointer. The pointer is the proof the plan writer recorded; whether that pull
+/// request is merged is not read here (no network call), it is the reviewer's check of the data PR. A pointer has no size, so it
+/// adds no points.
+fn is_pointer(el: &str) -> bool {
+    plan_index::pr_pointer_ok(el)
+}
+
+/// Whether row `i` has a done link: a linked ticket with a done record, or a PR pointer in its tickets list.
+fn has_done_link(inp: &Inputs, rows: &[Row], i: usize) -> bool {
+    let any_done = inp.tickets.iter().any(|t| inp.done.contains(&t.id) && linked(rows, t).contains(&i));
+    any_done || rows[i].tickets.iter().any(|el| is_pointer(el))
+}
+
 fn pct(part: u64, whole: u64) -> String {
     (100 * part).checked_div(whole).map_or("none".to_string(), |p| p.to_string())
 }
@@ -341,11 +355,8 @@ fn check(inp: &Inputs, cmp: Option<&Cmp>) -> i32 {
         if r.state == State::Unknown {
             f.push(format!("red unknown-state {}", r.id));
         }
-        if r.state == State::Built {
-            let any_done = tickets.iter().any(|t| inp.done.contains(&t.id) && linked(rows, t).contains(&i));
-            if !any_done {
-                f.push(format!("red built-no-done-ticket {}", r.id));
-            }
+        if r.state == State::Built && !has_done_link(inp, rows, i) {
+            f.push(format!("red built-no-done-ticket {}", r.id));
         }
         f.extend(deviation_classes(r).into_iter().map(|c| format!("red {c} {}", r.id)));
         if open_no_estimate(r) {
@@ -666,8 +677,10 @@ fn stale_notes(a: &[String]) -> i32 {
             }
         }
     }
+    // A tickets element is done when it is a PR pointer or has a done record.
     for r in &inp.rows {
-        if r.state == State::InBuild && !r.tickets.is_empty() && r.tickets.iter().all(|t| inp.done.contains(t)) && r.left_estimate.unwrap_or(0) == 0 {
+        let all_done = r.tickets.iter().all(|t| is_pointer(t) || inp.done.contains(t));
+        if r.state == State::InBuild && !r.tickets.is_empty() && all_done && r.left_estimate.unwrap_or(0) == 0 {
             let est = r.left_estimate.map_or("none".to_string(), |v| v.to_string());
             println!("stale-row id={} tickets={} left_estimate={est}", r.id, r.tickets.len());
             rows += 1;

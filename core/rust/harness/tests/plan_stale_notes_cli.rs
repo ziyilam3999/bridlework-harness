@@ -277,6 +277,30 @@ fn an_in_build_row_with_no_ticket_is_not_listed() {
 }
 
 #[test]
+fn a_pr_pointer_in_an_in_build_row_counts_as_done() {
+    const PR: &str = "pr:owner/repo#5";
+    // One done ticket and one pointer: the row's tickets are all done.
+    let e = Env::new();
+    e.done("T-1");
+    e.index(&[row("R-1", "in-build", &["T-1", PR], Some(0))]);
+    is(&e.one("nothing here\n"), 1, &format!("stale-row id=R-1 tickets=2 left_estimate=0\n{}", foot(0, 1, 1)));
+    // Only a pointer.
+    let e = Env::new();
+    e.index(&[row("R-1", "in-build", &[PR], None)]);
+    is(&e.one("nothing here\n"), 1, &format!("stale-row id=R-1 tickets=1 left_estimate=none\n{}", foot(0, 1, 1)));
+    // A pointer does not make a ticket that is not done done, and work left still holds the row back.
+    let e = Env::new();
+    e.index(&[row("R-1", "in-build", &["T-1", PR], Some(0))]);
+    nothing(&e, "nothing here\n");
+    e.index(&[row("R-1", "in-build", &[PR], Some(2))]);
+    nothing(&e, "nothing here\n");
+    // A pointer is not a done or built id: a note that names it is not a stale line.
+    let e = Env::new();
+    e.index(&[row("R-1", "built", &[PR], None)]);
+    nothing(&e, "until pr:owner/repo#5 is merged\n");
+}
+
+#[test]
 fn files_come_in_argument_order() {
     let e = Env::new();
     e.done("T-1");
