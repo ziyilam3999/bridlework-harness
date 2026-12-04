@@ -471,8 +471,7 @@ fn effectiveness_lines_start_with_the_label_and_then_the_colon() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// The Effectiveness labels without the colon: the test builds each needle, so this file holds no whole label
-/// in a form the engine could share.
+/// The Effectiveness labels without the colon; the test builds each needle at run time.
 const ENGINE_LABELS: [&str; 4] = ["- metric", "- value", "- date", "- source"];
 
 /// Does `bytes` hold `needle` as one run of bytes?

@@ -449,7 +449,7 @@ fn check_page(text: &str, file: &str, seen: &mut HashMap<String, String>, always
     if let Some(sec) = section("Effectiveness") {
         let lns: Vec<&str> = sec.iter().copied().filter(|l| !l.trim().is_empty()).collect();
         // The labels are kept apart from their colon and the two messages are built at run time: the engine bytes
-        // are scanned before a release, and a label packed as one piece ending in a colon read as a credential.
+        // are scanned before a release, and a label packed as one piece ending in a colon, then a long mixed run, read as a credential.
         let wanted = [("- metric", false), ("- value", false), ("- date", true), ("- source", false)];
         if lns.len() != 4 {
             let four: Vec<String> = wanted.iter().map(|(label, _)| format!("{}{}", label, ':')).collect();
