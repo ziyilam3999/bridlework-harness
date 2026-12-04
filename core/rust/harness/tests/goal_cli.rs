@@ -36,9 +36,9 @@ const T05: &str = "2026-11-27T00:30:00Z";
 const USAGE_HEAD: &str = "usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ...";
 
 /// The goal verbs named by the top-level usage line after `owed add|list|close ...`.
-const USAGE_GOAL: &str = "| goal add|list|show|close|reword|check ...";
+const USAGE_GOAL: &str = "| goal add|list|show|close|reword|check|mark|unmark ...";
 
-const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id>";
+const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers> | goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause>";
 
 struct Tmp(PathBuf);
 
@@ -994,7 +994,7 @@ fn planted_bad_rows_refuse_every_verb() {
         r#"{"op":"reopen","id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"t","done_when":"a line","source":"pr:owner/repo#7"}"#.to_string(),
         r#"{"id":"gs-video-1","at":"2026-11-26T23:49:00Z","by":"orch-a","title":"t","done_when":"a line","source":"pr:owner/repo#7"}"#.to_string(),
     ] {
-        v.push(bad(&bad_row(1, "op must be add, close or reword"), format!("{row}\n")));
+        v.push(bad(&bad_row(1, "op must be add, close, reword, mark or unmark"), format!("{row}\n")));
     }
     // the keys are not the key set of its op: one key too many, one missing, on both ops
     v.push(bad(KEY_SET_LINE, format!("{}\n", ADD1.replace("\"source\":", "\"x\":\"\",\"source\":"))));
