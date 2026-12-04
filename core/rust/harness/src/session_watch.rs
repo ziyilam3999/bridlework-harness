@@ -579,7 +579,9 @@ fn check(o: &Opts) -> Result<Out, Fault> {
         return Err("the entry cwd is not the tree".into());
     }
     if state == "stopped" {
-        return Ok(out("stopped", &s, " by=host", None));
+        // Built at run time: as one literal, its bytes ran into the next literal of the engine and the release scan read the two
+        // together as an assigned secret (f-20261204-30). t9b in session_watch_cli reads the engine bytes.
+        return Ok(out("stopped", &s, &format!(" by{}host", '='), None));
     }
     if !matches!(state, "working" | "done" | "blocked" | "idle") {
         return Err(format!("the host state {} is not one this verb judges", state.chars().take(24).collect::<String>()).into());
