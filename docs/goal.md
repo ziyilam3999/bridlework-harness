@@ -156,8 +156,8 @@ Checks, in this order: flags (required order store, id, at, by, status); `--stor
 field rules (a `--status` other than `met` or `dropped`, a bad `--ref` pointer, a broken pairing, a
 `--reason` that is blank, holds a control character or is over 500 bytes: exit 1 naming the field); the
 privacy list; the privacy scan of id, at, by, status, ref, reason; steps (6) to (9) of add; then, exit 1
-with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the time the id
-was added` (both times have one fixed format, so a string compare is a time compare; the time compared is
+with the store unchanged: `id is not in the store`, `id is already closed`, `at is before the last row of
+the id` (both times have one fixed format, so a string compare is a time compare; the time compared is
 the one of the last row of the id, its add row or, once the finish line moved, its last reword row); then
 one close row is written and synced. Success: exit 0, stdout `goal closed id=<id> state=<met|dropped>`.
 
@@ -238,7 +238,7 @@ One criterion for every verb: at most 4194305 bytes are read through the locked 
   close or reword`, `the keys are not the key set of its op`, a field rule reason (a blank `done_when`, or
   one that is only `-`, `tbd` or `?`, is one on an add row or on a reword row: neither writes such a row; a
   blank or multi-line `reason` on a stored close row or reword row is one too), `id is added twice`, `close
-  names no earlier added id`, `id is closed twice`, `close is before the time the id was added`, `reword
+  names no earlier added id`, `id is closed twice`, `close is before the last row of its id`, `reword
   names no earlier added id` (a reword row before the add row of its id), `reword follows the close of its
   id`, `reword is before the last row of its id` (earlier than the add row or than the reword row before)
 - `harness: error: the goal store has a privacy hit at line <n> in field <name> (<classes>)` for the first

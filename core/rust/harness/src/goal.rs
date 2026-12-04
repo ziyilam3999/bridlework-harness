@@ -370,7 +370,7 @@ fn read_store_locked(f: &fs::File, ctx: &crate::scan::Ctx) -> Result<Vec<Goal>, 
                 if goals[pos].status != "open" {
                     problems.push((*line, "id is closed twice".to_string()));
                 } else if c.at.as_str() < goals[pos].last_at() {
-                    problems.push((*line, "close is before the time the id was added".to_string()));
+                    problems.push((*line, "close is before the last row of its id".to_string()));
                 } else {
                     goals[pos].status = c.status.clone();
                     goals[pos].close = Some(c.clone());
@@ -408,11 +408,11 @@ fn open_store(path: &Path, write: bool) -> Result<fs::File, String> {
     open_store_handle(path, write)
 }
 
-/// The open alone (step 7): O_NOFOLLOW and O_NONBLOCK, read-only for the reads, read and append for add and
-/// close, no create. O_NOFOLLOW makes a link at the path fail the open itself, for a read as for a write,
-/// so nothing is ever written through a link. O_NONBLOCK makes the open of a fifo return at once instead of
-/// blocking, and the handle is re-checked to be a regular file, so a path swapped for a fifo or a folder
-/// after the stat is still refused. `Err` is the message after `harness: error: `.
+/// The open alone (step 7): O_NOFOLLOW and O_NONBLOCK, read-only for the reads, read and append for add,
+/// close and reword, no create. O_NOFOLLOW makes a link at the path fail the open itself, for a read as for
+/// a write, so nothing is ever written through a link. O_NONBLOCK makes the open of a fifo return at once
+/// instead of blocking, and the handle is re-checked to be a regular file, so a path swapped for a fifo or
+/// a folder after the stat is still refused. `Err` is the message after `harness: error: `.
 fn open_store_handle(path: &Path, write: bool) -> Result<fs::File, String> {
     let mut o = fs::OpenOptions::new();
     o.read(true);
@@ -746,7 +746,7 @@ fn close_cmd(rest: &[String], testmode: bool) -> i32 {
     // Both times have one fixed format, so a string compare is a time compare. The last row of an open goal
     // is its add row, or its last reword row once the finish line moved.
     if row.at.as_str() < g.last_at() {
-        return refuse("at is before the time the id was added");
+        return refuse("at is before the last row of the id");
     }
     match append_line(&mut file, &encode_close(&row)) {
         Ok(()) => {

@@ -763,7 +763,7 @@ fn close_unknown_early_and_double() {
     refused_unchanged(&store, &o, 1, "harness: goal refused: id is not in the store", &copy);
     // earlier than the add row, the last row of the id
     let o = run(&close_args(&store, "gs-video-1", "2026-11-26T23:00:00Z", "orch-a", "met", PTR, ""));
-    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the time the id was added", &copy);
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
     let o = run(&close_args(&store, "gs-video-1", T1, "orch-a", "met", PTR, ""));
     assert_eq!(code(&o), 0, "{}", err(&o));
     let copy = t.copy_of(&store);
@@ -1014,7 +1014,7 @@ fn planted_bad_rows_refuse_every_verb() {
     // the cross rules
     v.push(bad(&bad_row(2, "id is added twice"), format!("{}{}", add1(), planted_add("gs-video-1", T1, "two", "a line", PTR))));
     v.push(bad(&bad_row(1, "close names no earlier added id"), planted_close("gs-video-1", T1, "met", PTR, "")));
-    v.push(bad(&bad_row(2, "close is before the time the id was added"), format!("{}{}", add1(), planted_close("gs-video-1", "2026-11-26T23:00:00Z", "met", PTR, ""))));
+    v.push(bad(&bad_row(2, "close is before the last row of its id"), format!("{}{}", add1(), planted_close("gs-video-1", "2026-11-26T23:00:00Z", "met", PTR, ""))));
     v.push(bad(&bad_row(3, "id is closed twice"), format!("{}{}{}", add1(), planted_close("gs-video-1", T1, "met", PTR, ""), planted_close("gs-video-1", T2, "dropped", "", "again"))));
     // a stored close row that breaks the pairing, or carries a bad ref or status
     for (row, reason) in [
@@ -1259,14 +1259,14 @@ fn reword_close_order() {
     let copy = t.copy_of(&store);
     // after the add row, before the reword row: refused by the verb
     let o = run(&close_args(&store, "gs-video-1", T1, "orch-a", "met", PTR2, ""));
-    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the time the id was added", &copy);
+    refused_unchanged(&store, &o, 1, "harness: goal refused: at is before the last row of the id", &copy);
     // the same time as the last reword row is accepted
     let o = run(&close_args(&store, "gs-video-1", T2, "orch-a", "met", PTR2, ""));
     assert_eq!(code(&o), 0, "{}", err(&o));
     // a planted store that holds that close row after the reword row is damaged for every verb
     let t = Tmp::new();
     let planted = t.named("goal.jsonl", format!("{}{}{}", add1(), reword1(), planted_close("gs-video-1", T05, "met", PTR2, "")));
-    all_verbs_refused(&planted, &bad_row(3, "close is before the time the id was added"));
+    all_verbs_refused(&planted, &bad_row(3, "close is before the last row of its id"));
 }
 
 /// Criterion 5: a damaged reword row, a reword row out of order, or a torn line after one makes every verb
@@ -1438,12 +1438,19 @@ fn reword_race() {
         // the store lints clean
         let o = run(&list_args(&store));
         assert_eq!(code(&o), 0, "round {round}: the store does not lint clean: {}", err(&o));
-        // the store lints clean, and show counts the changes that stored
+        // the store lints clean, and show counts the changes that stored. A round may store no reword at all
+        // (the close took the lock before every reword): the goal then has no reword row, and show prints
+        // its count line only for a goal that has one.
         let o = run(&show_args(&store, "gs-video-1"));
         assert_eq!(code(&o), 0, "round {round}: {}", err(&o));
         let shown = out(&o).lines().filter(|l| l.starts_with("reworded ")).count();
         assert_eq!(shown, ok, "round {round}: show does not list each stored reword: {}", out(&o));
-        assert!(out(&o).contains(&format!("\ndone_when_changes: {ok}\n")), "round {round}: {}", out(&o));
+        let count_lines = out(&o).lines().filter(|l| l.starts_with("done_when_changes:")).count();
+        if ok == 0 {
+            assert_eq!(count_lines, 0, "round {round}: a goal with no reword row printed a count line: {}", out(&o));
+        } else {
+            assert!(out(&o).contains(&format!("\ndone_when_changes: {ok}\n")), "round {round}: {}", out(&o));
+        }
         // a second path to a new line is refused: the id is still in the store
         let copy = t.copy_of(&store);
         let o = run(&add_args(&store, "gs-video-1", T2, "orch-a", "t", "a line", PTR));
