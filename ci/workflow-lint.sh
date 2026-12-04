@@ -5,7 +5,7 @@
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
 # and the files named after it are still linted. A YAML merge key is refused as merge-key in the files this lint reads, in
 # these shapes (see merge_key()): `<<` (plain or with a closing quote), spaces or tabs, `:`; `? <<` (plain or quoted); a
-# line holding an escape that decodes to `<` (`\x3c`, `<`, `\U0000003c`). The check reads no YAML quoting, so these
+# line holding an escape that decodes to `<` (`\x3c`, `\u003c`, `\U0000003c`). The check reads no YAML quoting, so these
 # shapes are also refused inside a value or a trailing comment; a line whose first non-space character is `#` is skipped. A
 # leading byte order mark is dropped first. A merge key in any other shape is not refused, for example an alias, anchor or
 # tag standing for the key, `?` alone on its line with `<<` on the next, a block-scalar key, a `<<` key split over lines.
@@ -50,7 +50,7 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 #     in a block mapping, a flow mapping or a flow sequence (`{<<: *f}`, `[<<: *f]`);
 #   - `?`, optional spaces, `<<` plain or quoted, then the line end, a trailing comment, `,`, `}`, `]` or `:`
 #     (MERGE_EXPLICIT_RE; the `:` may be on a later line);
-#   - a line holding an escape that decodes to `<` (ESC_LT_RE: `\x3c`, `<`, `\U0000003c`, hex digits in either case),
+#   - a line holding an escape that decodes to `<` (ESC_LT_RE: `\x3c`, `\u003c`, `\U0000003c`, hex digits in either case),
 #     anywhere on the line, also inside values and trailing comments (`"\x3c<"` reads as `<<` as a key).
 # A merge key in any other shape is not refused. Named: an alias, anchor or tag standing for the key (`? &a <<`,
 # `? !!merge <<`), `?` alone on its line with `<<` on the next line, a block-scalar key (`? |-` then a line holding `<<`),
