@@ -3,7 +3,7 @@ use crate::classes;
 use crate::explain;
 use crate::gitio;
 use crate::overlay;
-use crate::scan::{scan_text, Ctx, Hit};
+use crate::scan::{scan_text, scan_text_located, Ctx, Hit};
 use std::io::Read;
 
 fn take_testmode(args: &mut Vec<String>) -> bool {
@@ -32,13 +32,30 @@ fn take_surface(args: &mut Vec<String>) -> Result<String, String> {
     Ok(surface)
 }
 
+/// Opt-in flags of the text mode: `--no-loose-secret` turns off only the loose assigned-secret rule, `--locate` also
+/// writes one location line per hit on stderr. Both are refused outside `privacy scan --text`.
+#[derive(Default, Clone, Copy)]
+struct TextOpts {
+    loose_off: bool,
+    locate: bool,
+}
+
+fn take_text_opts(args: &mut Vec<String>) -> TextOpts {
+    let o = TextOpts {
+        loose_off: args.iter().any(|a| a == "--no-loose-secret"),
+        locate: args.iter().any(|a| a == "--locate"),
+    };
+    args.retain(|a| a != "--no-loose-secret" && a != "--locate");
+    o
+}
+
 struct Outcome {
     hits: Vec<Hit>,
     stderr: Vec<String>,
     text_mode: bool,
 }
 
-fn run_scan(args: &[String], testmode: bool, surface: &str) -> Result<Outcome, String> {
+fn run_scan(args: &[String], testmode: bool, surface: &str, opts: TextOpts) -> Result<Outcome, String> {
     let list = overlay::load()?;
     let ctx = Ctx { list: &list, testmode };
     let mode = args.first().map(|s| s.as_str()).ok_or("no mode given")?;
@@ -62,7 +79,15 @@ fn run_scan(args: &[String], testmode: bool, surface: &str) -> Result<Outcome, S
             let mut buf = Vec::new();
             std::io::stdin().read_to_end(&mut buf).map_err(|_| "stdin unreadable".to_string())?;
             let t = String::from_utf8(buf).map_err(|_| "invalid utf-8".to_string())?;
-            scan_text(&ctx, surface, &t)
+            if opts.loose_off || opts.locate {
+                let (h, locs) = scan_text_located(&ctx, surface, &t, opts.loose_off);
+                if opts.locate {
+                    stderr.extend(locs.iter().map(|l| explain::loc_line(surface, l)));
+                }
+                h
+            } else {
+                scan_text(&ctx, surface, &t)
+            }
         }
         _ => return Err("unknown mode".to_string()),
     };
@@ -833,7 +858,12 @@ pub fn run(mut args: Vec<String>) -> i32 {
             return 2;
         }
     };
-    match run_scan(&rest, testmode, &surface) {
+    let opts = take_text_opts(&mut rest);
+    if (opts.loose_off || opts.locate) && (explain_mode || rest.first().map(String::as_str) != Some("--text")) {
+        eprintln!("harness: error: --no-loose-secret and --locate apply to privacy scan --text only");
+        return 2;
+    }
+    match run_scan(&rest, testmode, &surface, opts) {
         Err(e) => {
             eprintln!("harness: error: {}", e);
             2

@@ -35,7 +35,18 @@ Only after `scan` passes does the `publish` job start. It is the only job with w
 tree: it checks `SHA256SUMS` and the file set, then calls `gh release create`. Publishing a tag that already has a release
 fails; it never overwrites.
 
-A refused run shows `surface:class-id` lines and the item index only, never the matched content.
+A refused run shows `surface:class-id` lines on stdout. Stderr holds the item index and one location line per hit, never the
+matched content.
+
+Rules for a built program: an item or member whose first 4 bytes are an ELF or a 64-bit Mach-O header is scanned without the
+loose assigned-secret rule (`=` or `:` then a 24+ character mixed-case run with a digit); the strict key shapes (vendor
+prefixes, PEM private key, JWT) and the other classes still apply. Every other item gets all rules. A typed-in password with
+no known shape is therefore not caught in a built program; the source scans still check it. The engine takes this as
+`harness privacy scan --text --no-loose-secret`, and `--locate` adds location lines on stderr; both are refused with another mode.
+
+A location line reads `privacy-release-artifacts: item #<k> member=<path> rule=<rule-id> line=<n> offset=<b>`. `line` counts
+from 1 in the text the scan read (the name is line 1, a non-text item is decoded with control bytes turned into newlines);
+`offset` is the byte offset of that line's start in that text. When the hit is on the name lines, `member` reads `(name line)`.
 
 ## Engine binary
 

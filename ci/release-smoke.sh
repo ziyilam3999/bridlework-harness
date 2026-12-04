@@ -21,6 +21,9 @@ DEBUG_ENGINE = os.path.join(ROOT, "core", "rust", "target", "debug", "harness")
 # The non-home-path classes the DEBUG engine's scan reports (the fixture generators and their markers are compiled only into
 # debug builds). A release engine must show none of them. Measured after ticket 3695's change.
 FIXTURE_CLASSES = {"credential", "session-link", "synthetic-test"}
+# A built program is scanned without the loose rule, so the debug engine's credential class is not required (a strict rule
+# may or may not see the joined fixture on a given platform); the other two still are.
+DEBUG_PROGRAM_CLASSES = {"session-link", "synthetic-test"}
 TOKEN = "zzfixturetoken"
 LIST = TOKEN + "\n# sentinel-release-smoke-q9\n"
 TAG = "v0.1.0"
@@ -540,6 +543,51 @@ def plant(repo, kind):
     raise Setup("unknown plant")
 
 
+# Loose "looks like a password" form and a strict key shape, both built from pieces at run time.
+LOOSE_VAL = "Abcdefgh" + "ijklmnop" + "QRSTUVWX" + "1234"
+LOOSE_LINE = "word=" + LOOSE_VAL
+KEY_VAL = "AK" + "IA" + "ABCDEFGH" + "IJKLMNOP"
+ELF_HEAD = b"\x7fE" + b"LF"
+MACHO_HEAD = b"\xcf\xfa\xed\xfe"
+
+
+def has_window(blob, value, n=8):
+    return any(value[i:i + n] in blob for i in range(len(value) - n + 1))
+
+
+def planted_scan(fname, content):
+    repo = scratch()
+    open(os.path.join(repo, "plugins", "claude", fname), "wb").write(content)
+    commit(repo, "plant")
+    git(repo, "tag", "-f", TAG)
+    ctx = run_graph(WF, repo)
+    so, se, rc = ctx["out"].get("scan", {}).get("Scan", ("", "", None))
+    return ctx, so, se, rc
+
+
+def arm_planted_programs():
+    full = lambda so: all(re.fullmatch(r"release\.artifact:[a-z0-9-]+", l) for l in so.split("\n") if l)
+    # built program, loose form: passes, publish runs
+    for label, head in (("elf", ELF_HEAD), ("macho", MACHO_HEAD)):
+        ctx, so, se, rc = planted_scan("planted-prog-%s.bin" % label, head + b"\x00\x01\n" + LOOSE_LINE.encode() + b"\x00\xff\n")
+        check("planted-program-%s-loose-form-passes" % label, rc == 0 and "publish" in ctx["ran"] and full(so))
+    # built program, strict key shape: fails, no publish, value not printed
+    ctx, so, se, rc = planted_scan("planted-prog-key.bin", ELF_HEAD + b"\x00\x01\nx " + KEY_VAL.encode() + b"\x00\xff\n")
+    check("planted-program-strict-key-fails", rc == 1 and "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"])
+          and not has_window(so + se, KEY_VAL) and full(so))
+    # only built programs: a text member and a NUL member without a program header both fail on the loose form
+    ctx, so, se, rc = planted_scan("planted-loose.txt", (LOOSE_LINE + "\n").encode())
+    loc = [l for l in se.split("\n") if "plugins/claude/planted-loose.txt" in l and "rule=assigned-secret" in l
+           and re.search(r"line=[0-9]+ offset=[0-9]+$", l)]
+    check("planted-text-loose-form-fails", rc == 1 and "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"]))
+    check("planted-text-hit-line-names-member-rule-line-offset", len(loc) == 1)
+    check("planted-text-output-hides-the-value-and-stdout-is-class-lines",
+          not has_window(so + se, LOOSE_VAL) and full(so))
+    ctx, so, se, rc = planted_scan("planted-nul.dat", b"\x00\x01\n" + LOOSE_LINE.encode() + b"\n\x00")
+    check("planted-nul-member-without-header-loose-form-fails", rc == 1 and "publish" not in ctx["ran"]
+          and not has_window(so + se, LOOSE_VAL) and full(so))
+
+
 def arm_planted():
     for kind in PLANTS:
         repo = scratch()
@@ -559,6 +607,9 @@ def arm_planted():
         check("planted-%s-no-publish-no-marker" % kind, "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"]))
         blob = so + se
         check("planted-%s-output-hides-the-plant" % kind, not any(w in blob for w in words))
+        check("planted-%s-stdout-is-class-lines-only" % kind,
+              all(re.fullmatch(r"release\.artifact:[a-z0-9-]+", l) for l in so.split("\n") if l))
+    arm_planted_programs()
     # NR1: the graph is read from the file. A needs value that names no job must stop the driver, not publish.
     repo = scratch()
     text = open(WF, encoding="utf-8").read()
@@ -762,7 +813,7 @@ def arm_failclosed():
     rcls = {l.split(":", 1)[1] for l in ro.split("\n") if ":" in l}
     check("failclosed-debug-engine-in-dist",
           rc == 1 and not os.path.exists(mk) and all(re.fullmatch(r"release\.artifact:[a-z0-9-]+", l) for l in outl)
-          and (cls - {"home-path"}) == FIXTURE_CLASSES and rrc == 0 and not (rcls & FIXTURE_CLASSES))
+          and (cls - {"home-path", "credential"}) == DEBUG_PROGRAM_CLASSES and rrc == 0 and not (rcls & FIXTURE_CLASSES))
     # engine of an unknown target
     repo = scratch()
     with open(os.path.join(repo, "core", "rust", "target", "release", "harness"), "wb") as fh:
