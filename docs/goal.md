@@ -55,9 +55,11 @@ Pairing is judged on values: an empty `--ref` or `--reason` counts as not given.
 order id, at, by, status, pairing, then ref (met) or reason (dropped); an add row in the order id, at, by,
 title, done_when, source; a reword row in the order id, at, by, done_when, reason; a block mark row in the
 order id, at, by, waiting, until; a pause mark row in the order id, at, by, ref; an unmark row in the order
-id, at, by, kind. No refusal message echoes
-a field value, except the id in the stdout `goal refused id=<id> reason=<reason>` line of `check` and `show`
-(the id is scanned against the privacy list first).
+id, at, by, kind. No refusal message echoes a field value, with two exceptions: the id in the stdout
+`goal refused id=<id> reason=<reason>` line of `check` and `show` (the id is scanned against the privacy list
+first), and the ids in the cap refusal of `goal add` and `goal unmark --kind pause` on stderr,
+`harness: goal refused: <n> goals are active: <id>, <id>, ...`: stored ids, which the store lint scanned on
+this read before the cap step.
 
 **Block and pause marks (WAITING-343 A, WAITING-337 A).** A mark names one goal and its kind. A block mark
 carries the WAITING number the goal waits on and an end time, `until`, at most 4 hours after its `at`; the
@@ -72,9 +74,9 @@ the most: a second mark of a kind already open is refused. A paused or blocked g
 **The cap on active goals (WAITING-335 A: "keep 3, your rule. A 4th goal is refused until you pause or close
 one").** A goal is active when it is open and not paused; a block-marked goal is active. When 3 or more goals
 are active, `goal add` of a new goal exits 1 and names the active ones, and `goal unmark --kind pause` is
-refused the same way while 3 other goals are active, since the unmarked goal would be a 4th. The cap is not a
-lint rule: a store that holds 4 active goals, written by hand or before this rule, lints, and its next add
-is refused.
+refused the same way while 3 or more other goals are active, since the unmarked goal would leave more than 3
+active. The cap is not a lint rule: a store that holds 4 active goals, written by hand or before this rule,
+lints, and its next add is refused.
 
 **The finish line and its changes (WAITING-229 Q4 A: reword, keep history).** The current finish line of a
 goal is the `done_when` of its last reword row, else of its add row. Each reword row carries the new line and
@@ -352,12 +354,12 @@ One criterion for every verb: at most 4194305 bytes are read through the locked 
   names no earlier added id` (a reword row before the add row of its id), `reword follows the close of its
   id`, `reword is before the last row of its id` (earlier than the add row or than the reword row before),
   `mark names no earlier added id` (a mark row before the add row of its id), `mark follows the close of its
-  id`, `mark is before the last row of its id` (earlier than the last reword, mark or unmark row of its id),
-  `a block mark while another block mark of its id is open`, `a pause mark while its id is paused`,
-  `unmark names no open mark of its kind` (an unmark before the add row of its id, after the close of its id,
-  dated before the last row of its id, or with no mark of its kind open: never written, already ended, or a
-  block past its `until`). A close or a reword dated before a mark or an unmark row of its id is one too:
-  `close is before the last row of its id` or `reword is before the last row of its id`.
+  id`, `mark is before the last row of its id` (earlier than the add row or than the last reword, mark or
+  unmark row of its id), `a block mark while another block mark of its id is open`, `a pause mark while its id
+  is paused`, `unmark names no open mark of its kind` (an unmark before the add row of its id, after the close
+  of its id, dated before the last row of its id, or with no mark of its kind open: never written, already
+  ended, or a block past its `until`). A close or a reword dated before a mark or an unmark row of its id is
+  one too: `close is before the last row of its id` or `reword is before the last row of its id`.
   The cap is not a lint rule: a store with 4 active goals lints.
 - `harness: error: the goal store has a privacy hit at line <n> in field <name> (<classes>)` for the first
   hit over the stored fields in line order
