@@ -675,9 +675,10 @@ ltwin final-gate-job-renamed $FG $FG 's#^    runs-on: ubuntu-latest$#    name: F
 lclean step-named-gate rust-test.yml rust-test.yml 's#name: Build and test#name: gate#'
 lclean step-named-final-gate rust-test.yml rust-test.yml 's#name: Build and test#name: final-gate#'
 
-# C5 merge key (the forms the lint lists at MERGE_KEY_RE): `<<` as a key refuses with merge-key in each spelling (plain, "quoted", 'quoted', a space
-# before the colon, a `- ` list item, a flow mapping on the pull_request: line); a `<<` inside a comment, or inside a value
-# with a letter before it, is not a key. The planted copies are built from the live rust-test.yml, one line under pull_request.
+# C5 merge key (the shapes the lint lists at MERGE_KEY_RE): `<<` as a key refuses with merge-key in each spelling (plain,
+# "quoted", 'quoted', a space before the colon, a `- ` list item, a flow mapping or sequence on the pull_request: line); the
+# rule reads no YAML quoting, so the same shape inside a value or a trailing comment refuses too; a line whose first non-space
+# character is `#` stays clean. The planted copies are built from the live rust-test.yml, one line under pull_request.
 RT=rust-test.yml
 ltwin merge-key $RT $RT "s#$PRL#  pull_request:\n    <<: {paths: [x]}#" merge-key
 ltwin merge-key-double-quoted $RT $RT "s#$PRL#  pull_request:\n    \"<<\": {paths: [x]}#" merge-key
@@ -692,9 +693,24 @@ ltwin merge-key-after-quoted-hash $RT $RT 's|^  pull_request:$|  pull_request: {
 ltwin merge-key-explicit-key $RT $RT 's#^  pull_request:$#  pull_request:\n    ? <<\n    : {paths: [x]}#' merge-key
 ltwin merge-key-escaped-key $RT $RT 's#^  pull_request:$#  pull_request:\n    "\\x3c<": {paths: [x]}#' merge-key
 ltwin merge-key-bom-line-1 $RT $RT "1s#^#$(printf '\357\273\277')<<: *x\n#" merge-key
-lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|' $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
-lclean merge-key-trailing-comment $RT $RT 's|^    branches: \[master\]$|& # <<: x|'
-lclean merge-key-inside-a-value $RT $RT 's#^(        run: sh ci/rust-test\.sh)$#        run: echo "a<<:b"#'
+# fix round 4: the rule reads no YAML quoting (a match anywhere on the line refuses), so a quote or a flow bracket before the
+# `<<` key cannot hide it: a quoted ` #` before it (double, single, with an escaped quote), a flow mapping over two lines,
+# and a flow sequence
+ltwin merge-key-after-dq-hash-no-space $RT $RT 's|^  pull_request:$|  pull_request: {"a":"x #", <<: *f}|' merge-key
+ltwin merge-key-after-sq-hash-no-space $RT $RT "s|^  pull_request:\$|  pull_request: {'a':'x #', <<: *f}|" merge-key
+ltwin merge-key-after-escaped-quote-hash $RT $RT 's|^  pull_request:$|  pull_request: {"a\\" #": 1, <<: *f}|' merge-key
+ltwin merge-key-two-line-flow-map $RT $RT 's|^  pull_request:$|  pull_request: {"a": "x\n    y #", <<: *f}|' merge-key
+ltwin merge-key-flow-sequence $RT $RT 's|^  pull_request:$|  pull_request: [<<: *f]|' merge-key
+ltwin merge-key-flow-map-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: {a: [<<: *f]}|' merge-key
+# changed on purpose in fix round 4 (clean before): the shape inside a value or a trailing comment is refused now (safe side);
+# a line whose first non-space character is `#` stays clean
+ltwin merge-key-trailing-comment $RT $RT 's|^    branches: \[master\]$|& # <<: x|' merge-key
+ltwin merge-key-in-value-after-quote-comma $RT $RT "s#^(        run: sh ci/rust-test\.sh)\$#        run: echo a, 'b \# <<: c#" merge-key
+ltwin merge-key-inside-a-value $RT $RT 's#^(        run: sh ci/rust-test\.sh)$#        run: echo "a<<:b"#' merge-key
+lclean merge-key-comment-line $RT $RT 's|^  pull_request:$|  pull_request:\n    # <<: x|'
+lclean merge-key-comment-line-tab $RT $RT "s|^  pull_request:\$|  pull_request:\n$(printf '\t')# <<: x|"
+# a shell heredoc is not followed by `:`
+lclean merge-key-heredoc-not-a-key $RT $RT "s#^(        run: sh ci/rust-test\.sh)\$#        run: cat <<'EOF'#"
 # the committed fixture: a copy of rust-test.yml with the plain merge key under pull_request (line 5)
 lo=$(sh "$here/workflow-lint.sh" "$here/fixtures/workflow-lint/merge-key.yml" 2>&1); lrc=$?
 if [ "$lrc" -eq 1 ] && printf '%s\n' "$lo" | grep -qE '^merge-key\.yml:5:merge-key$'; then ok C-twin-fixture-merge-key-refused
