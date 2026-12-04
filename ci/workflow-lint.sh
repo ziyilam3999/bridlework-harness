@@ -7,8 +7,8 @@
 # any line that holds `<<` (plain or with a closing quote) then optional spaces or tabs then `:`, an explicit key `? <<`, or
 # a double-quoted key with a backslash escape; see merge_key(). The check does not read YAML quoting, so it also refuses
 # these shapes inside a value or a trailing comment (the safe side); it skips only a line whose first non-space character is
-# `#`. A leading byte order mark is dropped first. Not refused: an alias, anchor or tag standing for the key, a `<<` key
-# split over lines.
+# `#`. A leading byte order mark is dropped first. Not refused: an alias, anchor or tag standing for the key (also one on an
+# explicit key, `? &a <<`, `? !!merge <<`), a `<<` key split over lines.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 if [ "$#" -eq 0 ]; then
   # GitHub runs both spellings, so the default list covers both (a missing pattern is skipped, not an error).
@@ -48,16 +48,18 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 # scalar, a value or a trailing comment too (safe side: `run: echo "a<<:b"` and `branches: [x] # <<: y` are refused):
 #   - `<<`, then an optional closing quote (" or '), then spaces or tabs, then `:` (MERGE_KEY_RE): `<<:`, `"<<":`, `'<<' :`,
 #     with or without `- `, in a block or a flow mapping or a flow sequence (`{<<: *f}`, `[<<: *f]`);
-#   - an explicit key: `?`, optional spaces, then `<<` plain or quoted, ended by the line end, a trailing comment, `,`, `}`
-#     or `:` (MERGE_EXPLICIT_RE; its `:` may be on a later line);
+#   - an explicit key: `?`, optional spaces, then `<<` plain or quoted, ended by the line end, a trailing comment, `,`, `}`,
+#     `]` or `:` (MERGE_EXPLICIT_RE; its `:` may be on a later line);
 #   - a double-quoted key that holds a backslash escape, as `"..." :` or after `?` (QKEY_RE; `"\x3c<": v` reads as `<<` and
-#     the lint cannot tell what an escape decodes to, so it refuses them all).
+#     the lint cannot tell what an escape decodes to, so it refuses these). The end of the quoted key (`,`, `}`, `]`) is
+#     looked at, not consumed, so a key that follows `"a",` directly is seen too.
 # Not refused: a line whose first non-space character is `#` (even one inside a multi-line quoted scalar, where it is text,
-# not a comment); an alias, an anchor or a tag standing for the key; a `<<` key split over lines. A shell heredoc `<<'EOF'`
+# not a comment); an alias, an anchor or a tag standing for the key, also one placed on an explicit key (`? &a <<`,
+# `? !!merge <<`); a `<<` key split over lines. A shell heredoc `<<'EOF'`
 # is not followed by `:`, so it is not refused.
 MERGE_KEY_RE = re.compile(r"""<<["']?[ \t]*:""")
-MERGE_EXPLICIT_RE = re.compile(r"""(?:^|[\s{,\[])\?\s*(?:"<<"|'<<'|<<)(?:\s*(?:$|[,}:])|\s+\#)""")
-QKEY_RE = re.compile(r"""(?:^|[\s{,\[])(\?\s*|-\s+)?("(?:[^"\\]|\\.)*")\s*(:|$|[,}])""")
+MERGE_EXPLICIT_RE = re.compile(r"""(?:^|[\s{,\[])\?\s*(?:"<<"|'<<'|<<)(?:\s*(?:$|[,}\]:])|\s+\#)""")
+QKEY_RE = re.compile(r"""(?:^|[\s{,\[])(\?\s*|-\s+)?("(?:[^"\\]|\\.)*")\s*(:|$|(?=[,}\]]))""")
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")

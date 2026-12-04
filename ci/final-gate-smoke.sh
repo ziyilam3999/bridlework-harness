@@ -693,6 +693,16 @@ ltwin merge-key-after-quoted-hash $RT $RT 's|^  pull_request:$|  pull_request: {
 ltwin merge-key-explicit-key $RT $RT 's#^  pull_request:$#  pull_request:\n    ? <<\n    : {paths: [x]}#' merge-key
 ltwin merge-key-escaped-key $RT $RT 's#^  pull_request:$#  pull_request:\n    "\\x3c<": {paths: [x]}#' merge-key
 ltwin merge-key-bom-line-1 $RT $RT "1s#^#$(printf '\357\273\277')<<: *x\n#" merge-key
+# fix round 5: the BOM drop is tested by the `? <<` twin (that shape needs the `?` at the start of the line, so a kept BOM
+# hides it; the `<<:` twin above is found anywhere on the line and does not test the drop); the escaped key right after a
+# quoted scalar and `,` (four spellings: no space, a value before it, a space before the comma, a flow sequence), and an
+# explicit key closed by `]`
+ltwin merge-key-bom-explicit-key $RT $RT "1s#^#$(printf '\357\273\277')? <<\n: *x\n#" merge-key
+ltwin merge-key-escaped-key-after-comma $RT $RT 's|^  pull_request:$|  pull_request: {"a","\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-after-value $RT $RT 's|^  pull_request:$|  pull_request: {"k": " x","\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-after-space-comma $RT $RT 's|^  pull_request:$|  pull_request: {"a" ,"\\x3c<": *f}|' merge-key
+ltwin merge-key-escaped-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: ["a","\\x3c<": *f]|' merge-key
+ltwin merge-key-explicit-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: [? <<]|' merge-key
 # fix round 4: the rule reads no YAML quoting (a match anywhere on the line refuses), so a quote or a flow bracket before the
 # `<<` key cannot hide it: a quoted ` #` before it (double, single, with an escaped quote), a flow mapping over two lines,
 # and a flow sequence
