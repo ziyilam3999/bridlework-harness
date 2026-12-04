@@ -3,12 +3,12 @@
 # Layout assumed: jobs at 2 spaces, job keys at 4, steps ("- ") at 6.
 # Exit 0 clean, 1 at least one refusal (file:line:rule printed, never content), 2 usage or unreadable file.
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
-# and the files named after it are still linted. A YAML merge key is refused as merge-key, in each file this lint reads, on
-# any line that holds `<<` (plain or with a closing quote) then optional spaces or tabs then `:`, an explicit key `? <<`, or
-# a double-quoted key with a backslash escape; see merge_key(). The check does not read YAML quoting, so it also refuses
-# these shapes inside a value or a trailing comment (the safe side); it skips only a line whose first non-space character is
-# `#`. A leading byte order mark is dropped first. Not refused: an alias, anchor or tag standing for the key (also one on an
-# explicit key, `? &a <<`, `? !!merge <<`), a `<<` key split over lines.
+# and the files named after it are still linted. A YAML merge key is refused as merge-key in the files this lint reads, in
+# these shapes (see merge_key()): `<<` (plain or with a closing quote), spaces or tabs, `:`; `? <<` (plain or quoted); a
+# double-quoted key with a backslash escape, as `"..." :` or after `?`. The check reads no YAML quoting, so these shapes
+# are also refused inside a value or a trailing comment; a line whose first non-space character is `#` is skipped. A leading
+# byte order mark is dropped first. A merge key in any other shape is not refused, for example an alias, anchor or tag
+# standing for the key, `?` alone on its line with `<<` on the next, a block-scalar key, a `<<` key split over lines.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 if [ "$#" -eq 0 ]; then
   # GitHub runs both spellings, so the default list covers both (a missing pattern is skipped, not an error).
@@ -44,22 +44,21 @@ KEY_RE = re.compile(r"""^(\s*)(-\s+)?(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_.-]+))\s
 # A YAML merge key (KEY_RE does not match `<<`, so the rules that read a key never saw it, and only final-gate.yml refused it
 # by its strict line shape). Whether GitHub honours a merge key was not measured, so the lint refuses these shapes, rule
 # merge-key (merge_key() below; the leading BOM of a file is dropped first). It decides no YAML context (no quote, flow or
-# comment reading, which a line-by-line reader cannot do right), so a match anywhere on the line refuses, inside a quoted
-# scalar, a value or a trailing comment too (safe side: `run: echo "a<<:b"` and `branches: [x] # <<: y` are refused):
-#   - `<<`, then an optional closing quote (" or '), then spaces or tabs, then `:` (MERGE_KEY_RE): `<<:`, `"<<":`, `'<<' :`,
-#     with or without `- `, in a block or a flow mapping or a flow sequence (`{<<: *f}`, `[<<: *f]`);
-#   - an explicit key: `?`, optional spaces, then `<<` plain or quoted, ended by the line end, a trailing comment, `,`, `}`,
-#     `]` or `:` (MERGE_EXPLICIT_RE; its `:` may be on a later line);
-#   - a double-quoted key that holds a backslash escape, as `"..." :` or after `?` (QKEY_RE; `"\x3c<": v` reads as `<<` and
-#     the lint cannot tell what an escape decodes to, so it refuses these). The end of the quoted key (`,`, `}`, `]`) is
-#     looked at, not consumed, so a key that follows `"a",` directly is seen too.
-# Not refused: a line whose first non-space character is `#` (even one inside a multi-line quoted scalar, where it is text,
-# not a comment); an alias, an anchor or a tag standing for the key, also one placed on an explicit key (`? &a <<`,
-# `? !!merge <<`); a `<<` key split over lines. A shell heredoc `<<'EOF'`
-# is not followed by `:`, so it is not refused.
+# comment reading), so a match anywhere on the line refuses, `run: echo "a<<:b"` and `branches: [x] # <<: y` included.
+# These shapes are refused:
+#   - `<<`, an optional closing quote, spaces or tabs, `:` (MERGE_KEY_RE): `<<:`, `"<<":`, `'<<' :`, with or without `- `,
+#     in a block mapping, a flow mapping or a flow sequence (`{<<: *f}`, `[<<: *f]`);
+#   - `?`, optional spaces, `<<` plain or quoted, then the line end, a trailing comment, `,`, `}`, `]` or `:`
+#     (MERGE_EXPLICIT_RE; the `:` may be on a later line);
+#   - a double-quoted string that holds a backslash escape (QKEY_RE; `"\x3c<"` reads as `<<`), when `:` follows it or when
+#     `?` precedes it (after `?`, whatever follows the string on the line).
+# A merge key in any other shape is not refused. Named: an alias, anchor or tag standing for the key (`? &a <<`,
+# `? !!merge <<`), `?` alone on its line with `<<` on the next line, a block-scalar key (`? |-` then a line holding `<<`),
+# a `<<` key split over lines, and a line whose first non-space character is `#` (one inside a multi-line quoted scalar
+# too). A shell heredoc `<<'EOF'` has no `:` after it and is not refused.
 MERGE_KEY_RE = re.compile(r"""<<["']?[ \t]*:""")
 MERGE_EXPLICIT_RE = re.compile(r"""(?:^|[\s{,\[])\?\s*(?:"<<"|'<<'|<<)(?:\s*(?:$|[,}\]:])|\s+\#)""")
-QKEY_RE = re.compile(r"""(?:^|[\s{,\[])(\?\s*|-\s+)?("(?:[^"\\]|\\.)*")\s*(:|$|(?=[,}\]]))""")
+QKEY_RE = re.compile(r"""(?:^|[\s{,\[])(\?\s*|-\s+)?("(?:[^"\\]|\\.)*")\s*(:)?""")
 # final-gate.yml only: the one line shape allowed, an unquoted ASCII key, optional `- ` before it, optional value (never `<<`).
 STRICT_RE = re.compile(r"^ *(?:- +)?[A-Za-z0-9_.-]+:(?: +(.*))?$")
 PR_FLOW = re.compile(r"pull_request[\"']?\s*:\s*\{[^}]*\b(paths|paths-ignore|branches|branches-ignore|types)\b")
@@ -189,7 +188,7 @@ def lint_14c(path, cl, lines):
                 in_pr = True
                 pr_ind = k[0]
     for i, c in enumerate(cl):
-        # merge key, the refused shapes, read on the raw line (only a full-line comment skipped), in every workflow
+        # merge key: the shapes listed at MERGE_KEY_RE, read on the raw line (a full-line comment is skipped)
         if merge_key(lines[i]):
             bad.append((i + 1, "merge-key"))
         if not c.strip():

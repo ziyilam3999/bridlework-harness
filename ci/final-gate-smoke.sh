@@ -703,6 +703,12 @@ ltwin merge-key-escaped-key-after-value $RT $RT 's|^  pull_request:$|  pull_requ
 ltwin merge-key-escaped-key-after-space-comma $RT $RT 's|^  pull_request:$|  pull_request: {"a" ,"\\x3c<": *f}|' merge-key
 ltwin merge-key-escaped-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: ["a","\\x3c<": *f]|' merge-key
 ltwin merge-key-explicit-key-in-sequence $RT $RT 's|^  pull_request:$|  pull_request: [? <<]|' merge-key
+# fix round 6: an escaped double-quoted string after `?` refuses whatever follows it on the line (a trailing comment, a tab
+# and a comment, a flow mapping, no `:` on the line), and `? <<` ended by a trailing comment
+ltwin merge-key-escaped-explicit-key-comment $RT $RT 's|^  pull_request:$|  pull_request:\n    ? "\\x3c<" # c\n    : {paths: [x]}|' merge-key
+ltwin merge-key-escaped-explicit-key-tab-comment $RT $RT "s|^  pull_request:\$|  pull_request:\n    ? \"\\\\x3c<\"$(printf '\t')# c\n    : {paths: [x]}|" merge-key
+ltwin merge-key-escaped-explicit-key-flow-comment $RT $RT 's|^  pull_request:$|  pull_request: {? "\\x3c<" # c\n    : *f}|' merge-key
+ltwin merge-key-explicit-key-trailing-comment $RT $RT 's|^  pull_request:$|  pull_request:\n    ? << # c\n    : {paths: [x]}|' merge-key
 # fix round 4: the rule reads no YAML quoting (a match anywhere on the line refuses), so a quote or a flow bracket before the
 # `<<` key cannot hide it: a quoted ` #` before it (double, single, with an escaped quote), a flow mapping over two lines,
 # and a flow sequence
