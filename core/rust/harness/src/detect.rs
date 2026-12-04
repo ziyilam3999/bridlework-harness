@@ -90,39 +90,56 @@ fn push(out: &mut Vec<&'static str>, c: &'static str) {
 /// Every class id found in one line, over all decoded readings.
 pub fn classes_for_line(line: &str, list: &List) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
-    for r in decode::readings(line) {
-        check(&r, list, &mut out);
+    for (c, _) in rules_for_line(line, list, false) {
+        push(&mut out, c);
     }
     out
 }
 
-fn check(r: &str, list: &List, out: &mut Vec<&'static str>) {
+/// Every (class id, rule id) found in one line, over all decoded readings. With `loose_off` the loose
+/// assigned-secret sub-rule is skipped; every other rule runs as in `classes_for_line`.
+pub fn rules_for_line(line: &str, list: &List, loose_off: bool) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    for r in decode::readings(line) {
+        check(&r, list, loose_off, &mut out);
+    }
+    out
+}
+
+fn push_rule(out: &mut Vec<(&'static str, &'static str)>, c: &'static str, rule: &'static str) {
+    if !out.iter().any(|(oc, orl)| *oc == c && *orl == rule) {
+        out.push((c, rule));
+    }
+}
+
+fn check(r: &str, list: &List, loose_off: bool, out: &mut Vec<(&'static str, &'static str)>) {
     let low = r.to_lowercase();
     for e in &list.entries {
         if low.contains(e.tok.as_str()) {
-            push(out, if e.regulated { "regulated-id" } else { "deny-token" });
+            let c = if e.regulated { "regulated-id" } else { "deny-token" };
+            push_rule(out, c, c);
         }
     }
     if has_email(r) {
-        push(out, "email");
+        push_rule(out, "email", "email");
     }
     if home_path(r) {
-        push(out, "home-path");
+        push_rule(out, "home-path", "home-path");
     }
-    if credential(r, &low) {
-        push(out, "credential");
+    if let Some(rule) = credential(r, &low, loose_off) {
+        push_rule(out, "credential", rule);
     }
     if session_link(&low) {
-        push(out, "session-link");
+        push_rule(out, "session-link", "session-link");
     }
     if low.trim_start().starts_with(needles().coauth.as_str()) && has_email(r) {
-        push(out, "coauthor-personal");
+        push_rule(out, "coauthor-personal", "coauthor-personal");
     }
     if baseline(&low) {
-        push(out, "baseline-number");
+        push_rule(out, "baseline-number", "baseline-number");
     }
     if low.contains(needles().synth.as_str()) {
-        push(out, "synthetic-test");
+        push_rule(out, "synthetic-test", "synthetic-test");
     }
 }
 
@@ -325,39 +342,46 @@ fn assigned_secret(r: &str) -> bool {
     false
 }
 
-fn credential(r: &str, low: &str) -> bool {
+/// The id of the first credential sub-rule that fires. Ids avoid the vendor prefixes, so the engine binary holds none.
+fn credential(r: &str, low: &str, loose_off: bool) -> Option<&'static str> {
     let up_dig = |c: u8| c.is_ascii_uppercase() || c.is_ascii_digit();
     let us = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let dash = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
     if prefix_hits(r, &needles().akia, 16, &up_dig) {
-        return true;
+        return Some("aws-key");
     }
     for pre in &needles().gh {
         if prefix_hits(r, pre, 30, &alnum) {
-            return true;
+            return Some("github-token");
         }
     }
     if prefix_hits(r, &needles().pat, 20, &us) {
-        return true;
+        return Some("github-fine-grained");
     }
     if prefix_hits(r, &needles().sk, 20, &dash) {
-        return true;
+        return Some("secret-key");
     }
     for pre in &needles().xox {
         if prefix_hits(r, pre, 10, &dash) {
-            return true;
+            return Some("slack-token");
         }
     }
     if prefix_hits(r, &needles().aiza, 30, &dash) {
-        return true;
+        return Some("google-key");
     }
     if prefix_hits(r, &needles().glpat, 16, &dash) {
-        return true;
+        return Some("gitlab-token");
     }
     if low.contains(needles().pem_begin.as_str()) && low.contains(needles().pem_key.as_str()) {
-        return true;
+        return Some("pem-key");
     }
-    jwt(r) || assigned_secret(r)
+    if jwt(r) {
+        return Some("jwt");
+    }
+    if !loose_off && assigned_secret(r) {
+        return Some("assigned-secret");
+    }
+    None
 }
 
 fn session_link(low: &str) -> bool {
@@ -446,6 +470,40 @@ mod tests {
         for (enc, want) in all {
             assert_eq!(nd(enc), want);
         }
+    }
+
+    fn loose_line() -> String {
+        j(&["word=", "Abcdefgh", "ijklmnop", "QRSTUVWX", "1234"])
+    }
+
+    fn key_line() -> String {
+        j(&["k: ", "AK", "IA", "ABCDEFGH", "IJKLMNOP"])
+    }
+
+    #[test]
+    fn loose_rule_is_on_by_default() {
+        let list = List { entries: Vec::new() };
+        assert_eq!(classes_for_line(&loose_line(), &list), vec!["credential"]);
+        assert_eq!(rules_for_line(&loose_line(), &list, false), vec![("credential", "assigned-secret")]);
+    }
+
+    #[test]
+    fn loose_off_drops_only_the_loose_rule() {
+        let list = List { entries: Vec::new() };
+        assert!(rules_for_line(&loose_line(), &list, true).is_empty());
+        assert_eq!(rules_for_line(&key_line(), &list, true), vec![("credential", "aws-key")]);
+        assert_eq!(rules_for_line(&key_line(), &list, false), vec![("credential", "aws-key")]);
+    }
+
+    #[test]
+    fn rule_ids_name_the_sub_rule() {
+        let list = List { entries: Vec::new() };
+        let jwt_line = j(&["t ", "ey", "J", "abcdefghij", ".abcdefghij", ".abcdefghij"]);
+        assert_eq!(rules_for_line(&jwt_line, &list, true), vec![("credential", "jwt")]);
+        let gh = j(&["gh", "p_", "abcdefghijklmnopqrstuvwxyz0123456789"]);
+        assert_eq!(rules_for_line(&gh, &list, true), vec![("credential", "github-token")]);
+        let home = j(&["/Us", "ers/", "bob/x"]);
+        assert_eq!(rules_for_line(&home, &list, true), vec![("home-path", "home-path")]);
     }
 
     #[test]
