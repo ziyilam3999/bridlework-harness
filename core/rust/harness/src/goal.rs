@@ -1077,8 +1077,11 @@ fn reword_cmd(rest: &[String], testmode: bool) -> i32 {
     }
 }
 
-/// The flags of `mark`, read once: `--kind` is judged first, because it decides which flags the verb takes.
-/// A missing `--kind`, one other than `block` or `pause`, or a flag of the other kind is exit 2 (usage).
+/// The flags and `--store` path of `mark`, read once in order, each exit 2 (usage): flag form
+/// (`take_value_flags`), the common required flags (`store`, `id`, `at`, `by`, `kind`), `--store` absolute
+/// (`store_path`), the `--kind` value (`block` or `pause`), a flag of the other kind (`--ref` with `block`;
+/// `--waiting`, then `--until`, with `pause`), then the required flags of the kind (`waiting`, then `until`,
+/// for `block`; `ref` for `pause`).
 fn mark_flags(rest: &[String]) -> Result<(PathBuf, MarkRow), i32> {
     const ALL: [&str; 8] = ["store", "id", "at", "by", "kind", "waiting", "until", "ref"];
     let o = match take_value_flags(rest, &ALL) {
@@ -1126,8 +1129,9 @@ fn mark_flags(rest: &[String]) -> Result<(PathBuf, MarkRow), i32> {
 }
 
 /// `harness goal mark --store <absolute-file> --id <id> --at <t> --by <tag> --kind block --waiting <WAITING-n>
-/// --until <t> | ... --kind pause --ref <pointers>`: flags (2: `--kind` first, it names the flags the verb
-/// takes), store path (2), the mark-row rules (1), the privacy list (2), the scan of the new row (1), steps
+/// --until <t> | ... --kind pause --ref <pointers>`: flag form and common required flags (2: `store`, `id`,
+/// `at`, `by`, `kind`), store path (2), the `--kind` value (2), a flag of the other kind (2), the required
+/// flags of the kind (2), the mark-row rules (1), the privacy list (2), the scan of the new row (1), steps
 /// (6) to (9) of add, then, exit 1 with the store unchanged: `id is not in the store`, `id is already
 /// closed`, `at is before the last row of the id`, a block mark while one of the id is open at `--at` (one
 /// past its `until` may be renewed), a pause mark while the id is paused; then one mark row, written and

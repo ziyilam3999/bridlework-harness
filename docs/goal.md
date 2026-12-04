@@ -252,15 +252,19 @@ one. A refusal in any step before the write leaves the store byte for byte uncha
 
 `harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block
 --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ>` writes a block mark; the same call with `--kind pause
---ref <pointers>` writes a pause mark. `--kind` decides which flags the verb takes, so it is judged first.
+--ref <pointers>` writes a pause mark. `--kind` decides which flags the verb takes, so it is judged before
+the flags of the kind.
 
 Checks, in this order:
 
-- flags, exit 2: a missing required flag in usage order (store, id, at, by, kind), then for `block` waiting
-  and until, for `pause` ref; a missing `--kind` is `--kind is required`; one other than `block` or `pause` is
-  `kind must be block or pause`; a flag of the other kind is refused (`--ref` with `block`, `--waiting` or
-  `--until` with `pause`), as is an unknown option;
+- flag form, exit 2: an unknown option, an unexpected argument, a flag given twice or missing its value;
+- the common required flags, exit 2 in usage order (store, id, at, by, kind: `--<flag> is required`);
 - `--store` absolute, else exit 2;
+- the `--kind` value, exit 2: one other than `block` or `pause` is `kind must be block or pause`;
+- a flag of the other kind, exit 2: `--ref` with `block` (`--ref is taken only with --kind pause`), or
+  `--waiting`, then `--until`, with `pause` (`--<flag> is taken only with --kind block`);
+- the required flags of the kind, exit 2: for `block`, `waiting` then `until`; for `pause`, `ref`
+  (`--<flag> is required`);
 - the mark-row rules, exit 1 naming the field: the token rule for `id` and `by`; `at` a real UTC time;
   `waiting` is `WAITING-` then 1 to 9 digits with no leading zero; `until` a real UTC time, later than `at`
   and at most 4 hours after it; `ref` a pointer list, never empty;
@@ -285,7 +289,9 @@ UTC `at`, `kind must be block or pause`); the privacy list; the privacy scan of 
 to (9) of add; then, exit 1 with the store unchanged: `id is not in the store`, `id is already closed`, `at
 is before the last row of the id`, `no block mark of the id is open` or `no pause mark of the id is open`
 (never written, already ended, or a block past its `until`); for a pause, the cap: with 3 or more other goals
-active the refusal is `3 goals are active: <id>, <id>, <id>`, since the unmarked goal would be a 4th; then
+active the refusal is `3 goals are active: <id>, <id>, <id>` with every other active id in add-row order (the
+number is the count of other active goals, so 4 others print `4 goals are active: ...`), since unmarking would
+leave more than 3 active; then
 one unmark row is written and synced. Success: exit 0, stdout `goal unmarked id=<id> kind=<block|pause>`.
 
 A close or a reword of a goal is dated at or after its last row, marks and unmarks included: one dated before
