@@ -38,7 +38,7 @@ Install the new version next to the old one and switch; rollback is the reverse 
 - `wiki/hub/` : the wiki hub (placeholder).
 - `wiki/lesson-store/` : the lesson store (placeholder).
 - `providers/anthropic/`, `providers/zai/`, `providers/openai/` : model provider adapters (placeholders).
-- `providers/jev/send.sh` : the Jev send program of `harness friction suggest` (the contract is in `docs/friction-inbox.md`).
+- `providers/jev/send.sh` : the Jev send program of `harness friction suggest` (`docs/friction-inbox.md` holds the eight arguments of the engine; the head comment of the program lists its flags, with the two privacy flags, and its exit codes).
 - `plugins/claude/` : the Claude Code plugin (hooks that call the engine).
 - `plugins/openai/` : the OpenAI host plugin (placeholder).
 - `mcp/` : the read-only MCP server (`mcp/server/`) and its tool list (`mcp/tools.json`); see `docs/mcp.md`.

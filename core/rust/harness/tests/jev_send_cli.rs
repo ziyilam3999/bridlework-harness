@@ -114,7 +114,7 @@ impl S {
     }
 }
 
-/// The engine's four flags, then every optional flag of the program.
+/// The engine's four flags, then the endpoint and the two privacy flags (the cap flags are left out).
 fn standard(s: &S, url: &str) -> Vec<String> {
     let v = [
         "--payload",
@@ -238,7 +238,8 @@ fn ledger_lines(s: &S) -> Vec<String> {
     String::from_utf8(ledger_bytes(s)).unwrap().lines().map(|l| l.to_string()).collect()
 }
 
-/// Every argument of every outside tool the runs of this scratch started, in the order they were given.
+/// The arguments the shims wrote down for the runs of this scratch, tool by tool, each run in the order given.
+/// A run with a url outside the loopback is not written here: it ends at once and goes to `escaped`.
 fn recorded_argv(s: &S) -> Vec<String> {
     let mut all = Vec::new();
     for tool in TOOLS {
@@ -428,12 +429,18 @@ impl Server {
     }
 }
 
-/// A port that was bound a moment ago and is closed again: a connection to it is refused.
+/// A loopback port where a connection is refused. The ports below 10 are not in the range the system hands to
+/// the sockets of programs, so neither a listener of these tests (they bind port 0) nor a client takes one.
+/// Each candidate is tried once here: a machine that answers on all of them fails the test with its own text.
 fn refused_url() -> String {
-    let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    format!("http://127.0.0.1:{port}/decisions")
+    for port in 1u16..10 {
+        if let Err(e) = TcpStream::connect(("127.0.0.1", port)) {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                return format!("http://127.0.0.1:{port}/decisions");
+            }
+        }
+    }
+    panic!("no loopback port below 10 refuses a connection on this machine");
 }
 
 /// A file of mode 0755 whose content is no program.
@@ -540,7 +547,9 @@ fn a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row() {
     let s = scratch();
     let srv = Server::start(200, &answer_200());
     srv.set(200, &answer_200(), 15);
-    let r = run(&s, &standard(&s, &srv.url), &[], Some(&s.key));
+    // The plain PATH: a shim is a fresh file that the system may be slow to start, and the 12 s count here is the
+    // program's own, not the start of a wrapper.
+    let r = run(&s, &standard(&s, &srv.url), &[("PATH", real_path())], Some(&s.key));
     assert!(r.secs <= Duration::from_secs(12), "the program ended after {:?}", r.secs);
     assert_eq!(r.code, 9, "{}", r.stderr);
     assert!(!r.stderr.contains(KEY), "the key is on stderr");
@@ -562,6 +571,60 @@ fn a_refused_connection_is_transport_and_leaves_the_ledger_unchanged() {
     assert_eq!(ledger_bytes(&s), before);
     assert_eq!(srv.requests().len(), 0);
 }
+
+#[test]
+fn the_request_limit_counts_from_the_program_start() {
+    // The shim of `date` tells a clock of its own: `date +%s` says 1000 the first time and 1000 + gap later, so
+    // the test needs no slow machine. The limit is 10 s less the gap, from 2 s up to 10 s.
+    for (gap, limit) in [(0i64, "10"), (4, "6"), (7, "3"), (30, "2"), (-5, "10")] {
+        let s = scratch();
+        let first = s.t.0.join("date-first");
+        let shim = format!(
+            "#!/bin/sh\nif [ \"$1\" = '+%s' ]; then\n if [ -e '{f}' ]; then echo {later}; else printf '' > '{f}'; echo 1000; fi\n exit 0\nfi\nexec '{real}' \"$@\"\n",
+            f = first.display(),
+            later = 1000 + gap,
+            real = real_tool("date").display()
+        );
+        executable(&s.bin.join("date"), &shim);
+        let srv = Server::start(200, &answer_200());
+        let r = run(&s, &standard(&s, &srv.url), &[], Some(&s.key));
+        assert_eq!(r.code, 0, "gap {gap}: {}", r.stderr);
+        let argv = recorded_argv(&s);
+        let at = argv.iter().position(|a| a == "-m").expect("the request tool got a time limit");
+        assert_eq!(argv[at + 1], limit, "gap {gap}: {argv:?}");
+    }
+}
+
+#[test]
+fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
+    for printed in ["000 0.001", "garbage"] {
+        let s = scratch();
+        executable(&s.bin.join("curl"), &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{printed}'\nexit 0\n"));
+        let r = run(&s, &standard(&s, "http://127.0.0.1:9/decisions"), &[], Some(&s.key));
+        assert_eq!(r.code, 9, "{printed}: {}", r.stderr);
+        assert_eq!(r.stderr, "send.sh: curl gave no HTTP code\n", "{printed}");
+        let lines = ledger_lines(&s);
+        assert_eq!(lines.len(), 1, "{printed}: {lines:?}");
+        assert_row(&lines[0], 0, "0.0014");
+    }
+}
+
+#[test]
+fn a_booking_that_cannot_be_proved_is_exit_11() {
+    // A shim of `jq` that fails the one call that looks for the id of the new row: the row is in the ledger,
+    // the proof is not, and the answer is not used.
+    let s = scratch();
+    let shim = format!("#!/bin/sh\nfor a in \"$@\"; do\n [ \"$a\" = id ] && exit 1\ndone\nexec '{}' \"$@\"\n", real_tool("jq").display());
+    executable(&s.bin.join("jq"), &shim);
+    let srv = Server::start(200, &answer_200());
+    let r = run(&s, &standard(&s, &srv.url), &[], Some(&s.key));
+    assert_eq!(r.code, 11, "{}", r.stderr);
+    assert!(r.stderr.lines().last().is_some_and(|l| l.starts_with("send.sh: ledger booking failed") && l.contains("did not land")), "{}", r.stderr);
+    let lines = ledger_lines(&s);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_row(&lines[0], 200, "0.0002");
+}
+
 // ---------------------------------------------------------------- 4. the privacy scan
 
 #[test]
@@ -593,6 +656,17 @@ fn the_list_flag_is_the_one_list_source_of_the_scan() {
     assert!(line.contains("PRIVACY-BLOCK"), "{line}");
     fs::write(&s.payload, CLEAN).unwrap();
     let r = run(&s, &a, &env, Some(&s.key));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(srv.requests().len(), 1);
+}
+
+#[test]
+fn the_old_list_variable_does_not_reach_the_scan() {
+    // The engine ends a scan with `list drift` when this variable names a file that differs from its list.
+    let s = scratch();
+    let other = s.t.file("other-list.txt", "something else entirely\n");
+    let srv = Server::start(200, &answer_200());
+    let r = run(&s, &standard(&s, &srv.url), &[("HARNESS_PRIVACY_OLD_LIST", p(&other))], Some(&s.key));
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(srv.requests().len(), 1);
 }
@@ -687,6 +761,61 @@ fn a_ledger_line_that_is_not_one_json_object_refuses_without_the_cap_text() {
     }
 }
 
+#[test]
+fn a_ledger_row_without_a_cost_of_0_or_more_refuses_without_the_cap_text() {
+    let s = scratch();
+    let srv = Server::start(200, &answer_200());
+    let a = standard(&s, &srv.url);
+    let good = old_row(0, "0.0001");
+    // Each row has the other four keys; only the cost differs: a string, null, none, negative, an object, a list, a flag.
+    let rows = [
+        "{\"ts\":\"x\",\"http\":200,\"cost\":\"0.5\",\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"cost\":null,\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"cost\":-0.0001,\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"cost\":{},\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"cost\":[1],\"latency_ms\":1,\"id\":\"a\"}",
+        "{\"ts\":\"x\",\"http\":200,\"cost\":true,\"latency_ms\":1,\"id\":\"a\"}",
+    ];
+    for row in rows {
+        // Alone, and after a good row.
+        for text in [format!("{row}\n"), format!("{good}\n{row}\n")] {
+            fs::write(&s.ledger, &text).unwrap();
+            let line = assert_refusal(&s, &srv, "a row without a cost of 0 or more", &a, &[], Some(&s.key), 8);
+            assert!(!line.contains("SPEND-CAP reached"), "{text:?}: {line}");
+            assert!(line.contains("cost of 0 or more"), "{text:?}: {line}");
+        }
+    }
+    // A cost of exactly 0 counts as a cost.
+    write_rows(&s, &["0"]);
+    let r = run(&s, &a, &[], Some(&s.key));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+}
+
+#[test]
+fn a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text() {
+    // A link to the null device reads empty for good: no call would ever count.
+    let s = scratch();
+    let srv = Server::start(200, &answer_200());
+    let a = standard(&s, &srv.url);
+    let null_link = s.t.0.join("ledger-null");
+    symlink("/dev/null", &null_link).unwrap();
+    let folder = s.t.0.join("ledger-folder");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, path) in [("a link to the null device", &null_link), ("a folder", &folder)] {
+        let line = assert_refusal(&s, &srv, name, &with_value(&a, "--spend-ledger", p(path)), &[], Some(&s.key), 8);
+        assert!(line.contains("not a regular file"), "{name}: {line}");
+        assert!(!line.contains("SPEND-CAP reached"), "{name}: {line}");
+    }
+    // A link to a regular file is the file.
+    let real = s.t.file("real-ledger.jsonl", format!("{}\n", old_row(0, "0.0001")));
+    let link = s.t.0.join("ledger-link");
+    symlink(&real, &link).unwrap();
+    let r = run(&s, &with_value(&a, "--spend-ledger", p(&link)), &[], Some(&s.key));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(fs::read_to_string(&real).unwrap().lines().count(), 2);
+}
+
 // ---------------------------------------------------------------- 6. the other refusals
 
 #[test]
@@ -700,33 +829,41 @@ fn a_bad_argument_exits_6_before_any_connection() {
     let key = Some(s.key.as_path());
     // The at sign is added at run time.
     let userinfo = format!("http://127.0.0.1:80{}example.invalid/", '\u{40}');
-    let cases: Vec<(&str, Vec<String>)> = vec![
-        ("no arguments", vec![]),
-        ("an unknown argument", plus(&a, &[("--nope", "x")])),
-        ("a missing payload file", with_value(&a, "--payload", p(&missing))),
-        ("a folder as the payload", with_value(&a, "--payload", p(&folder))),
-        ("an https endpoint", with_value(&a, "--endpoint", "https://example.invalid/")),
-        ("a host that starts like the loopback address", with_value(&a, "--endpoint", "http://127.0.0.1.example.invalid/")),
-        ("a user part before another host", with_value(&a, "--endpoint", &userinfo)),
-        ("no port", with_value(&a, "--endpoint", "http://127.0.0.1/decisions")),
-        ("no --payload flag", without(&a, "--payload")),
-        ("no --spend-ledger flag", without(&a, "--spend-ledger")),
-        ("no --surface flag", without(&a, "--surface")),
-        ("a surface that is neither prose nor file", with_value(&a, "--surface", "code")),
-        ("no --out flag", without(&a, "--out")),
-        ("a flag with an empty value", plus(&a, &[("--cap-usd", "")])),
-        ("an --out file in a folder that is missing", with_value(&a, "--out", p(&s.t.0.join("no-out-folder").join("answer.json")))),
+    // Each case: the arguments and a text its one stderr line must hold.
+    let cases: Vec<(&str, Vec<String>, &str)> = vec![
+        ("no arguments", vec![], "are required"),
+        ("an unknown argument", plus(&a, &[("--nope", "x")]), "unknown argument"),
+        ("a missing payload file", with_value(&a, "--payload", p(&missing)), "regular file"),
+        ("a folder as the payload", with_value(&a, "--payload", p(&folder)), "regular file"),
+        ("an https endpoint", with_value(&a, "--endpoint", "https://example.invalid/"), "loopback"),
+        ("a host that starts like the loopback address", with_value(&a, "--endpoint", "http://127.0.0.1.example.invalid/"), "loopback"),
+        ("a user part before another host", with_value(&a, "--endpoint", &userinfo), "loopback"),
+        ("no port", with_value(&a, "--endpoint", "http://127.0.0.1/decisions"), "loopback"),
+        ("port 0", with_value(&a, "--endpoint", "http://127.0.0.1:0/decisions"), "loopback"),
+        ("a port of six digits", with_value(&a, "--endpoint", "http://localhost:100000/decisions"), "loopback"),
+        ("a port of six digits with leading zeros", with_value(&a, "--endpoint", "http://127.0.0.1:000080/decisions"), "loopback"),
+        ("a port too long for the shell's integers", with_value(&a, "--endpoint", "http://127.0.0.1:99999999999999999999999/"), "loopback"),
+        ("no --payload flag", without(&a, "--payload"), "are required"),
+        ("no --spend-ledger flag", without(&a, "--spend-ledger"), "are required"),
+        ("no --surface flag", without(&a, "--surface"), "--surface must be"),
+        ("a surface that is neither prose nor file", with_value(&a, "--surface", "code"), "--surface must be"),
+        ("no --out flag", without(&a, "--out"), "are required"),
+        ("a flag with an empty value", plus(&a, &[("--cap-usd", "")]), "needs a value"),
+        ("an --out file in a folder that is missing", with_value(&a, "--out", p(&s.t.0.join("no-out-folder").join("answer.json"))), "--out must name"),
     ];
-    // An empty payload, then every other case on a good payload: each must refuse for its own reason.
+    // An empty payload, then each other case on a good payload; each also gives its own stderr text.
     fs::write(&s.payload, "").unwrap();
-    assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
+    let line = assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
+    assert!(line.contains("payload empty or over"), "{line}");
     fs::write(&s.payload, CLEAN).unwrap();
-    for (name, args) in &cases {
-        assert_refusal(&s, &srv, name, args, &[], key, 6);
+    for (name, args, text) in &cases {
+        let line = assert_refusal(&s, &srv, name, args, &[], key, 6);
+        assert!(line.contains(text), "{name}: {line}");
     }
     // A payload of 200001 bytes.
     fs::write(&s.payload, format!("{CLEAN}{}", " ".repeat(200001 - CLEAN.len()))).unwrap();
-    assert_refusal(&s, &srv, "a payload of 200001 bytes", &a, &[], key, 6);
+    let line = assert_refusal(&s, &srv, "a payload of 200001 bytes", &a, &[], key, 6);
+    assert!(line.contains("payload empty or over"), "{line}");
 }
 
 #[test]
@@ -954,35 +1091,78 @@ fn no_special_builtin_carries_a_redirection_in_the_program() {
     assert!(hits.is_empty(), "a special builtin with a redirection: {hits:?}");
 }
 
+macro_rules! cases {
+    ($($f:ident),* $(,)?) => { vec![$((stringify!($f), $f as fn())),*] };
+}
+
+/// The tests that start the program: each runs a second time under dash.
+fn dash_cases() -> Vec<(&'static str, fn())> {
+    cases![
+        an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line,
+        an_old_ledger_row_still_counts_and_the_second_run_lands,
+        a_payload_of_exactly_200000_bytes_is_sent,
+        a_non_200_answer_exits_10_prints_the_code_last_and_books_its_row,
+        a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row,
+        a_refused_connection_is_transport_and_leaves_the_ledger_unchanged,
+        the_request_limit_counts_from_the_program_start,
+        a_curl_that_ends_0_without_a_http_code_is_booked_as_transport,
+        a_booking_that_cannot_be_proved_is_exit_11,
+        a_body_with_a_phrase_of_the_list_is_refused_before_any_connection,
+        the_list_flag_is_the_one_list_source_of_the_scan,
+        the_old_list_variable_does_not_reach_the_scan,
+        a_scan_that_cannot_run_refuses_before_any_connection,
+        a_ledger_at_the_call_cap_or_the_usd_cap_refuses_with_the_cap_text,
+        a_ledger_one_call_under_the_cap_and_a_total_equal_to_the_cap_reach_the_server,
+        a_bad_cap_override_is_a_bad_argument,
+        a_ledger_line_that_is_not_one_json_object_refuses_without_the_cap_text,
+        a_ledger_row_without_a_cost_of_0_or_more_refuses_without_the_cap_text,
+        a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text,
+        a_bad_argument_exits_6_before_any_connection,
+        a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12,
+        a_bad_key_file_is_5_and_no_byte_of_it_reaches_stderr,
+        a_key_file_is_read_as_text_and_is_not_run_as_shell,
+        the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200,
+    ]
+}
+
+/// The tests that do not start the program (they read the file, or run it once under its own shebang), and the
+/// two of this section.
+const NOT_IN_DASH: [&str; 6] = [
+    "the_program_is_executable_and_starts_under_its_own_shebang",
+    "the_head_comment_names_the_flags_the_outside_tools_and_the_exit_codes",
+    "the_program_holds_loopback_urls_and_the_default_endpoint_line_only",
+    "no_special_builtin_carries_a_redirection_in_the_program",
+    "the_program_tests_pass_again_when_dash_is_the_shell",
+    "each_test_of_the_file_runs_under_dash_or_is_named_as_not_doing_so",
+];
+
 #[test]
-fn the_whole_file_passes_when_the_program_runs_under_dash() {
+fn each_test_of_the_file_runs_under_dash_or_is_named_as_not_doing_so() {
+    let text = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/jev_send_cli.rs")).unwrap();
+    let in_dash: Vec<&str> = dash_cases().iter().map(|c| c.0).collect();
+    let mut seen = 0;
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line != "#[test]" {
+            continue;
+        }
+        let head = lines.next().unwrap_or_default();
+        let name = head.strip_prefix("fn ").and_then(|r| r.split('(').next()).unwrap_or_default();
+        assert!(in_dash.contains(&name) || NOT_IN_DASH.contains(&name), "{name} is in neither list");
+        seen += 1;
+    }
+    assert_eq!(seen, in_dash.len() + NOT_IN_DASH.len());
+}
+
+#[test]
+fn the_program_tests_pass_again_when_dash_is_the_shell() {
     // dash ends a script when the redirection of a special builtin fails; the program must not rely on the
-    // shell of the machine going on. Each test below runs again with dash as the shell of its thread.
+    // shell of the machine going on. The tests of `dash_cases` run again with dash as the shell of their thread.
     let Some(dash) = dash_path() else {
         eprintln!("dash is not installed: the dash run is skipped");
         return;
     };
-    let cases: Vec<(&str, fn())> = vec![
-        ("an_200_answer", an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line),
-        ("an_old_ledger_row", an_old_ledger_row_still_counts_and_the_second_run_lands),
-        ("a_payload_of_exactly_200000_bytes", a_payload_of_exactly_200000_bytes_is_sent),
-        ("a_non_200_answer", a_non_200_answer_exits_10_prints_the_code_last_and_books_its_row),
-        ("a_late_answer", a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row),
-        ("a_refused_connection", a_refused_connection_is_transport_and_leaves_the_ledger_unchanged),
-        ("a_body_with_a_phrase", a_body_with_a_phrase_of_the_list_is_refused_before_any_connection),
-        ("the_list_flag", the_list_flag_is_the_one_list_source_of_the_scan),
-        ("a_scan_that_cannot_run", a_scan_that_cannot_run_refuses_before_any_connection),
-        ("a_ledger_at_the_cap", a_ledger_at_the_call_cap_or_the_usd_cap_refuses_with_the_cap_text),
-        ("a_ledger_under_the_cap", a_ledger_one_call_under_the_cap_and_a_total_equal_to_the_cap_reach_the_server),
-        ("a_bad_cap_override", a_bad_cap_override_is_a_bad_argument),
-        ("a_ledger_line_not_json", a_ledger_line_that_is_not_one_json_object_refuses_without_the_cap_text),
-        ("a_bad_argument", a_bad_argument_exits_6_before_any_connection),
-        ("a_ledger_in_a_missing_folder", a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12),
-        ("a_bad_key_file", a_bad_key_file_is_5_and_no_byte_of_it_reaches_stderr),
-        ("a_key_file_is_text", a_key_file_is_read_as_text_and_is_not_run_as_shell),
-        ("the_engine_end_to_end", the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200),
-    ];
-    let handles: Vec<(&str, thread::JoinHandle<()>)> = cases
+    let handles: Vec<(&str, thread::JoinHandle<()>)> = dash_cases()
         .into_iter()
         .map(|(name, case)| {
             let shell = dash.clone();

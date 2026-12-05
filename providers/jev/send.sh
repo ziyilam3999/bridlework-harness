@@ -6,7 +6,8 @@
 # Usage, one line per flag:
 #   --payload <file>           the request body: a regular file of 1 to 200000 bytes
 #   --surface <prose|file>     the surface name the engine sends; the scan reads the body as text
-#   --spend-ledger <file>      the jsonl ledger of the booked calls; made when missing
+#   --spend-ledger <file>      the jsonl ledger of the booked calls: a regular file, made when missing, one JSON
+#                              object per line with a cost of 0 or more (else exit 8)
 #   --out <file>               where the answer body is written; its folder must exist
 #   --endpoint <url>           loopback only: http://127.0.0.1:<port>[/...] or http://localhost:<port>[/...]
 #   --privacy-harness <file>   absolute path of the engine binary that runs `privacy scan --text`
@@ -64,7 +65,7 @@ done
 for tool in curl jq date od wc; do
   command -v "$tool" >/dev/null 2>&1 || die 6 "tool $tool is missing on PATH"
 done
-# The cap overrides are checked before any other step: a USD cap above the hard ceiling is refused.
+# The cap overrides are checked before the ledger is read: a USD cap above the hard ceiling is refused.
 jq -e -n --arg usd "$CAP_USD" --arg calls "$CAP_CALLS" --argjson ceiling "$HARD_CEILING_USD" \
   '($usd | test("^[0-9]+(\\.[0-9]+)?$")) and ($calls | test("^[0-9]+$")) and (($calls | tonumber) >= 1) and (($usd | tonumber) <= $ceiling)' \
   >/dev/null 2>&1 || die 6 "--cap-usd must be a number up to $HARD_CEILING_USD and --cap-calls a positive whole number"
@@ -92,19 +93,25 @@ fi
 # ---------------------------------------------------------------- spend cap (8), ledger probe (12)
 
 # No special builtin (`:`, `exec`, `.` ...) carries a redirection below: a failed one ends a dash shell.
-[ -e "$LEDGER" ] || { printf '' >"$LEDGER"; } 2>/dev/null || die 8 "spend ledger cannot be made or written (fail closed)"
-# Each line of the ledger is one JSON object; a row whose cost is not a number counts 0, as in the old program.
+# A ledger that exists must be a regular file (a link to the null device would read empty for good).
+if [ -e "$LEDGER" ]; then
+  [ -f "$LEDGER" ] || die 8 "spend ledger is not a regular file (fail closed)"
+else
+  { printf '' >"$LEDGER"; } 2>/dev/null || die 8 "spend ledger cannot be made or written (fail closed)"
+fi
+# Each line of the ledger is one JSON object with a cost that is a number of 0 or more, a missing cost too: a row
+# that cannot be counted is a refusal, not a 0 (the old program counted a missing cost as 0 and stopped on a string).
 CAP="$(jq -R -r -s --argjson calls "$CAP_CALLS" --argjson usd "$CAP_USD" '
-  def spent: map(if (.cost | type) == "number" then .cost else 0 end) | add // 0;
+  def spent: map(.cost) | add // 0;
   (if . == "" then [] else split("\n") | if .[-1] == "" then .[:-1] else . end | map(try fromjson catch null) end) as $rows
-  | if any($rows[]; type != "object") then "bad-line"
+  | if any($rows[]; type != "object" or (.cost | type) != "number" or .cost < 0) then "bad-line"
     elif ($rows | length) >= $calls then "reached calls=\($rows | length) total_usd=\($rows | spent)"
     elif ($rows | spent) > $usd then "reached calls=\($rows | length) total_usd=\($rows | spent)"
     else "ok" end' "$LEDGER" 2>/dev/null)" || CAP=""
 [ -n "$CAP" ] || die 8 "spend ledger unreadable (fail closed)"
 case "$CAP" in
   ok) ;;
-  bad-line) die 8 "spend ledger holds a line that is not one JSON object (fail closed)" ;;
+  bad-line) die 8 "spend ledger holds a line that is not one JSON object with a cost of 0 or more (fail closed)" ;;
   reached\ *) die 8 "SPEND-CAP $CAP -- refusing before scan and network" ;;
   *) die 8 "spend ledger unreadable (fail closed)" ;;
 esac
@@ -211,7 +218,11 @@ fi
 
 HTTP="${META%% *}"
 SECS="${META#* }"
-case "$HTTP" in ''|*[!0-9]*) HTTP=0 ;; esac
+# curl can end 0 with a code that is not 100 to 599 (000): the request may have left, so it is booked as a transport failure.
+case "$HTTP" in
+  [1-9][0-9][0-9]) ;;
+  *) book 0 "$WORST_CASE_COST" 0; die 9 "curl gave no HTTP code" ;;
+esac
 # Only a JSON number of 0 or more is booked as this call's cost; anything else books the worst case.
 COST="$(jq -r '.usage.cost | if (type == "number") and (. >= 0) then tostring else empty end' "$OUT" 2>/dev/null)" || COST=""
 [ -n "$COST" ] || COST="$WORST_CASE_COST"
