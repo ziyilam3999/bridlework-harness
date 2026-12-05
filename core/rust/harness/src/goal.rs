@@ -1,4 +1,4 @@
-//! `harness goal add | list | show | close | reword | check | mark | unmark` (std only, Unix; `docs/goal.md` is the contract). A goal is
+//! `harness goal add | list | show | close | reword | check | mark | unmark` and `status` (`goal_status.rs`) (std only, Unix; `docs/goal.md` is the contract). A goal is
 //! the parent of tickets with its own finish line, one per focus group (WAITING-232 A): goals that span tickets
 //! had no record and no finish line (WAITING-228), because the ticket schema and the plan index hold no goal or
 //! parent field. This module is the small store of goals, modelled on the owed store (`owed.rs`). The store file
@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers> | goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause>";
+pub const GOAL_USAGE: &str = "usage: harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers> | goal list --store <absolute-file> [--open] | goal show --store <absolute-file> --id <id> | goal close --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --status <met|dropped> (--ref <pointers> | --reason <text>) | goal reword --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --done-when <line> --reason <line> | goal check --store <absolute-file> --id <id> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ> | goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers> | goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause> | goal status --store <absolute-file> --lanes-dir <absolute-dir> --config <file> --tickets-dir <absolute-dir> --done-dir <absolute-dir> --groups <absolute-file> --at <YYYY-MM-DDTHH:MM:SSZ>";
 
 /// At most this many bytes plus one are read; a store over this is a damaged store (exit 2).
 const STORE_CAP: u64 = 4 * 1024 * 1024;
@@ -247,7 +247,7 @@ fn days(t: &str) -> i64 {
 }
 
 /// Seconds since the epoch of a time that passed `at_ok`.
-fn epoch(t: &str) -> i64 {
+pub(crate) fn epoch(t: &str) -> i64 {
     let n = |r: std::ops::Range<usize>| t[r].parse::<i64>().unwrap_or(0);
     days(t) * 86400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19)
 }
@@ -674,8 +674,8 @@ fn append_line(f: &mut fs::File, line: &str) -> Result<(), ()> {
 /// The `--flag value` parser of add, close, reword, show, check, mark and unmark: each listed flag at most
 /// once, one value
 /// (a value that starts with `--` is taken as the value; a first `--testmode` and its word were taken by the
-/// global parser).
-fn take_value_flags(a: &[String], allowed: &[&str]) -> Result<std::collections::HashMap<String, String>, String> {
+/// global parser). `status` (`goal_status.rs`) parses its flags with it too.
+pub(crate) fn take_value_flags(a: &[String], allowed: &[&str]) -> Result<std::collections::HashMap<String, String>, String> {
     let mut m = std::collections::HashMap::new();
     let mut it = a.iter();
     while let Some(arg) = it.next() {
@@ -1297,8 +1297,8 @@ fn check_cmd(rest: &[String], testmode: bool) -> i32 {
     }
 }
 
-/// `harness goal add | list | show | close | reword | check | mark | unmark` (WAITING-228): the entry point,
-/// after the global `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus
+/// `harness goal add | list | show | close | reword | check | mark | unmark` (WAITING-228) and `status`
+/// (A72, `goal_status.rs`): the entry point, after the global `--testmode` was taken. There is no `--ask` and no `--group` flag: the goal is the focus
 /// group, and ask rows name it in the ledger (WAITING-232 A).
 pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
@@ -1314,6 +1314,7 @@ pub fn goal_cmd(a: &[String], testmode: bool) -> i32 {
         "check" => check_cmd(rest, testmode),
         "mark" => mark_cmd(rest, testmode),
         "unmark" => unmark_cmd(rest, testmode),
+        "status" => crate::goal_status::status_cmd(rest, testmode),
         _ => {
             eprintln!("{GOAL_USAGE}");
             2
