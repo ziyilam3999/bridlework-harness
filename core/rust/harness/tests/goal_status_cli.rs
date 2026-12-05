@@ -438,9 +438,10 @@ fn groups(s: &str) -> String {
     format!("GROUPS: {s}")
 }
 
-/// Exit 0 or exit 1: the whole stdout line by line, and an empty stderr.
+/// Exit 0 or exit 1: the whole stdout line by line, and an empty stderr. A wrong exit code is reported with
+/// the stdout, since that is where a RUNNING line stands where IDLE was due (or the other way round).
 fn expect(name: &str, o: &Output, want: i32, lines: &[String]) {
-    assert_eq!(code(o), want, "{name}: unexpected exit code; stderr: {}", err(o));
+    assert_eq!(code(o), want, "{name}: unexpected exit code; stdout: {}stderr: {}", out(o), err(o));
     assert_eq!(err(o), "", "{name}: stderr must be empty");
     assert_eq!(out(o), format!("{}\n", lines.join("\n")), "{name}: stdout differs");
     assert!(lines.last().map(String::as_str).is_some_and(|l| l.starts_with("GROUPS: ")), "{name}: the last line must be the GROUPS line");
@@ -603,6 +604,17 @@ idle_cases!(
         f.ticket("t-done", Some("g-a"));
         f.done_raw("t-done.done", &done_body("t-done", &["finalized_at=999999999999".to_string()]));
     };
+    // The digit count is the count as written, leading zeros included: the rule is 1 to 12 digits, so a value
+    // of 13 digits is no proof even where, read as a number, it names 5 minutes before AT. The record is
+    // planted as proof of g-a, and its file time is stale, so no fallback reads it. The bound of 12 read as
+    // 13 makes this record fresh: RUNNING proof=done age_min=5.
+    c2_done_finalized_13_digits_is_no_proof: |f| {
+        f.ticket("t-done", Some("g-a"));
+        let v = format!("000{}", at_epoch() - 5 * MIN);
+        assert_eq!(v.len(), 13);
+        let p = f.done_raw("t-done.done", &done_body("t-done", &[format!("finalized_at={v}")]));
+        set_time(&p, STALE);
+    };
     // The stamp line ends with a carriage return and a newline: the value is `<digits>\r`, another value.
     c2_done_finalized_with_a_carriage_return_is_no_proof: |f| {
         f.ticket("t-done", Some("g-a"));
@@ -631,6 +643,17 @@ cases!(0;
         f.done_raw("t-done.done", &body);
     } =>
         [running("g-a", "done", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
+
+    // A record of unknown shape counts for no goal, and the state of the goal is left to its other proofs: a
+    // file of the evidence folder 5 minutes old reads RUNNING. Under switch-off P (a record without one
+    // usable finalized_at takes its file time, 1 minute here) the line reads proof=done age_min=1.
+    c2_good_done_of_unknown_shape_leaves_the_goal_to_its_evidence: |f| {
+        f.ticket("t-done", Some("g-a"));
+        let p = f.done_raw("t-done.done", &done_body("t-done", &["finalized_at=12x".to_string()]));
+        set_time(&p, MIN);
+        f.ev_file(0, "new.txt", 5 * MIN);
+    } =>
+        [running("g-a", "evidence", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
 
     // Only the top launch folder is skipped: a folder of that name further down is evidence.
     c2_good_file_in_a_nested_launch_folder_is_evidence: |f| { f.ev_file(0, "sub/launch/note.txt", 5 * MIN); } =>
@@ -726,6 +749,44 @@ fn c2_good_done_record_at_a_far_at() {
         &o,
         0,
         &[running("g-a", "done", 5), GB_PAUSED.to_string(), GC_PAUSED.to_string(), groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")],
+    );
+}
+
+/// A far `--at` is judged by the rules of any other time, and a live lane has no time: g-a's ticket on lane-1
+/// reads RUNNING at the last instant the form can write, when the file written 5 minutes before `AT` is
+/// stale. Read as a case apart, where every goal is IDLE, the lane is lost and this case is red.
+#[test]
+fn c2_good_lane_at_a_far_at() {
+    let fx = Fx::new();
+    fx.ticket("t-a", Some("g-a"));
+    fx.lane(1, "t-a");
+    fx.ev_file(0, "new.txt", 5 * MIN);
+    let mut p = pairs(&fx);
+    set_flag(&mut p, "at", "9999-12-31T23:59:59Z");
+    let o = run_pairs(&p, true);
+    expect(
+        "c2_good_lane_at_a_far_at",
+        &o,
+        0,
+        &[running("g-a", "lane-1", 0), GB_PAUSED.to_string(), GC_PAUSED.to_string(), groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")],
+    );
+}
+
+/// A file time is judged against a far `--at` by the same 30 minutes: a file written 5 minutes before `AT`,
+/// fresh there, is stale in the year 2500 and gives no proof. With the age test gone (switch-off H) the file
+/// counts and this case is red.
+#[test]
+fn c2_evidence_fresh_in_2026_is_stale_at_a_far_at() {
+    let fx = Fx::new();
+    fx.ev_file(0, "new.txt", 5 * MIN);
+    let mut p = pairs(&fx);
+    set_flag(&mut p, "at", &utc(days_from_civil(2500, 1, 1) * 86400));
+    let o = run_pairs(&p, true);
+    expect(
+        "c2_evidence_fresh_in_2026_is_stale_at_a_far_at",
+        &o,
+        1,
+        &[GA_IDLE.to_string(), GB_PAUSED.to_string(), GC_PAUSED.to_string(), GROUPS_IDLE_BC_PAUSED.to_string()],
     );
 }
 

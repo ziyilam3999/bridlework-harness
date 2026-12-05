@@ -6,7 +6,8 @@
 //! prep counts for at most 2 hours in a row. The overlay names each goal's evidence and prep folders (the
 //! groups file); no path of it is in this repo. Exit 0 when no goal is IDLE, 1 when one or more is (every
 //! line is printed and stderr is empty), 2 when an input cannot be trusted: nothing is printed on stdout, so
-//! no broken path can hide behind a RUNNING line. Unknown or stale data reads IDLE, never RUNNING.
+//! no broken path can hide behind a RUNNING line. An unknown or stale proof never makes a goal RUNNING. A
+//! goal is RUNNING only on a fresh proof: with none it reads IDLE, PAUSED or BLOCKED.
 //! No stdout line holds a path or a ticket id.
 
 use crate::goal::{self, Event, Goal, MarkRow};
@@ -209,8 +210,9 @@ fn done_names(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
 /// ending `.done` are read; the stem must follow the id rule, and a name that is not utf-8 fails that rule
 /// and is refused like any other, never skipped; each is a regular file, not a link; its first line must be
 /// `ticket=<stem>`. Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives its time; no
-/// such line, two or more, or another value (a carriage return included) gives no proof (an unknown value
-/// reads IDLE). `Err` is the message after `harness: error: `.
+/// such line, two or more, or another value (a carriage return included) gives no proof: the record counts
+/// for no goal, and the state of the goal is left to its other proofs. `Err` is the message after
+/// `harness: error: `.
 fn read_done(dir: &Path) -> Result<Vec<DoneRec>, String> {
     let mut entries: Vec<OsString> = Vec::new();
     for e in fs::read_dir(dir).map_err(|_| "the done folder is missing or cannot be read".to_string())? {

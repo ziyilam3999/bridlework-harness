@@ -330,7 +330,8 @@ each open goal at `--at`, read from proof, never from a typed note. It retires t
 `a72-group-check`. "Running" is read from proof (a bench in use, a bench job just finished, the group's files
 changing, or a start file), and a line in an "owed" list, a filed ticket that has not started, a WAITING item
 one step needs while others could go on, or a wiki or tracker PR about the group is none. An unknown or stale
-input reads IDLE, never RUNNING.
+proof never makes a goal RUNNING. A goal is RUNNING only on a fresh proof: with none it reads IDLE, PAUSED or
+BLOCKED.
 
 Flags, each exactly once and each required, else exit 2 (`--<flag> is required` in usage order; an unknown
 option is `unknown option`, a flag given twice is `a flag was given twice`):
@@ -342,9 +343,10 @@ option is `unknown option`, a flag given twice is `a flag was given twice`):
 - `--config`: the lanes config, read as every lane verb reads it; its `lanes.count` bounds the lane record
   names. It is the one input that may be a link.
 - `--at`: the time judged, `YYYY-MM-DDTHH:MM:SSZ`. No clock runs: the same inputs at the same `--at` give the
-  same answer. Any real instant of the form is judged, a far one included: nothing is fresh long after it
-  was written, so a far `--at` reads every unpaused, unblocked goal IDLE. Times are held wide enough for
-  that: no `--at` and no `finalized_at` of 12 digits can wrap.
+  same answer. Any real instant of the form is judged, a far one included, and by the same rules as any
+  other: a file time or a `finalized_at` more than 30 minutes before it is stale and gives no proof, while a
+  live lane, or a done record finished 0 to 30 minutes before it, still proves RUNNING. Times are held wide
+  enough for that: no `--at` and no `finalized_at` of 12 digits can wrap.
 
 **The groups file** (`--groups`) is overlay data; no path of it is in this repo. A regular file, not a link
 and not a folder, at most 64 KiB, utf-8, not empty. Blank lines and lines starting `#` are skipped. One block
@@ -418,11 +420,11 @@ row is dated after `--at` is closed and not printed.
 `--at` gives no proof. A gap of exactly 30 minutes joins the run. Exactly 2 hours of prep counts. A block mark
 is open while `--at` is before its `until`; the mark's own limit of 4 hours is the store lint's rule.
 
-**Done records.** Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives the time. No such
-line, two or more, or another value gives no proof; the file's own modification time is never used, so a
-record of unknown shape reads IDLE. Another value is anything but the digits: `finalized_at=12x`, and
-`finalized_at=<digits>` with a carriage return at its end. A time after `--at` gives no proof however many
-digits it has: an 11- or 12-digit value names a far future and reads IDLE, never RUNNING.
+**Done records.** Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives the time. A time
+after `--at` gives no proof, however many digits it has. No such line, two or more, or another value gives no
+proof too: the record counts for no goal, and the state of the goal is left to its other proofs, which can
+still make it RUNNING. The file's own modification time is never used. Another value is anything but the
+digits: `finalized_at=12x`, and `finalized_at=<digits>` with a carriage return at its end.
 
 **The goal match.** A lane or a done record counts only for the open goal its ticket's `goal` key names.
 Launch, evidence and prep count only for the goal whose block names the path. A goal with no block can still
