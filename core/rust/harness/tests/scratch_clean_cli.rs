@@ -683,6 +683,90 @@ fn sc_alt_unreadable_an_alternates_entry_that_cannot_be_read_keeps_every_clone()
     assert!(a.is_dir() && b.is_dir(), "every clone stays");
 }
 
+/// A `--shared` (or `--shared --bare`) clone of `src` made at `dest`, parents created.
+fn borrow(src: &Path, dest: &Path, bare: bool) {
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let mut a = vec!["clone", "-q", "--shared"];
+    if bare {
+        a.push("--bare");
+    }
+    let (sp, dp) = (s(src), s(dest));
+    a.extend([sp.as_str(), dp.as_str()]);
+    g(dest.parent().unwrap(), &a);
+}
+
+/// The borrower still reads its objects (they live in the source's object store).
+fn reads_objects(repo: &Path) {
+    assert_eq!(g(repo, &["cat-file", "-t", "HEAD"]), "commit", "the borrower still reads the commit it borrows");
+}
+
+#[test]
+fn sc_borrowers_a_repo_below_depth_2_keeps_the_clone_whose_objects_it_borrows() {
+    let f = fix();
+    // a `--shared` clone at depth 3: not a candidate, and it borrows the objects of the depth-1 clone `src`
+    let src = f.clean("src");
+    let deep = f.job_tmp.join("q/r/borrow");
+    borrow(&src, &deep, false);
+    // a bare borrower at depth 4
+    let src2 = f.clean("src2");
+    let bare = f.job_tmp.join("u/v/w/bare.git");
+    borrow(&src2, &bare, true);
+    // a borrower nested inside a kept clone `k` (kept `nested-repo`): its source must stay too
+    let src3 = f.clean("src3");
+    let k = f.clean("k");
+    let nested = k.join("vendor/nb");
+    borrow(&src3, &nested, false);
+    // chained: `mid` lies outside the roots and borrows from `src4`; the borrower in the job tmp names only `mid`
+    let src4 = f.clean("src4");
+    let mid = f.t.0.join("outside/mid");
+    borrow(&src4, &mid, false);
+    let chain = f.job_tmp.join("c/d/chain");
+    borrow(&mid, &chain, false);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for rel in ["src", "src2", "src3", "src4"] {
+        item(&o, rel, "keep alternates-source");
+    }
+    item(&o, "k", "keep nested-repo");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 5, 0);
+    assert!(!ok.exists(), "a clone nothing borrows from goes");
+    for repo in [&src, &src2, &src3, &src4, &k] {
+        assert!(repo.join(".git").is_dir(), "every clone a borrower names is still on disk");
+    }
+    for repo in [&deep, &bare, &nested, &chain] {
+        reads_objects(repo);
+    }
+}
+
+#[test]
+fn sc_scan_cap_a_repo_scan_that_reaches_its_cap_keeps_every_clone() {
+    // in-process: no knob reaches the binary. A dry run, so neither a delete nor the thread guard is reached.
+    let f = fix();
+    let b = f.clean("b");
+    let a = f.mk("a", |d| {
+        for i in 0..12 {
+            fs::create_dir_all(d.join(format!("d{i:02}"))).unwrap();
+            fs::write(d.join(format!("d{i:02}/f.txt")), b"x\n").unwrap();
+        }
+        commit(d, "folders");
+    });
+    // the control: with room to look, both clones go
+    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10_000 }, &|_| {});
+    assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
+    item_in(&r.lines, "a", "would-delete");
+    item_in(&r.lines, "b", "would-delete");
+    // the job tmp walk visits two entries, the scan reads fifteen folders: over a cap of ten it is incomplete
+    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000 }, &|_| {});
+    assert_eq!(r.code, 0, "an incomplete scan keeps the clones and the run goes on: {:?}", r.stderr.as_deref());
+    assert!(r.stderr.is_none(), "{:?}", r.stderr);
+    item_in(&r.lines, "a", "keep unreadable");
+    item_in(&r.lines, "b", "keep unreadable");
+    total_in(&r.lines, "dry-run", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir());
+}
+
 #[test]
 fn sc_filter_a_filter_key_in_the_repo_config_keeps_the_clone() {
     let f = fix();
@@ -803,6 +887,66 @@ fn sc_moved_worktree_a_core_worktree_that_points_elsewhere_keeps_the_clone() {
     item(&o, "ok", "deleted");
     total(&o, "apply", 1, 1, 0);
     assert_eq!(fs::read_to_string(cw.join("untracked.txt")).unwrap(), "PRECIOUS\n", "the file in the clone folder is still there");
+    assert!(!ok.exists());
+}
+
+#[test]
+fn sc_moved_worktree_core_worktree_naming_the_clone_itself_is_kept_by_the_config_check_alone() {
+    // `core.worktree` set, and git's top level is still the clone folder: only the config check keeps this clone
+    let f = fix();
+    let cw = f.clean("cw");
+    g(&cw, &["config", "core.worktree", &s(&cw)]);
+    let top = g(&cw, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(Path::new(&top).canonicalize().unwrap(), cw.canonicalize().unwrap(), "the control: git's top level is the clone folder");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "cw", "keep moved-worktree");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert!(cw.join(".git").is_dir() && !ok.exists());
+}
+
+#[test]
+fn sc_moved_worktree_a_top_level_that_is_not_the_clone_folder_is_kept_by_the_top_level_check_alone() {
+    // no `core.worktree` anywhere: the clone's `.git` folder is empty, so git skips it and finds the repo that the
+    // job tmp itself is. Git's top level is the job tmp: only the top level check keeps this clone.
+    let f = fix();
+    git_init(&f.job_tmp);
+    let a = f.job_tmp.join("a");
+    fs::create_dir_all(a.join(".git")).unwrap();
+    fs::write(a.join("precious.txt"), b"PRECIOUS\n").unwrap();
+    let top = g(&a, &["rev-parse", "--show-toplevel"]);
+    assert_eq!(Path::new(&top).canonicalize().unwrap(), f.job_tmp.canonicalize().unwrap(), "the control: git's top level is the job tmp");
+    assert_eq!(gitcmd(&a, &["config", "--get", "core.worktree"]).output().unwrap().status.code(), Some(1), "the control: core.worktree is not set");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep moved-worktree");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert_eq!(fs::read_to_string(a.join("precious.txt")).unwrap(), "PRECIOUS\n");
+    assert!(!ok.exists());
+}
+
+#[test]
+fn sc_remote_glob_a_remote_name_with_a_pattern_character_keeps_the_clone() {
+    let f = fix();
+    // a commit only a leftover tracking ref of a remote that is not configured reaches (unpushed by the plain check),
+    // and a configured remote named `*`: read as a glob, `--remotes=*` would cover that leftover ref
+    let gl = f.clean("gl");
+    commit(&gl, "local only");
+    g(&gl, &["update-ref", "refs/remotes/gone/main", "HEAD"]);
+    g(&gl, &["config", "remote.*.url", URL]);
+    assert!(g(&gl, &["remote"]).lines().any(|l| l == "*"), "the control: git lists the remote named `*`");
+    assert_eq!(g(&gl, &["rev-list", "--all", "--not", "--remotes=origin", "--remotes=*"]), "", "the control: as a glob, the name hides the unpushed commit");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "gl", "keep git-failed");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert_eq!(g(&gl, &["log", "-1", "--format=%s"]), "local only");
     assert!(!ok.exists());
 }
 

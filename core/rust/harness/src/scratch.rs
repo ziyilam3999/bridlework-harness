@@ -2,7 +2,9 @@
 //! scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else.
 //! Dry run unless `--apply`.
 //!
-//! The walks and the checks do not follow a link, and the verb never runs a shell or calls an rm program: a clone is
+//! The walks do not follow a link (the canonicalise steps do, by design: the roots, a local remote's path, an
+//! alternates entry, and the compare of git's `--show-toplevel` with the clone folder), and the verb never runs a
+//! shell or calls an rm program: a clone is
 //! removed through the engine's own no-follow delete (`quarantine::walk_and_delete`, the crate's one delete path),
 //! which enters each folder above the clone by a chdir checked against its no-follow stat and removes the clone with
 //! the standard library's recursive delete (a link inside it is unlinked as the link). The short gap between the
@@ -516,6 +518,12 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
             Err(()) => alt.unreadable = true,
         }
     }
+    // every repo under the job tmp, at any depth, a nested one inside a kept clone included: a borrower below depth 2
+    // is not a candidate, and the clone it borrows from must stay. An incomplete scan keeps every clone.
+    match scan_alternates(&job_tmp, limits.job_tmp_visited) {
+        Ok(list) => alt.sources.extend(list),
+        Err(()) => alt.unreadable = true,
+    }
     let x = Ctx { busy_minutes, now_ms: a.ts_ms, only: a.only.clone(), local_roots, alt, limits, out_dir };
     // ---- one line per candidate, in byte order of the rel path
     let (mut delete, mut kept, mut failed, mut freed) = (0usize, 0usize, 0usize, 0u64);
@@ -785,12 +793,83 @@ fn busy(gitdir: &Path, minutes: u64, now: u64) -> Result<bool, ()> {
     Ok(false)
 }
 
-/// The object stores the candidate's `objects/info/alternates` names, absolute and canonical when they exist (a
-/// relative line is taken from the candidate's `objects` folder, as git takes it). A missing file names none. A file
-/// that exists but cannot be read, is not a regular file or is over the cap is an error: the caller then keeps every
-/// candidate, since any of them could be the source.
+/// The object stores the candidate's `objects/info/alternates` names (see `read_store_alternates`).
 fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
-    let p = c.path.join(".git/objects/info/alternates");
+    read_store_alternates(&c.path.join(".git/objects"))
+}
+
+/// The folders that can hold a repo borrowing from another repo's objects: a work tree's `.git` folder, or a bare
+/// folder (`HEAD` file and `objects` folder).
+fn is_bare_gitdir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file()) && fs::symlink_metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
+}
+
+/// The most object stores one scan follows through chained alternates (git itself stops at depth 5).
+const MAX_STORES: usize = 1000;
+
+/// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
+/// stores those name in turn (chained alternates), absolute and canonical when they exist. The walk is no-follow and
+/// stays on the device of the job tmp; it enters a work tree and a plain folder, never a `.git` or a bare repo (their
+/// `.git/modules` is entered, for the submodule repos). Its cap counts folders read, `job_tmp_visited` of the run's
+/// limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read, a folder on another device, an
+/// alternates file that cannot be read, too many stores): the caller keeps every clone, since a repo the scan did not
+/// see could be a borrower of any of them.
+fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
+    let dev = fs::symlink_metadata(job_tmp).map_err(|_| ())?.dev();
+    let mut folders = 0usize;
+    let mut queue: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![job_tmp.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        folders += 1;
+        if folders > cap {
+            return Err(());
+        }
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if not_found(&e) => continue, // gone since its parent was read
+            Err(_) => return Err(()),
+        };
+        for ent in rd {
+            let ent = ent.map_err(|_| ())?;
+            if !ent.file_type().map_err(|_| ())?.is_dir() {
+                continue; // a file or a link: never entered, never read
+            }
+            let name = ent.file_name();
+            let p = dir.join(&name);
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.dev() != dev => return Err(()),
+                Ok(_) => {}
+                Err(e) if not_found(&e) => continue,
+                Err(_) => return Err(()),
+            }
+            if name.as_bytes() == b".git" || is_bare_gitdir(&p) {
+                queue.extend(read_store_alternates(&p.join("objects"))?);
+                stack.push(p.join("modules")); // a missing one is skipped when it is popped
+            } else {
+                stack.push(p);
+            }
+        }
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    while let Some(store) = queue.pop() {
+        if seen.contains(&store) {
+            continue;
+        }
+        if seen.len() >= MAX_STORES {
+            return Err(());
+        }
+        queue.extend(read_store_alternates(&store)?);
+        seen.push(store);
+    }
+    Ok(seen)
+}
+
+/// The object stores the `info/alternates` file of the object store `objects` names, absolute and canonical when they
+/// exist (a relative line is taken from `objects`, as git takes it). A missing file names none. A file that exists
+/// but cannot be read, is not a regular file or is over the cap is an error: the caller then keeps every candidate,
+/// since any of them could be the source.
+fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
+    let p = objects.join("info/alternates");
     let mut f = match OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&p) {
         Ok(f) => f,
         Err(e) if not_found(&e) => return Ok(Vec::new()),
@@ -809,7 +888,7 @@ fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let raw = Path::new(line);
         let mut norm = PathBuf::new();
-        for part in (if raw.is_absolute() { raw.to_path_buf() } else { c.path.join(".git/objects").join(raw) }).components() {
+        for part in (if raw.is_absolute() { raw.to_path_buf() } else { objects.join(raw) }).components() {
             match part {
                 Component::Prefix(p) => norm.push(p.as_os_str()),
                 Component::RootDir => norm.push("/"),
