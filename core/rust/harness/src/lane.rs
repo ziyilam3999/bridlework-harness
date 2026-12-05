@@ -551,6 +551,15 @@ fn state_locked(dir: &Path, cap: u32) -> Result<(Vec<Record>, Vec<Record>), Stri
     Ok((list_records(dir, cap)?, read_parked(dir)?))
 }
 
+/// For `harness goal status` (`goal_status.rs`): the lanes config `source`, read as the lane verbs read it (`load_config`), then the live
+/// records read under the lanes dir lock, as `list` reads them (`state_locked`), so a claim in flight is never half seen. The record names
+/// are bounded by the config `lanes.count`; a missing dir holds no lane. Parked records are checked (a damaged one is an error) and take no
+/// lane: they are not returned, since a parked ticket is no proof of work. `Err` is the message after `harness: error: `.
+pub(crate) fn live_records_locked(dir: &Path, source: &str) -> Result<Vec<Record>, String> {
+    let cfg = load_config(&std::collections::HashMap::from([("config".to_string(), source.to_string())]))?;
+    Ok(state_locked(dir, name_cap(&cfg))?.0)
+}
+
 /// Take the lowest free lane under `cap` for `rec` (its `lane` field is ignored), as one critical section. Refused when as many tickets are
 /// live as the cap, or when the scope of `rec` overlaps the scope of a live ticket of the same repo (`clash`, checked after the cap: the cap
 /// decides whether the claim may hold a lane at all, and that refusal does not look at the scope). The dir is read under `bound`, the
@@ -903,7 +912,7 @@ fn parse_args(rest: &[String], allowed: &[&str]) -> Result<(Option<String>, std:
 
 /// Does this option value end with `/` or hold a `.` or `..` part (split on `/`)? Such a spelling can resolve through a symbolic link at the
 /// end of the path (`<link>/` and `<link>/.` name the link target), so it is refused before anything is touched.
-fn path_spelling_ok(v: &str) -> bool {
+pub(crate) fn path_spelling_ok(v: &str) -> bool {
     !v.ends_with('/') && !v.split('/').any(|p| p == "." || p == "..")
 }
 
