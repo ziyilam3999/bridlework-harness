@@ -15,9 +15,9 @@ harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --
 - **`--lanes-config`** is the engine config bw runs lanes with (bw.conf `HARNESS_CONFIG`, today `config/harness.example.yaml`), not the private config: only its `lanes.count` is read, as the bound of the lane record names `lane-<n>`. A missing or invalid file refuses `lanes config unreadable`.
 - **`--lanes-dir`** is the lanes dir the lane verbs use (`docs/lanes.md`). It must be an existing real directory: a missing one is the refusal `lanes dir missing`, never read as "no live lane".
 - **`--job-tmp`** is the tmp folder of ONE job. It must resolve, component by component with no-follow stats, to exactly `<jobs_root>/<one name>/tmp`, a real directory. The roots are canonicalised once at start (realpath, so `/var` and `/private/var` are one folder on macOS); after that no component below the canonical jobs root may be a symbolic link. Any other shape (a sibling, a deeper or shallower path, the jobs root itself, a link below the root, `..`, a relative path) is the one refusal `job tmp is not <jobs root>/<id>/tmp`.
-- **`--jobs_root`** comes from the config: an existing real directory, never the filesystem root, never inside a git work tree.
+- **The jobs root** is not a flag: it is the config key `cleanup.jobs_root`, an existing real directory, never the filesystem root, never inside a git work tree.
 - **`--only <name>`** (repeatable) limits the run to the depth-1 entries of those names (a name with `/`, `.` or `..` refuses). A clone named by `--only` skips the busy check: the caller says it is done.
-- **`--apply`** deletes; without it nothing is deleted. `--apply` needs **`--record <abs file>`**, and `--record` goes with `--apply` only. The record is opened for append at run start, after the other refusal checks and before any delete: no-follow and non-blocking, created as a regular file when missing; the open handle must then be a regular file or a character device (`/dev/null`, `/dev/full`). A link at the path, a fifo, a socket, a directory, a block device or any other open failure is the refusal `record cannot be opened` (exit 2, nothing deleted). The record must lie outside the roots. Every line the run prints (item lines and the total line) is appended to the record right after it is printed.
+- **`--apply`** deletes; without it nothing is deleted. `--apply` needs **`--record <abs file>`**, and `--record` goes with `--apply` only. The record is opened for append at run start, after the other refusal checks and before any delete: no-follow and non-blocking, created as a regular file when missing; the open handle must then be a regular file or a character device (`/dev/null`, `/dev/full`). A link at the path, a fifo, a socket, a directory, a block device or any other open failure is the refusal `record cannot be opened` (exit 2, nothing deleted). The record must lie outside the roots. Every line of the run (item lines and the total line) is appended to the record right after its verdict or delete. The run collects its lines and writes them to stdout when it ends (or stops), so the append of a line comes before that line is printed.
 - **`--ts-ms <n>`** is "now" for the busy check (the wall clock when absent).
 
 ## The config keys
@@ -49,13 +49,15 @@ Each candidate gets one verdict. The checks run in this order and the first that
 6. A live ticket names it (next section): `keep live-lane`.
 7. `.git/index`, `.git/HEAD` or `.git/logs/HEAD` changed less than `busy_minutes` before now: `keep busy`. Not checked for a clone named by `--only`.
 8. The repo config, read as git reads it with includes followed (`git config --includes --get-regexp` over the `filter.` keys), defines any `filter.*` key: `keep has-filter`.
-9. `git status --porcelain --untracked-files=all` is non-empty: `keep dirty`.
-10. Ignored files outside build output: `keep ignored-files`. Build output is a `target` folder holding a regular file `CACHEDIR.TAG` with the cargo signature, or a folder named `node_modules`. An untagged `target` is not build output.
-11. A stash is present, found by a ref lookup through git (`git rev-parse --verify --quiet refs/stash`), never by a file stat: `keep stash`.
-12. The clone has no remote: `keep no-remote`.
-13. A remote URL is a local path that does not exist, or whose canonical path lies inside the canonical jobs root, the quarantine dir (when set), the temp folder, `/tmp` or `/private/tmp`: `keep local-remote`. A local path that exists outside them (a primary clone) does not keep the clone. A URL is a local path when it starts with `file:`, or holds no `://` and no `:` before its first `/` (git's rule, so a bare relative name such as `origin.git` counts). Every URL of every remote is judged, its fetch URLs and its push URLs alike (a separate `pushurl` included: a push updates the tracking refs that the pushed check reads, so a commit pushed to a local push target only is pushed for that check); any one that fails keeps the clone.
-14. `git rev-list HEAD --branches --tags --not --remotes` is non-empty: `keep unpushed`. Pushed means reachable from the clone's own remote-tracking refs; nothing is fetched.
-15. Any git call that fails, exits non-zero where zero is the answer, or runs past 60 seconds: `keep git-failed`.
+9. `core.worktree` is set in the repo config, or `git rev-parse --show-toplevel` is not the clone folder: `keep moved-worktree` (every later check would read another folder while the files of this one go with the delete).
+10. `git status --porcelain --untracked-files=all` is non-empty: `keep dirty`.
+11. A tracked file carries an index flag that hides its edits from `status`: `git ls-files -v` shows a lower-case tag (assume-unchanged) or `S` (skip-worktree): `keep hidden-edits`. A sparse checkout is kept by the same check.
+12. Ignored files outside build output: `keep ignored-files`. Build output is a `target` folder holding a regular file `CACHEDIR.TAG` with the cargo signature, or a folder named `node_modules`. An untagged `target` is not build output.
+13. A stash is present, found by a ref lookup through git (`git rev-parse --verify --quiet refs/stash`), never by a file stat: `keep stash`.
+14. The clone has no remote: `keep no-remote`.
+15. A remote URL is a local path that does not exist, or whose canonical path lies inside the canonical jobs root, the quarantine dir (when set), the temp folder, `/tmp` or `/private/tmp`: `keep local-remote`. A local path that exists outside them (a primary clone) does not keep the clone. A URL is a local path when it starts with `file:`, or holds no `://` and no `:` before its first `/` (git's rule, so a bare relative name such as `origin.git` counts). Every URL of every remote is judged, its fetch URLs and its push URLs alike (a separate `pushurl` included: a push updates the tracking refs that the pushed check reads, so a commit pushed to a local push target only is pushed for that check); any one that fails keeps the clone.
+16. `git rev-list --all --not --remotes=<name> ...` (one `--remotes` per configured remote) is non-empty: `keep unpushed`. `--all` takes in HEAD (a detached HEAD included), branches, tags, notes, a custom ref such as `refs/bw/save`, and a leftover tracking ref of a remote that is no longer configured: any commit only they reach is unpushed. Pushed means reachable from the tracking refs of a configured remote (`refs/remotes/<name>/*`); nothing is fetched. A remote name with a pattern character (`*`, `?`, `[`, `\`) is `keep git-failed`.
+17. Any git call that fails, exits non-zero where zero is the answer, or runs past 60 seconds: `keep git-failed`.
 
 `keep unreadable` takes the place of the check it fails in: any file-system read, stat, read_dir, open or canonicalisation in a check that fails other than not-found, a candidate's inner walk that reaches its cap of 100000 entries (the run goes on with the next candidate), and a candidate whose `objects/info/alternates` exists but cannot be read (that keeps the candidate and every other candidate of the run, since any of them could be its source).
 
@@ -87,7 +89,7 @@ total mode=<dry-run|apply> delete=<n> kept=<n> failed=<n> bytes=<n> free_bytes=<
 
 ## The delete
 
-A clone is removed only through the engine's own no-follow delete (`quarantine::walk_and_delete`), reached from the canonical job tmp one component at a time; never a shell, never an rm program. Before each delete the live set, the verdict and the dev/ino chain of the candidate's ancestors are checked again; a change prints `keep live-lane` or `keep changed` and nothing is deleted for that clone.
+A clone is removed only through the engine's own no-follow delete (`quarantine::walk_and_delete`), reached from the canonical job tmp one component at a time, each entered by a chdir checked against its no-follow stat; never a shell, never an rm program. The clone itself is removed with the standard library's recursive delete, which unlinks a link inside it as the link and never enters it. The walks and checks of the verb do not follow a link either. The one gap is the short one every path-based delete has: a folder above the clone swapped for a link after the dev/ino check and before the delete's own chdir. Before each delete the live set, the verdict and the dev/ino chain of the candidate's ancestors are checked again; a change prints `keep live-lane` or `keep changed` and nothing is deleted for that clone.
 
 ## Refusals (exit 2) and stops (exit 3)
 
@@ -95,7 +97,7 @@ A refusal is exit 2, one stderr line `scratch: <phrase>`, nothing on stdout, not
 
 | phrase | when |
 | --- | --- |
-| `--<flag> is required`, `an option is missing its value`, `an option was given twice`, `--apply was given twice`, `unknown option`, `unexpected argument <word>` | the option shape |
+| `--<flag> is required`, `an option is missing its value`, `an option was given twice`, `--apply was given twice`, `unknown option`, `unexpected argument` | the option shape (a stray word is not echoed: it may be a path) |
 | `--apply needs --record (the run appends its lines to that file)`, `--record goes with --apply only` | one without the other |
 | `--only is missing its value`, `--only must name a depth-1 entry of the job tmp (a folder name: no slash, not `.` or `..`)` | `--only` |
 | `--ts-ms must be a non-negative integer`, `--ts-ms is out of range`, `the clock is before the epoch` | the time |
@@ -114,7 +116,7 @@ A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lo
 
 - `0`: the run finished and no delete failed (kept clones are not failures).
 - `2`: a refusal or a record that cannot be opened; nothing deleted, nothing on stdout.
-- `3`: at least one delete failed (later items are still handled and the total line is printed), the run lock is busy, a lane read failed, the job tmp walk cap was hit, or a record append failed.
+- `3`: at least one delete failed (later items are still handled and the total line is printed), the run lock is busy, a lane read failed, the job tmp walk cap was hit, the job tmp itself cannot be read, the single-thread guard refused a delete, or a record append failed.
 
 ## Known limits
 
@@ -126,6 +128,8 @@ A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lo
 - **`--only` skips the busy check.** The caller says the clone is done; `--only` must not name a clone a helper is still writing in.
 - **The claim window.** A lane claimed between the live re-read and the delete is not seen.
 - **Alternates.** `alternates-source` sees only the candidates of the same run. A clone elsewhere that uses `--reference` to a job tmp clone is not seen, so the source can be deleted.
+- **Borrowers and repos below depth 2.** A clone at depth 3 or deeper is not a candidate, so a `--shared` or `--reference` clone there that borrows objects from a depth-1 or depth-2 clone is not seen as a borrower, and the source can be deleted. A repo nested inside a clone that is kept (a `nested-repo`) is not judged on its own: it stays with its clone.
+- **Sparse checkouts** (skip-worktree entries) are kept as `hidden-edits`, and any ref the clone holds that no configured remote tracks (a note, a custom ref) keeps it as `unpushed`: the verb keeps on doubt.
 - **`other-device`** is not exercised by a test arm: it needs a second file system.
 - **A failed delete.** A clone whose delete fails part way may already have lost its `.git` (the order of the recursive delete is not fixed) and is then a plain folder that later runs never touch: it stays until removed by hand, and the `failed` line names it.
 - **A long `--quarantine` run** (the part that follows) holds the run lock for its whole walk, so an `--only` call made meanwhile is `scratch: busy` and its clone waits for the next run.
@@ -134,4 +138,4 @@ A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lo
 
 ## Tests
 
-`core/rust/harness/tests/scratch_clean_cli.rs`: every positive delete is a binary arm. The seam arms (`sc-claim-midrun`, `sc-changed`, `sc-swapped`, `sc-lane-gone`) run in-process through `scratch::clean_with_step_before_each_delete` and assert only what an in-process run can reach: exit 0 or 3, the keep line, and the clone still on disk. The library exposes `scratch::clean(args, limits)` as the one run-level function the CLI calls; an in-process arm passes smaller walk caps. The privacy helper looks for the arm's own scratch root name and for a temp root only where it opens a path, so the fixed words of a refusal (`job tmp is not <jobs root>/<id>/tmp`) are not a leak on a runner whose temp folder is `/tmp`.
+`core/rust/harness/tests/scratch_clean_cli.rs`: every positive delete is a binary arm. Each check that keeps a clone has an arm that goes red when the check is removed (`sc-hidden-edits`, `sc-moved-worktree`, `sc-refs`, `sc-depth2`, `sc-empty-url`, `sc-roots` with a quarantine dir outside every temp root). The seam arms (`sc-claim-midrun`, `sc-changed`, `sc-swapped`, `sc-lane-gone`) run in-process through `scratch::clean_with_step_before_each_delete` and assert only what an in-process run can reach: exit 0 or 3, the keep line, and the clone still on disk. The library exposes `scratch::clean(args, limits)` as the one run-level function the CLI calls; an in-process arm passes smaller walk caps. The privacy helper looks for the arm's own scratch root name and for a temp root only where it opens a path, so the fixed words of a refusal (`job tmp is not <jobs root>/<id>/tmp`) are not a leak on a runner whose temp folder is `/tmp`.

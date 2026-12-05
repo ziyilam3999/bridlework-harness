@@ -758,6 +758,121 @@ fn sc_tag_is_only_a_local_tag_when_no_branch_reaches_it_control() {
     assert!(!a.exists());
 }
 
+// ---- work the status and the branch list do not show (review round 3, B3)
+
+#[test]
+fn sc_hidden_edits_a_changed_file_under_an_index_flag_keeps_the_clone() {
+    let f = fix();
+    // the seed commit holds no file: both clones commit one, then the flag hides the edit from `git status`
+    let hide = |flag: &'static str| {
+        move |d: &Path| {
+            fs::write(d.join("f.txt"), b"v1\n").unwrap();
+            commit(d, "f");
+            g(d, &["update-index", flag, "f.txt"]);
+            fs::write(d.join("f.txt"), b"PRECIOUS\n").unwrap();
+        }
+    };
+    let au = f.mk("au", hide("--assume-unchanged"));
+    let sw = f.mk("sw", hide("--skip-worktree"));
+    assert_eq!(g(&au, &["status", "--porcelain"]), "", "the control: status shows nothing for the assume-unchanged edit");
+    assert_eq!(g(&sw, &["status", "--porcelain"]), "", "the control: status shows nothing for the skip-worktree edit");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "au", "keep hidden-edits");
+    item(&o, "sw", "keep hidden-edits");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert_eq!(fs::read_to_string(au.join("f.txt")).unwrap(), "PRECIOUS\n");
+    assert_eq!(fs::read_to_string(sw.join("f.txt")).unwrap(), "PRECIOUS\n");
+    assert!(!ok.exists());
+}
+
+#[test]
+fn sc_moved_worktree_a_core_worktree_that_points_elsewhere_keeps_the_clone() {
+    let f = fix();
+    let cw = f.clean("cw");
+    let elsewhere = f.t.0.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    g(&cw, &["config", "core.worktree", &s(&elsewhere)]);
+    fs::write(cw.join("untracked.txt"), b"PRECIOUS\n").unwrap();
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "cw", "keep moved-worktree");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert_eq!(fs::read_to_string(cw.join("untracked.txt")).unwrap(), "PRECIOUS\n", "the file in the clone folder is still there");
+    assert!(!ok.exists());
+}
+
+#[test]
+fn sc_refs_a_commit_only_on_another_ref_or_a_stale_tracking_ref_or_a_detached_head_is_unpushed() {
+    let f = fix();
+    // a commit reachable only from a custom ref
+    let cr = f.mk("cr", |d| {
+        commit(d, "saved");
+        g(d, &["update-ref", "refs/bw/save", "HEAD"]);
+        g(d, &["reset", "-q", "--hard", "HEAD~1"]);
+    });
+    assert_eq!(g(&cr, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: no branch, tag or tracking ref is ahead");
+    // a note kept only in the clone
+    let nt = f.clean("nt");
+    g(&nt, &["notes", "add", "-m", "PRECIOUS-NOTE", "HEAD"]);
+    // a commit "pushed" only through a leftover tracking ref of a remote that is no longer configured
+    let st = f.clean("st");
+    commit(&st, "local only");
+    g(&st, &["update-ref", "refs/remotes/gone/main", "HEAD"]);
+    assert_eq!(g(&st, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: every tracking ref counts to the plain check");
+    // a commit only on a detached HEAD
+    let dh = f.clean("dh");
+    g(&dh, &["checkout", "-q", "--detach"]);
+    commit(&dh, "detached work");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for rel in ["cr", "nt", "st", "dh"] {
+        item(&o, rel, "keep unpushed");
+    }
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 4, 0);
+    assert_eq!(g(&cr, &["rev-parse", "--verify", "refs/bw/save"]).len(), 40, "the custom ref is still there");
+    assert!(nt.is_dir() && st.is_dir() && dh.is_dir() && !ok.exists());
+}
+
+#[test]
+fn sc_depth2_only_the_clean_clone_goes_and_its_sibling_and_the_loose_file_stay() {
+    let f = fix();
+    let c2 = f.clean("p/c2");
+    let unp = clone_pushed(&f.bare, &f.job_tmp.join("p/unp"));
+    commit(&unp, "local");
+    fs::write(f.job_tmp.join("p/loose.txt"), b"keep me\n").unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "p/c2", "deleted");
+    item(&o, "p/unp", "keep unpushed");
+    total(&o, "apply", 1, 1, 0);
+    assert!(!c2.exists(), "the clean clone is gone");
+    assert_eq!(g(&unp, &["log", "-1", "--format=%s"]), "local", "the sibling with a local commit is untouched");
+    assert_eq!(fs::read_to_string(f.job_tmp.join("p/loose.txt")).unwrap(), "keep me\n", "the loose file beside it is untouched");
+}
+
+#[test]
+fn sc_empty_url_a_remote_with_a_blank_url_is_judged_and_keeps_the_clone() {
+    let f = fix();
+    let a = f.clean("a");
+    // git prints the remote's name for an empty URL, so the blank line comes from a URL that is only a space
+    g(&a, &["config", "remote.origin.url", " "]);
+    assert_eq!(gitcmd(&a, &["remote", "get-url", "--all", "origin"]).output().unwrap().stdout, b" \n", "the control: git prints a blank line");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    // an empty URL names the folder it is read from (a path inside the jobs root)
+    item(&o, "a", "keep local-remote");
+    item(&o, "ok", "deleted");
+    assert!(a.is_dir() && !ok.exists());
+}
+
 // ---- live lanes, the run lock, threads (criteria 3 and 5)
 
 #[test]
@@ -1293,8 +1408,11 @@ fn sc_pushurl_a_push_url_inside_the_roots_keeps_the_clone_like_a_fetch_url() {
 #[test]
 fn sc_roots_the_quarantine_dir_tmp_and_a_file_url_are_judged_like_the_other_roots() {
     let f = fix();
-    // the quarantine dir set in the config: a remote inside it keeps the clone
-    let q = f.t.0.join("q");
+    // the quarantine dir set in the config: a remote inside it keeps the clone. The folder lies outside every temp
+    // root (under the build's own temp folder, as in sc-local-remote), so the quarantine dir is the only root that can
+    // keep the clone: a temp root around it would keep the clone with the quarantine root dropped (round 3, B2).
+    let q = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hsc-quarantine-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+    let _gone_q = Gone(q.clone());
     fs::create_dir_all(&q).unwrap();
     let in_q = q.join("rem.git");
     bare_clone(&f.bare, &in_q);
@@ -1411,7 +1529,9 @@ fn sc_refuse_each_refusal_is_exit_2_one_line_and_deletes_nothing() {
     bad("--only with a slash", b.clone(), &["--only", "a/b"], "--only must name a depth-1 entry of the job tmp (a folder name: no slash, not `.` or `..`)");
     bad("--only dot", b.clone(), &["--only", "."], "--only must name a depth-1 entry of the job tmp (a folder name: no slash, not `.` or `..`)");
     bad("--only dot-dot", b.clone(), &["--only", ".."], "--only must name a depth-1 entry of the job tmp (a folder name: no slash, not `.` or `..`)");
-    bad("a word where an option belongs", b.clone(), &["stray"], "unexpected argument stray");
+    // the word is not echoed: a path given where an option belongs must not come back on stderr (round 3, B4)
+    bad("a word where an option belongs", b.clone(), &["stray"], "unexpected argument");
+    bad("a path where an option belongs", b.clone(), &["/srv/someone/private/path"], "unexpected argument");
     bad("a relative --lanes-dir", base(&cfg, "lanes", &lcfg, &tmp), &[], "--lanes-dir must be an absolute path with no `.` or `..` component");
     bad("--lanes-dir with dot-dot", base(&cfg, f.lanes.join("../lanes").to_str().unwrap(), &lcfg, &tmp), &[], "--lanes-dir must be an absolute path with no `.` or `..` component");
     bad("a missing --lanes-config file", base(&cfg, &lanes, f.t.0.join("nope.yaml").to_str().unwrap(), &tmp), &[], "lanes config unreadable");

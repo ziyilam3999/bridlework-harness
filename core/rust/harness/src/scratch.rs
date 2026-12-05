@@ -2,8 +2,12 @@
 //! scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else.
 //! Dry run unless `--apply`.
 //!
-//! The verb never follows a link, never runs a shell and never calls an rm program: a clone is removed through the
-//! engine's own no-follow delete (`quarantine::walk_and_delete`, the crate's one delete path). Every git call is a
+//! The walks and the checks do not follow a link, and the verb never runs a shell or calls an rm program: a clone is
+//! removed through the engine's own no-follow delete (`quarantine::walk_and_delete`, the crate's one delete path),
+//! which enters each folder above the clone by a chdir checked against its no-follow stat and removes the clone with
+//! the standard library's recursive delete (a link inside it is unlinked as the link). The short gap between the
+//! dev/ino check and the delete's own steps is the one every path-based delete has (`docs/scratch.md`, known limits).
+//! Every git call is a
 //! child process in a cleared environment, its output in a temp file outside the roots, timed out. No thread is
 //! started: the single-thread guard is called right before each delete and nowhere else. Live tickets are the lane
 //! records plus the parked records, read under the lanes dir lock at start and again before each delete. A run
@@ -133,7 +137,8 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
                 apply = true;
             }
             s if s.starts_with("--") => return Err(usage_err("unknown option")),
-            s => return Err(usage_err(&format!("unexpected argument {s}"))),
+            // the word is not echoed: it may be a path
+            _ => return Err(usage_err("unexpected argument")),
         }
     }
     if apply && record.is_none() {
@@ -568,8 +573,9 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     Ok(Run { code: if failed > 0 { 3 } else { 0 }, lines, stderr: None })
 }
 
-/// One line of the run: printed, and under `--apply` appended to the record right away. Any failed append stops the
-/// run at once: exit 3, earlier deletes stand, later items are not handled.
+/// One line of the run: collected (stdout is written when the run ends, with the lines collected so far if it stops),
+/// and under `--apply` appended to the record right away, so the append comes before anything is printed. Any failed
+/// append stops the run at once: exit 3, earlier deletes stand, later items are not handled.
 fn emit(lines: &mut Vec<String>, record: &mut Option<File>, line: &str) -> Res<()> {
     lines.push(line.to_string());
     if let Some(f) = record {
@@ -1011,11 +1017,37 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
             _ => return (Keep(GIT_FAILED), bytes),
         },
     }
+    // the work tree git judges must be the clone folder: a `core.worktree` that points elsewhere makes every later
+    // check read another folder while the files of this one go with the delete
+    match git(c, x, &["config", "--get", "core.worktree"]) {
+        Err(()) => return (Keep(GIT_FAILED), bytes),
+        Ok(g) => match g.code {
+            Some(0) => return (Keep("moved-worktree"), bytes),
+            Some(1) => {}
+            _ => return (Keep(GIT_FAILED), bytes),
+        },
+    }
+    let Some(top) = run(&["rev-parse", "--show-toplevel"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    let top = PathBuf::from(os(top.out.strip_suffix(b"\n").unwrap_or(&top.out)));
+    match (top.canonicalize(), c.path.canonicalize()) {
+        (Ok(t), Ok(own)) if t == own => {}
+        _ => return (Keep("moved-worktree"), bytes),
+    }
     let Some(dirty) = run(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) else {
         return (Keep(GIT_FAILED), bytes);
     };
     if !dirty.out.is_empty() {
         return (Keep("dirty"), bytes);
+    }
+    // an index flag that hides a changed tracked file from `status`: assume-unchanged (a lower-case tag in
+    // `ls-files -v`) and skip-worktree (`S`)
+    let Some(tags) = run(&["ls-files", "-v", "-z"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    if tags.out.split(|b| *b == 0).any(|rec| rec.first().is_some_and(|t| t.is_ascii_lowercase() || *t == b'S')) {
+        return (Keep("hidden-edits"), bytes);
     }
     let Some(ignored) = run(&["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none"]) else {
         return (Keep(GIT_FAILED), bytes);
@@ -1055,8 +1087,16 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
             }
         }
     }
-    // pushed = reachable from the clone's own remote-tracking refs, no fetch
-    let Some(unpushed) = run(&["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]) else {
+    // pushed = reachable from the remote-tracking refs of the remotes that are configured, no fetch. Every other
+    // ref counts as work: HEAD, branches, tags, notes, a custom ref, and a leftover tracking ref of a remote that
+    // is no longer configured (`--all` names them all; HEAD is part of it)
+    if names.iter().any(|n| n.contains(['*', '?', '[', '\\'])) {
+        return (Keep(GIT_FAILED), bytes); // a pattern character in a remote name: the glob below would not mean that remote
+    }
+    let mut rev: Vec<String> = vec!["rev-list".into(), "--all".into(), "--not".into()];
+    rev.extend(names.iter().map(|n| format!("--remotes={n}")));
+    let rev: Vec<&str> = rev.iter().map(String::as_str).collect();
+    let Some(unpushed) = run(&rev) else {
         return (Keep(GIT_FAILED), bytes);
     };
     if !unpushed.out.is_empty() {
