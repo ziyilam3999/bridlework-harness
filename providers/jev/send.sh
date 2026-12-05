@@ -32,6 +32,7 @@ HARD_CEILING_USD="0.50"
 WORST_CASE_COST="0.0014"
 MAX_PAYLOAD_BYTES=200000
 REQUEST_SECONDS=10
+START_SECONDS="$(date +%s 2>/dev/null)" || START_SECONDS=0
 
 PAYLOAD=""; SURFACE=""; LEDGER=""; OUT=""; ENDPOINT=""; PRIVACY_HARNESS=""; PRIVACY_LIST=""
 
@@ -187,8 +188,13 @@ book() {
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CRC=0
+# The 10 s count from the start of the program: the time its earlier steps took is taken off the request limit (2 s at least).
+NOW_SECONDS="$(date +%s 2>/dev/null)" || NOW_SECONDS="$START_SECONDS"
+LIMIT=$((REQUEST_SECONDS - (NOW_SECONDS - START_SECONDS)))
+[ "$LIMIT" -ge 2 ] || LIMIT=2
+[ "$LIMIT" -le "$REQUEST_SECONDS" ] || LIMIT="$REQUEST_SECONDS"
 # -q first: no curlrc. The key goes to curl on stdin (-H @-), so it is on no command line.
-META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -sS -m "$REQUEST_SECONDS" --noproxy '*' -o "$OUT" \
+META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -sS -m "$LIMIT" --noproxy '*' -o "$OUT" \
   -w '%{http_code} %{time_total}' -X POST -H @- -H 'Content-Type: application/json' \
   --data-binary "@$PAYLOAD" "$ENDPOINT" 2>/dev/null)" || CRC=$?
 if [ "$CRC" -ne 0 ]; then
