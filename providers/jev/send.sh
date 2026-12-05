@@ -91,7 +91,8 @@ fi
 
 # ---------------------------------------------------------------- spend cap (8), ledger probe (12)
 
-[ -e "$LEDGER" ] || : 2>/dev/null >"$LEDGER" || die 8 "spend ledger cannot be made or written (fail closed)"
+# No special builtin (`:`, `exec`, `.` ...) carries a redirection below: a failed one ends a dash shell.
+[ -e "$LEDGER" ] || { printf '' >"$LEDGER"; } 2>/dev/null || die 8 "spend ledger cannot be made or written (fail closed)"
 # Each line of the ledger is one JSON object; a row whose cost is not a number counts 0, as in the old program.
 CAP="$(jq -R -r -s --argjson calls "$CAP_CALLS" --argjson usd "$CAP_USD" '
   def spent: map(if (.cost | type) == "number" then .cost else 0 end) | add // 0;
@@ -108,7 +109,7 @@ case "$CAP" in
   *) die 8 "spend ledger unreadable (fail closed)" ;;
 esac
 # A zero-byte append proves the ledger can take a row, with no byte change.
-{ : >> "$LEDGER"; } 2>/dev/null || die 12 "ledger booking failed -- the spend ledger is not writable (probed before any request, fail closed)"
+{ printf '' >>"$LEDGER"; } 2>/dev/null || die 12 "ledger booking failed -- the spend ledger is not writable (probed before any request, fail closed)"
 
 # ---------------------------------------------------------------- payload (6)
 

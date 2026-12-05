@@ -4,6 +4,7 @@
 #![cfg(unix)]
 mod friction_common;
 use friction_common::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -170,11 +171,31 @@ fn with_value(args: &[String], flag: &str, value: &str) -> Vec<String> {
     out
 }
 
-/// One start of the program under `/bin/sh`, in a cleared environment shaped like the engine's, with the shim
-/// folder first on PATH. A run that does not end within 40 s is killed and fails the test.
+thread_local! {
+    /// The shell that runs the program in this test's thread: `/bin/sh` unless the dash test set another.
+    static INTERP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+fn interp() -> PathBuf {
+    INTERP.with(|i| i.borrow().clone()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+/// Where dash is, found through `/bin/sh`; none when it is not installed.
+fn dash_path() -> Option<PathBuf> {
+    static D: OnceLock<Option<PathBuf>> = OnceLock::new();
+    D.get_or_init(|| {
+        let o = Command::new("/bin/sh").args(["-c", "command -v dash"]).output().unwrap();
+        let at = out(&o).trim().to_string();
+        (o.status.success() && at.starts_with('/')).then(|| PathBuf::from(at))
+    })
+    .clone()
+}
+
+/// One start of the program under the shell of the thread (`/bin/sh`), in a cleared environment shaped like the
+/// engine's, with the shim folder first on PATH. A run that does not end within 40 s is killed and fails the test.
 fn run(s: &S, args: &[String], env: &[(&str, &str)], key: Option<&Path>) -> Run {
     let err_file = s.t.0.join(format!("stderr-{}.txt", SEQ.fetch_add(1, Ordering::SeqCst)));
-    let mut c = Command::new("/bin/sh");
+    let mut c = Command::new(interp());
     c.arg(SEND)
         .args(args)
         .env_clear()
@@ -824,7 +845,7 @@ fn the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200() 
     let srv = Server::start(402, "{\"error\":\"no credits\"}");
     // The wrapper of the operator: it gives the endpoint and the two privacy flags, then the engine's arguments.
     let wrapper = s.t.0.join("wrapper.sh");
-    let text = format!("#!/bin/sh\nexec /bin/sh '{SEND}' --endpoint '{}' --privacy-harness '{BIN}' --privacy-list '{}' \"$@\"\n", srv.url, p(&s.list));
+    let text = format!("#!/bin/sh\nexec '{}' '{SEND}' --endpoint '{}' --privacy-harness '{BIN}' --privacy-list '{}' \"$@\"\n", interp().display(), srv.url, p(&s.list));
     executable(&wrapper, &text);
     // The BM25 lines of the same input with no --jev flag.
     let cfg = s.t.config();
@@ -903,4 +924,74 @@ fn the_program_holds_loopback_urls_and_the_default_endpoint_line_only() {
         assert_eq!(urls, loopback, "{line}");
     }
     assert!(url_lines >= 4, "{url_lines} lines hold a url");
+}
+
+// ---------------------------------------------------------------- 9. dash
+
+/// Words of the shell that end a non-interactive dash when their redirection fails.
+const SPECIAL: [&str; 15] = [":", "exec", ".", "eval", "set", "export", "readonly", "shift", "trap", "unset", "return", "exit", "break", "continue", "times"];
+
+#[test]
+fn no_special_builtin_carries_a_redirection_in_the_program() {
+    let text = fs::read_to_string(SEND).unwrap();
+    let mut hits = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        // One word per command: split where a command can start.
+        let flat = line.replace("||", ";").replace("&&", ";");
+        for seg in flat.split([';', '{', '}', '(', ')', '|']) {
+            let mut words = seg.split_whitespace().skip_while(|w| matches!(*w, "then" | "do" | "else" | "!"));
+            let Some(first) = words.next() else { continue };
+            // A dot that is the left side of a jq comparison is no command.
+            let jq_dot = first == "." && words.next().is_some_and(|w| [">=", "<=", "==", "!="].iter().any(|op| w.starts_with(op)));
+            if SPECIAL.contains(&first) && !jq_dot && seg.contains(['<', '>']) {
+                hits.push(format!("line {}: {}", n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "a special builtin with a redirection: {hits:?}");
+}
+
+#[test]
+fn the_whole_file_passes_when_the_program_runs_under_dash() {
+    // dash ends a script when the redirection of a special builtin fails; the program must not rely on the
+    // shell of the machine going on. Each test below runs again with dash as the shell of its thread.
+    let Some(dash) = dash_path() else {
+        eprintln!("dash is not installed: the dash run is skipped");
+        return;
+    };
+    let cases: Vec<(&str, fn())> = vec![
+        ("an_200_answer", an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line),
+        ("an_old_ledger_row", an_old_ledger_row_still_counts_and_the_second_run_lands),
+        ("a_payload_of_exactly_200000_bytes", a_payload_of_exactly_200000_bytes_is_sent),
+        ("a_non_200_answer", a_non_200_answer_exits_10_prints_the_code_last_and_books_its_row),
+        ("a_late_answer", a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row),
+        ("a_refused_connection", a_refused_connection_is_transport_and_leaves_the_ledger_unchanged),
+        ("a_body_with_a_phrase", a_body_with_a_phrase_of_the_list_is_refused_before_any_connection),
+        ("the_list_flag", the_list_flag_is_the_one_list_source_of_the_scan),
+        ("a_scan_that_cannot_run", a_scan_that_cannot_run_refuses_before_any_connection),
+        ("a_ledger_at_the_cap", a_ledger_at_the_call_cap_or_the_usd_cap_refuses_with_the_cap_text),
+        ("a_ledger_under_the_cap", a_ledger_one_call_under_the_cap_and_a_total_equal_to_the_cap_reach_the_server),
+        ("a_bad_cap_override", a_bad_cap_override_is_a_bad_argument),
+        ("a_ledger_line_not_json", a_ledger_line_that_is_not_one_json_object_refuses_without_the_cap_text),
+        ("a_bad_argument", a_bad_argument_exits_6_before_any_connection),
+        ("a_ledger_in_a_missing_folder", a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12),
+        ("a_bad_key_file", a_bad_key_file_is_5_and_no_byte_of_it_reaches_stderr),
+        ("a_key_file_is_text", a_key_file_is_read_as_text_and_is_not_run_as_shell),
+        ("the_engine_end_to_end", the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200),
+    ];
+    let handles: Vec<(&str, thread::JoinHandle<()>)> = cases
+        .into_iter()
+        .map(|(name, case)| {
+            let shell = dash.clone();
+            (name, thread::spawn(move || {
+                INTERP.with(|i| *i.borrow_mut() = Some(shell));
+                case();
+            }))
+        })
+        .collect();
+    let failed: Vec<&str> = handles.into_iter().filter_map(|(name, h)| h.join().err().map(|_| name)).collect();
+    assert!(failed.is_empty(), "under {}: these failed: {failed:?}", dash.display());
 }
