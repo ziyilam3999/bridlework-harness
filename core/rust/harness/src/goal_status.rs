@@ -13,6 +13,7 @@ use crate::goal::{self, Event, Goal, MarkRow};
 use crate::lane;
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use crate::ticket::Ticket;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -21,17 +22,26 @@ use std::time::UNIX_EPOCH;
 
 /// The flags of the verb, in usage order: each exactly once, each required.
 const FLAGS: [&str; 7] = ["store", "lanes-dir", "config", "tickets-dir", "done-dir", "groups", "at"];
+/// Every time of this file is nanoseconds since the epoch, in this type. An `i64` of nanoseconds ends on
+/// 2262-04-11T23:47:16Z, and two of the times here are written, not read from a clock: a done record may
+/// hold a `finalized_at` of 12 digits and `--at` may name the year 9999. Times 1e9 in an `i64` such a value
+/// wrapped, and in a release build the wrapped time of `20243208573` fell 301 seconds before an `--at` of
+/// 2026-12-05T10:00:00Z, so a record of the far future read RUNNING. Nothing of this file can wrap an
+/// `i128`: the largest product is a 12-digit `finalized_at` times 1e9, 1e21, and the largest file time is
+/// under 2^95, so no sum or difference is near the bound either. A written time that lies after `--at` is
+/// no proof, whatever its size.
+type Nanos = i128;
+const NANOS: Nanos = 1_000_000_000;
 /// A proof is fresh from 0 to 30 minutes before `--at` (exactly 30 minutes counts).
-const FRESH_SECS: i64 = 30 * 60;
+const FRESH: Nanos = 30 * 60 * NANOS;
 /// Prep times with no gap over 30 minutes form one run (a gap of exactly 30 minutes joins the run).
-const PREP_GAP_SECS: i64 = 30 * 60;
+const PREP_GAP: Nanos = 30 * 60 * NANOS;
 /// A run of prep counts while it is at most 2 hours old (exactly 2 hours counts).
-const PREP_RUN_MAX_SECS: i64 = 2 * 60 * 60;
+const PREP_RUN_MAX: Nanos = 2 * 60 * 60 * NANOS;
 /// At most this many bytes of the groups file and of one done record are read.
 const SMALL_CAP: u64 = 64 * 1024;
 /// The folder of the launch records, in the first evidence folder of a goal.
 const LAUNCH_DIR: &str = "launch";
-const NANOS: i64 = 1_000_000_000;
 
 /// A goal id: the token rule of `goal.rs`.
 fn goal_id_ok(s: &str) -> bool {
@@ -49,16 +59,17 @@ fn abs_ok(s: &str) -> bool {
     p.is_absolute() && !p.components().any(|c| c == Component::ParentDir)
 }
 
-/// Seconds since the epoch of `--at`, as nanoseconds.
-fn at_nanos(at: &str) -> i64 {
-    goal::epoch(at) * NANOS
+/// Nanoseconds since the epoch of `--at`. `--at` is any real instant of the form, so the product is taken
+/// in `Nanos`: the first whole second whose nanoseconds do not fit an `i64` is 2262-04-11T23:47:17Z.
+fn at_nanos(at: &str) -> Nanos {
+    Nanos::from(goal::epoch(at)) * NANOS
 }
 
 /// The modification time of a file as nanoseconds since the epoch; `None` when the file system gives none
-/// that fits (a time before the epoch gives no proof).
-fn file_nanos(m: &fs::Metadata) -> Option<i64> {
+/// (a time before the epoch gives no proof).
+fn file_nanos(m: &fs::Metadata) -> Option<Nanos> {
     let d = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    i64::try_from(d.as_nanos()).ok()
+    Nanos::try_from(d.as_nanos()).ok()
 }
 
 fn fail(m: &str) -> i32 {
@@ -178,44 +189,47 @@ fn read_ticket(dir: &Path, id: &str) -> Result<Ticket, String> {
 }
 
 /// One done record: the ticket id (its file stem) and the time its one usable `finalized_at=` line gives,
-/// else `None` (no proof; the file's own time is never used).
+/// in nanoseconds, else `None` (no proof; the file's own time is never used).
 struct DoneRec {
     ticket: String,
-    at: Option<i64>,
+    at: Option<Nanos>,
+}
+
+/// The `.done` names among the entry names of the done folder, in byte order of the name. Each name is
+/// read lossily, as `plan.rs` lists the same folder: a name that is not utf-8 keeps its `.done` end, so
+/// it is judged with the rest by `read_done` and refused, never skipped. Read with `to_str` it was
+/// dropped in silence, and a fresh record of the goal gave neither proof nor refusal.
+fn done_names(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
+    let mut out: Vec<String> = names.into_iter().map(|n| n.to_string_lossy().into_owned()).filter(|n| n.ends_with(".done")).collect();
+    out.sort();
+    out
 }
 
 /// Every `.done` in `dir`, at any age, in byte order of the name, each read whole up to 64 KiB. Only names
-/// ending `.done` are read; the stem must follow the id rule; each is a regular file, not a link; its first
-/// line must be `ticket=<stem>`. Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives
-/// its time; no such line, two or more, or another value gives no proof (an unknown value reads IDLE). `Err`
-/// is the message after `harness: error: `.
+/// ending `.done` are read; the stem must follow the id rule, and a name that is not utf-8 fails that rule
+/// and is refused like any other, never skipped; each is a regular file, not a link; its first line must be
+/// `ticket=<stem>`. Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives its time; no
+/// such line, two or more, or another value (a carriage return included) gives no proof (an unknown value
+/// reads IDLE). `Err` is the message after `harness: error: `.
 fn read_done(dir: &Path) -> Result<Vec<DoneRec>, String> {
-    let mut names: Vec<String> = Vec::new();
+    let mut entries: Vec<OsString> = Vec::new();
     for e in fs::read_dir(dir).map_err(|_| "the done folder is missing or cannot be read".to_string())? {
-        let e = e.map_err(|_| "the done folder is missing or cannot be read".to_string())?;
-        if let Some(n) = e.file_name().to_str() {
-            if n.ends_with(".done") {
-                names.push(n.to_string());
-            }
-        }
+        entries.push(e.map_err(|_| "the done folder is missing or cannot be read".to_string())?.file_name());
     }
-    names.sort();
     let mut out = Vec::new();
-    for name in names {
+    for name in done_names(entries) {
         let stem = name.strip_suffix(".done").unwrap_or("");
         if !name_ok(stem) {
             return Err("a done record file name is outside the id rule".to_string());
         }
-        match fs::symlink_metadata(dir.join(&name)) {
+        let path = dir.join(&name);
+        match fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_file() => {}
             _ => return Err(refusal("done record", stem, "is not a regular file")),
         }
-        let unreadable = || refusal("done record", stem, "cannot be read");
-        let mut bytes = Vec::new();
-        let got = fs::File::open(dir.join(&name)).and_then(|f| f.take(SMALL_CAP + 1).read_to_end(&mut bytes));
-        if got.is_err() {
-            return Err(unreadable());
-        }
+        // Opened without following a link and without blocking, as the ticket files are, so a path swapped
+        // for a link or a fifo between the stat and the open fails the open or the handle check.
+        let bytes = read_small(&path, SMALL_CAP, &refusal("done record", stem, "is not a regular file"), &refusal("done record", stem, "cannot be read"))?;
         if bytes.len() as u64 > SMALL_CAP {
             return Err(format!("done record {stem}: is over 64 KiB"));
         }
@@ -223,10 +237,12 @@ fn read_done(dir: &Path) -> Result<Vec<DoneRec>, String> {
         if first != format!("ticket={stem}").as_bytes() {
             return Err(refusal("done record", stem, "its first line is not ticket=<id>"));
         }
-        let text = String::from_utf8(bytes).map_err(|_| unreadable())?;
-        let stamps: Vec<&str> = text.lines().skip(1).filter_map(|l| l.strip_prefix("finalized_at=")).collect();
+        let text = String::from_utf8(bytes).map_err(|_| refusal("done record", stem, "cannot be read"))?;
+        // Lines are split at `\n` alone, as the first line is above: `str::lines` would also strip a
+        // carriage return, and take `finalized_at=<digits>\r` for a stamp.
+        let stamps: Vec<&str> = text.split('\n').skip(1).filter_map(|l| l.strip_prefix("finalized_at=")).collect();
         let at = match stamps.as_slice() {
-            [v] if (1..=12).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()) => v.parse::<i64>().ok(),
+            [v] if (1..=12).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_digit()) => v.parse::<i64>().ok().map(|s| Nanos::from(s) * NANOS),
             _ => None,
         };
         out.push(DoneRec { ticket: stem.to_string(), at });
@@ -319,7 +335,7 @@ fn parse_groups(text: &str) -> Result<Vec<Block>, String> {
 /// exit 2; a path that is there must be a real folder; a folder that cannot be read is exit 2. With
 /// `skip_launch` the top `launch` folder is not walked (the evidence walk; the launch reader looks at it).
 /// `k` names the kind (`an evidence`, `a prep`). `Err` is the message after `harness: error: `.
-fn folder_times(path: &Path, k: &str, at: i64, skip_launch: bool) -> Result<Option<Vec<i64>>, String> {
+fn folder_times(path: &Path, k: &str, at: Nanos, skip_launch: bool) -> Result<Option<Vec<Nanos>>, String> {
     match fs::symlink_metadata(path) {
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(None),
         Err(_) => return Err(format!("{k} path cannot be inspected")),
@@ -359,7 +375,7 @@ fn folder_times(path: &Path, k: &str, at: i64, skip_launch: bool) -> Result<Opti
 /// the goal's first evidence folder (a `.start` that is a link is skipped; the time line inside is not
 /// read). A folder that is not there gives no proof; a link or not a folder is exit 2; one that cannot be
 /// read is exit 2. The caller has already found the first evidence path to be a readable real folder.
-fn launch_times(first: &Path, at: i64) -> Result<Vec<i64>, String> {
+fn launch_times(first: &Path, at: Nanos) -> Result<Vec<Nanos>, String> {
     let cannot_be_read = "a launch folder cannot be read".to_string();
     let dir = first.join(LAUNCH_DIR);
     match fs::symlink_metadata(&dir) {
@@ -385,33 +401,33 @@ fn launch_times(first: &Path, at: i64) -> Result<Vec<i64>, String> {
 }
 
 /// Is the file time `t` at or before `--at`? A time after `--at` gives no proof.
-fn before_at(at: i64, t: i64) -> bool {
+fn before_at(at: Nanos, t: Nanos) -> bool {
     t <= at
 }
 
 /// Is the time `t` 0 to 30 minutes before `--at` (exactly 30 minutes counts)? The one age test of every
 /// proof: done, launch, evidence and prep.
-fn is_fresh(at: i64, t: i64) -> bool {
-    before_at(at, t) && at - t <= FRESH_SECS * NANOS
+fn is_fresh(at: Nanos, t: Nanos) -> bool {
+    before_at(at, t) && at - t <= FRESH
 }
 
 /// The newest time of `times` that is fresh.
-fn fresh(at: i64, times: &[i64]) -> Option<i64> {
+fn fresh(at: Nanos, times: &[Nanos]) -> Option<Nanos> {
     times.iter().copied().filter(|t| is_fresh(at, *t)).max()
 }
 
 /// The newest time of the prep run that reaches `--at`: times with no gap over 30 minutes form one run, its
 /// newest time must be fresh, and `--at` minus the start of the run must be at most 2 hours.
-fn prep_run(at: i64, times: &[i64]) -> Option<i64> {
+fn prep_run(at: Nanos, times: &[Nanos]) -> Option<Nanos> {
     let mut ts = times.to_vec();
     ts.sort_unstable();
     ts.dedup();
     let newest = fresh(at, &ts)?;
     let mut i = ts.iter().rposition(|t| *t == newest)?;
-    while i > 0 && ts[i] - ts[i - 1] <= PREP_GAP_SECS * NANOS {
+    while i > 0 && ts[i] - ts[i - 1] <= PREP_GAP {
         i -= 1;
     }
-    (at - ts[i] <= PREP_RUN_MAX_SECS * NANOS).then_some(newest)
+    (at - ts[i] <= PREP_RUN_MAX).then_some(newest)
 }
 
 // ---------------------------------------------------------------- the state of one goal
@@ -482,7 +498,7 @@ fn verdict(
     g: &Goal,
     f: &Flags,
     lanes: &[LaneGoal],
-    done: &[(String, i64)],
+    done: &[(String, Nanos)],
     block: Option<&Block>,
 ) -> Result<Verdict, String> {
     let at = at_nanos(&f.at);
@@ -505,7 +521,7 @@ fn verdict(
         }
     }
     let (paused, mark) = marks_at(g, &f.at);
-    let running = |proof: &str, t: i64| Verdict {
+    let running = |proof: &str, t: Nanos| Verdict {
         state: State::Running,
         line: format!("goal id={} state=RUNNING proof={proof} age_min={}", g.id, (at - t) / (60 * NANOS)),
     };
@@ -514,8 +530,8 @@ fn verdict(
     // walk, a run of prep. A lane and a done record count for the open goal their ticket's `goal` key
     // names; launch, evidence and prep count for the goal whose block names the path.
     let by_lane = lanes.iter().find(|l| l.goal == g.id).map(|l| running(&format!("lane-{}", l.lane), at));
-    let by_done = done.iter().filter(|(id, _)| id == &g.id).map(|(_, t)| *t).max().map(|t| running("done", t * NANOS));
-    let by_time = |times: &[i64], proof: &str| fresh(at, times).map(|t| running(proof, t));
+    let by_done = done.iter().filter(|(id, _)| id == &g.id).map(|(_, t)| *t).max().map(|t| running("done", t));
+    let by_time = |times: &[Nanos], proof: &str| fresh(at, times).map(|t| running(proof, t));
     let by_launch = by_time(&launch, "launch");
     let by_evidence = by_time(&evidence, "evidence");
     let by_prep = prep_run(at, &prep).map(|t| running("prep", t));
@@ -578,11 +594,10 @@ fn status(f: &Flags, testmode: bool) -> Result<(Vec<String>, bool), String> {
     // decides anything. A done ticket with no goal key, or with a closed or unknown one, counts for none
     // and prints nothing.
     let at = at_nanos(&f.at);
-    let mut done: Vec<(String, i64)> = Vec::new();
+    let mut done: Vec<(String, Nanos)> = Vec::new();
     for d in read_done(&f.done_dir)? {
         // A record is fresh while its time is 0 to 30 minutes before `--at` (one without a usable time is never fresh).
-        let fresh_rec = d.at.filter(|t| is_fresh(at, *t * NANOS));
-        if let Some(t) = fresh_rec {
+        if let Some(t) = d.at.filter(|t| is_fresh(at, *t)) {
             if let Some(g) = read_ticket(&f.tickets_dir, &d.ticket)?.goal {
                 done.push((g, t));
             }
@@ -629,5 +644,25 @@ pub fn status_cmd(rest: &[String], testmode: bool) -> i32 {
             i32::from(idle)
         }
         Err(m) => fail(&m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    /// A `.done` name that is not utf-8 is listed, so `read_done` refuses it: read lossily its stem holds
+    /// U+FFFD, which is outside the id rule. No verb can show this where the file system refuses such a
+    /// name (APFS answers EILSEQ, and the process test of `tests/goal_status_cli.rs` skips there), so the
+    /// listing is called alone on raw bytes. With the names read through `to_str`, as the first build did,
+    /// the name is dropped in silence and this test is red.
+    #[test]
+    fn a_done_name_that_is_not_utf8_is_listed_and_fails_the_id_rule() {
+        let names = done_names([OsString::from_vec(b"t-\xff.done".to_vec()), OsString::from("t-ok.done"), OsString::from("t-ok.done.part"), OsString::from("note.txt")]);
+        // the `.done` names alone, in byte order (U+FFFD sorts above every ASCII letter)
+        assert_eq!(names, ["t-ok.done", "t-\u{FFFD}.done"]);
+        let refused: Vec<String> = names.iter().filter_map(|n| n.strip_suffix(".done")).filter(|s| !name_ok(s)).map(str::to_string).collect();
+        assert_eq!(refused, ["t-\u{FFFD}"]);
     }
 }

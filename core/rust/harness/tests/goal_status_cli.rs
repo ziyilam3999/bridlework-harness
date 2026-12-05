@@ -7,7 +7,9 @@
 //! stdout and one exact stderr line. Rows and the deny word are synthetic; the privacy list is injected on
 //! the child only, and no test reads a deny-list variable or path.
 #![cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -591,6 +593,31 @@ idle_cases!(
         let outside = f.touch(&f.root.join("outside.txt"), MIN);
         symlink(&outside, f.ev[0].join("link.txt")).unwrap();
     };
+    // A written time is judged like a file time, whatever its size: 20243208573 is a day of 2611, and 999999999999
+    // one of 33658. In i64 nanoseconds the first wrapped to 301 seconds before AT and read RUNNING age_min=5.
+    c2_done_finalized_11_digits_after_at_is_no_proof: |f| {
+        f.ticket("t-done", Some("g-a"));
+        f.done_raw("t-done.done", &done_body("t-done", &["finalized_at=20243208573".to_string()]));
+    };
+    c2_done_finalized_12_digits_is_no_proof: |f| {
+        f.ticket("t-done", Some("g-a"));
+        f.done_raw("t-done.done", &done_body("t-done", &["finalized_at=999999999999".to_string()]));
+    };
+    // The stamp line ends with a carriage return and a newline: the value is `<digits>\r`, another value.
+    c2_done_finalized_with_a_carriage_return_is_no_proof: |f| {
+        f.ticket("t-done", Some("g-a"));
+        f.done_raw("t-done.done", &format!("ticket=t-done\nrepo=r\n{}\r\n", stamp(5 * MIN)));
+    };
+    // The launch folder counts in the first evidence path of a goal only.
+    c2_launch_record_in_a_second_evidence_path_is_no_proof: |f| {
+        let second = f.root.join("ev-a2");
+        f.touch(&second.join("launch/h1.start"), MIN);
+        let mut l = f.default_groups();
+        l.insert(2, format!("evidence={}", second.display()));
+        f.set_groups_lines(&l);
+    };
+    // The top launch folder is left to the launch reader, which counts `*.start` records alone.
+    c2_top_launch_file_that_is_not_a_start_record_is_no_evidence: |f| { f.ev_file(0, "launch/note.txt", MIN); };
 );
 
 cases!(0;
@@ -605,12 +632,9 @@ cases!(0;
     } =>
         [running("g-a", "done", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
 
-    c2_good_prep_gap_of_exactly_30_min_inside_a_1_h_run: |f| {
-        for i in [60, 50, 40, 30, 0] {
-            f.prep_file(0, &format!("p{i}.txt"), i * MIN);
-        }
-    } =>
-        [running("g-a", "prep", 0), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
+    // Only the top launch folder is skipped: a folder of that name further down is evidence.
+    c2_good_file_in_a_nested_launch_folder_is_evidence: |f| { f.ev_file(0, "sub/launch/note.txt", 5 * MIN); } =>
+        [running("g-a", "evidence", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
 
     c2_good_prep_gap_of_31_min_breaks_a_long_run: |f| {
         for m in (40..=170).step_by(10) {
@@ -631,6 +655,79 @@ cases!(1;
     } =>
         [GA_IDLE, GB_PAUSED, GC_PAUSED, GROUPS_IDLE_BC_PAUSED];
 );
+
+/// Prep with one gap of exactly 30 minutes inside a run of 1 hour reads RUNNING. A join can only make a run
+/// longer, and only the 2-hour limit can see the length, so that first run alone cannot tell the join from a
+/// break (it reads the same either way). The second run adds a part 70 to 130 minutes old: the whole is one
+/// run of 130 minutes when the gap joins, and the goal reads IDLE. With the gap test of `prep_run` read as
+/// a strict `<` the gap breaks, the newest part alone is a run of 1 minute and the second run is red.
+#[test]
+fn c2_good_prep_gap_of_exactly_30_min_inside_a_1_h_run() {
+    let fx = Fx::new();
+    for m in [60, 50, 40, 30, 0] {
+        fx.prep_file(0, &format!("p{m}.txt"), m * MIN);
+    }
+    let o = run(&fx);
+    expect(
+        "c2_good_prep_gap_of_exactly_30_min_inside_a_1_h_run",
+        &o,
+        0,
+        &[running("g-a", "prep", 0), GB_PAUSED.to_string(), GC_PAUSED.to_string(), groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")],
+    );
+    for m in [130, 120, 110, 100, 90, 80, 70] {
+        fx.prep_file(0, &format!("q{m}.txt"), m * MIN);
+    }
+    let o = run(&fx);
+    expect(
+        "c2_good_prep_gap_of_exactly_30_min_inside_a_1_h_run, the same gap joined to an older part",
+        &o,
+        1,
+        &[GA_IDLE.to_string(), GB_PAUSED.to_string(), GC_PAUSED.to_string(), GROUPS_IDLE_BC_PAUSED.to_string()],
+    );
+}
+
+// ---------------------------------------------------------------- 2. a far --at
+
+/// The idle lines at a far `--at`: nothing written in 2026 is fresh then, and g-b and g-c stay paused.
+fn far_idle(name: &str, at: &str) {
+    let fx = Fx::new();
+    let mut p = pairs(&fx);
+    set_flag(&mut p, "at", at);
+    let o = run_pairs(&p, true);
+    expect(name, &o, 1, &[GA_IDLE.to_string(), GB_PAUSED.to_string(), GC_PAUSED.to_string(), GROUPS_IDLE_BC_PAUSED.to_string()]);
+}
+
+/// `--at` is judged at any real instant of the form. The first whole second whose nanoseconds do not fit an
+/// `i64` is 2262-04-11T23:47:17Z: there the `i64` multiply of the first build overflowed (exit 101 in a
+/// debug build; a wrapped time in a release build).
+#[test]
+fn c2_at_at_the_first_second_beyond_i64_nanoseconds_is_judged() {
+    far_idle("c2_at_at_the_first_second_beyond_i64_nanoseconds_is_judged", &utc(i64::MAX / 1_000_000_000 + 1));
+}
+
+/// The last instant the form can write.
+#[test]
+fn c2_at_in_year_9999_is_judged() {
+    far_idle("c2_at_in_year_9999_is_judged", "9999-12-31T23:59:59Z");
+}
+
+/// A far `--at` is judged, not refused: a done record finished 5 minutes before 2500-01-01 reads RUNNING.
+#[test]
+fn c2_good_done_record_at_a_far_at() {
+    let fx = Fx::new();
+    fx.ticket("t-done", Some("g-a"));
+    let at = days_from_civil(2500, 1, 1) * 86400;
+    fx.done_raw("t-done.done", &done_body("t-done", &[format!("finalized_at={}", at - 5 * MIN)]));
+    let mut p = pairs(&fx);
+    set_flag(&mut p, "at", &utc(at));
+    let o = run_pairs(&p, true);
+    expect(
+        "c2_good_done_record_at_a_far_at",
+        &o,
+        0,
+        &[running("g-a", "done", 5), GB_PAUSED.to_string(), GC_PAUSED.to_string(), groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")],
+    );
+}
 
 // ---------------------------------------------------------------- 3. fail closed
 
@@ -748,6 +845,18 @@ fail_cases!(
     c3_old_done_first_line_names_another_ticket: |f, _| {
         f.done_raw("x.done", &done_body("y", &[stamp(2 * 24 * 60 * MIN)]));
     } => "done record x: its first line is not ticket=<id>";
+    // The first line is compared byte for byte: a carriage return is not part of `ticket=<id>`.
+    c3_done_first_line_with_a_carriage_return: |f, _| {
+        f.done_raw("t-done.done", &format!("ticket=t-done\r\nrepo=r\n{}\n", stamp(5 * MIN)));
+    } => "done record t-done: its first line is not ticket=<id>";
+    // A record that is not utf-8 is not read lossily: a fresh one would count, so it is exit 2 instead.
+    c3_done_record_not_utf8: |f, _| {
+        f.ticket("t-done", Some("g-a"));
+        let mut body = done_body("t-done", &[]).into_bytes();
+        body.extend_from_slice(b"note=\xff\n");
+        body.extend_from_slice(format!("{}\n", stamp(5 * MIN)).as_bytes());
+        fs::write(f.done.join("t-done.done"), &body).unwrap();
+    } => "done record t-done: cannot be read";
 
     c3_groups_file_missing: |f, _| { fs::remove_file(&f.groups).unwrap(); } => "the groups file is missing or cannot be read";
     c3_groups_file_mode_000: |f, _| f.lock(&f.groups.clone()) => "the groups file is missing or cannot be read";
@@ -779,6 +888,19 @@ fail_cases!(
         l[1] = "evidence=ev-a".to_string();
         f.set_groups_lines(&l);
     } => "the groups file has a bad line at line 2";
+    // Absolute, and refused all the same: a `..` part can resolve through a link.
+    c3_groups_path_with_a_dot_dot_part_at_line_2: |f, _| {
+        let mut l = f.default_groups();
+        l[1] = format!("evidence={}/../ev-0", f.root.display());
+        f.set_groups_lines(&l);
+    } => "the groups file has a bad line at line 2";
+    // A `goal` line holds a goal id and nothing else: an id outside the rule is a bad line, not a block for
+    // a goal that is not in the store.
+    c3_groups_goal_id_outside_the_rule_at_line_1: |f, _| {
+        let mut l = vec!["goal G-A".to_string(), format!("evidence={}", f.root.join("ev-cap").display())];
+        l.extend(f.default_groups());
+        f.set_groups_lines(&l);
+    } => "the groups file has a bad line at line 1";
     c3_groups_prep_path_named_again_at_line_6: |f, _| {
         let mut l = f.default_groups();
         l[5] = l[2].clone();
@@ -854,6 +976,28 @@ fn c3_no_privacy_list() {
     let fx = Fx::new();
     let o = run_pairs(&pairs(&fx), false);
     expect_fail("c3_no_privacy_list", &o, "no privacy list configured: an unscanned store is never read");
+}
+
+/// A `.done` whose name is not utf-8 is refused, never skipped (`plan check` refuses the same name in the
+/// same folder). It is planted as fresh proof of g-a, so a reader that skips the name prints IDLE and exits 1
+/// instead. A file system that refuses such a name (APFS: EILSEQ) cannot plant it: the case is skipped
+/// there, by name, and runs on ext4, the Linux CI; the listing of the name on raw bytes is pinned in
+/// `goal_status.rs` (`a_done_name_that_is_not_utf8_is_listed_and_fails_the_id_rule`), which runs everywhere.
+#[test]
+fn c3_done_name_not_utf8_is_refused_not_skipped() {
+    let fx = Fx::new();
+    fx.ticket("t-done", Some("g-a"));
+    let name = OsString::from_vec(b"t-\xff.done".to_vec());
+    match fs::write(fx.done.join(&name), done_body("t-done", &[stamp(5 * MIN)])) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(92) => {
+            eprintln!("skipped: c3_done_name_not_utf8_is_refused_not_skipped, this file system refuses a name that is not utf-8 (EILSEQ)");
+            return;
+        }
+        Err(e) => panic!("fixture: {e}"),
+    }
+    let o = run(&fx);
+    expect_fail("c3_done_name_not_utf8_is_refused_not_skipped", &o, "a done record file name is outside the id rule");
 }
 
 cases!(1;
@@ -1020,6 +1164,18 @@ cases!(0;
             groups("g-a=RUNNING g-b=RUNNING g-c=RUNNING g-d=RUNNING")
         ];
 );
+
+/// A store with no open goal: no goal is IDLE, so exit 0, and the `GROUPS:` line stands alone.
+#[test]
+fn c4_no_open_goal_prints_the_groups_line_alone() {
+    let fx = Fx::new();
+    fx.set_store(&with_closed_x(Vec::new()));
+    fx.set_groups("# no open goal\n");
+    let o = run(&fx);
+    assert_eq!(code(&o), 0, "stderr: {}", err(&o));
+    assert_eq!(err(&o), "");
+    assert_eq!(out(&o), "GROUPS:\n");
+}
 
 // ---------------------------------------------------------------- 6. usage
 

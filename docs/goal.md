@@ -93,7 +93,8 @@ exit 2.
 
 ## The verbs
 
-Exit codes for the whole family: **0** ok; **1** a refused input; **2** usage, setup or a damaged store.
+Exit codes for the whole family: **0** ok; **1** a refused input (for `status`: one or more open goals are
+IDLE); **2** usage, setup or a damaged store.
 
 ```
 harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers>
@@ -341,7 +342,9 @@ option is `unknown option`, a flag given twice is `a flag was given twice`):
 - `--config`: the lanes config, read as every lane verb reads it; its `lanes.count` bounds the lane record
   names. It is the one input that may be a link.
 - `--at`: the time judged, `YYYY-MM-DDTHH:MM:SSZ`. No clock runs: the same inputs at the same `--at` give the
-  same answer.
+  same answer. Any real instant of the form is judged, a far one included: nothing is fresh long after it
+  was written, so a far `--at` reads every unpaused, unblocked goal IDLE. Times are held wide enough for
+  that: no `--at` and no `finalized_at` of 12 digits can wrap.
 
 **The groups file** (`--groups`) is overlay data; no path of it is in this repo. A regular file, not a link
 and not a folder, at most 64 KiB, utf-8, not empty. Blank lines and lines starting `#` are skipped. One block
@@ -363,7 +366,8 @@ exit 2 `the groups file names a goal not in the store at line <n>`; a block for 
 
 **The launch record home.** The `launch` folder in a goal's first evidence path holds one record per launch,
 `launch/<helper-name>.start`, holding one UTC time line. The verb does not read that line: the modification
-time of the record is its time.
+time of the record is its time. Only the first evidence path is read for launch records: the `launch` folder
+of a later evidence path of the same goal is not looked at.
 
 **What is read, and when.** Every run checks every input, whatever the state of a goal: a paused, blocked or
 already RUNNING goal whose evidence, prep or launch path is broken is exit 2 at once, so a bad path is never
@@ -377,12 +381,16 @@ hidden until the goal needs it.
   30 minutes before `--at`, since only then does its `goal` key decide anything; a regular file, not a link,
   its `id` equal to its file name. The missing ticket file of an older record is not read and is not exit 2.
 - Every `.done` in `--done-dir`, at any age (its age is the `finalized_at=` line inside it, so it must be read
-  to be judged). Only names ending `.done` are read; the stem follows the id rule; each is a regular file,
-  not a link, read whole up to 64 KiB; its first line must be `ticket=<stem>`, else exit 2.
+  to be judged). Only names ending `.done` are read; the stem follows the id rule, else exit 2
+  `a done record file name is outside the id rule`, a name that is not utf-8 included (it is refused as `plan
+  check` refuses it, never skipped); each is a regular file, not a link, read whole up to 64 KiB; its first
+  line must be `ticket=<stem>`, else exit 2. A record that is not utf-8 is exit 2 too.
 - Evidence and prep paths: stat'ed without following a link. A path that is not there gives no proof. A path
   that is there must be a real folder (a link or a regular file at the top path is exit 2); a folder that
   cannot be read is exit 2. Each folder is walked: regular files only, a link is skipped and never followed.
-  The evidence walk skips the top `launch` folder of each evidence path; the prep walk skips nothing.
+  The evidence walk skips the top `launch` folder of each evidence path, and only that one (a folder named
+  `launch` further down is walked); the prep walk skips nothing. A file of the top `launch` folder that is
+  not a `*.start` record is no proof at all: the launch reader counts `*.start` records alone.
 
 **The state of one goal.** The first that holds:
 
@@ -410,9 +418,11 @@ row is dated after `--at` is closed and not printed.
 `--at` gives no proof. A gap of exactly 30 minutes joins the run. Exactly 2 hours of prep counts. A block mark
 is open while `--at` is before its `until`; the mark's own limit of 4 hours is the store lint's rule.
 
-**Done records.** Exactly one `finalized_at=` line whose value is 1 to 12 digits gives the time. No such
+**Done records.** Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives the time. No such
 line, two or more, or another value gives no proof; the file's own modification time is never used, so a
-record of unknown shape reads IDLE.
+record of unknown shape reads IDLE. Another value is anything but the digits: `finalized_at=12x`, and
+`finalized_at=<digits>` with a carriage return at its end. A time after `--at` gives no proof however many
+digits it has: an 11- or 12-digit value names a far future and reads IDLE, never RUNNING.
 
 **The goal match.** A lane or a done record counts only for the open goal its ticket's `goal` key names.
 Launch, evidence and prep count only for the goal whose block names the path. A goal with no block can still
@@ -439,7 +449,8 @@ store lint scanned. A done ticket with no key, or with a closed or unknown one, 
 nothing. No stdout line holds a path or a ticket id.
 
 The `GROUPS:` keys are goal ids (`bw-harness-running`), not group names, in the same order as the goal lines.
-The cap on active goals is not checked here: a store that holds 4 active goals prints all of them.
+The cap on active goals is not checked here: a store that holds 4 active goals prints all of them. A store
+with no open goal prints the `GROUPS:` line alone and exits 0: no goal is IDLE.
 
 **Exit codes.** Exit 0 when no open goal is IDLE. Exit 1 when one or more is: on exit 1 prints all lines on
 stdout and stderr is empty, the one stated exception to the family rule above, so the `GROUPS:` line of a
