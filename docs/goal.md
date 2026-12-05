@@ -93,7 +93,8 @@ exit 2.
 
 ## The verbs
 
-Exit codes for the whole family: **0** ok; **1** a refused input; **2** usage, setup or a damaged store.
+Exit codes for the whole family: **0** ok; **1** a refused input (for `status`: one or more open goals are
+IDLE); **2** usage, setup or a damaged store.
 
 ```
 harness goal add --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --title <text> --done-when <line> --source <pointers>
@@ -105,15 +106,18 @@ harness goal check --store <absolute-file> --id <id>
 harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind block --waiting <WAITING-n> --until <YYYY-MM-DDTHH:MM:SSZ>
 harness goal mark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind pause --ref <pointers>
 harness goal unmark --store <absolute-file> --id <id> --at <YYYY-MM-DDTHH:MM:SSZ> --by <tag> --kind <block|pause>
+harness goal status --store <absolute-file> --lanes-dir <absolute-dir> --config <file> --tickets-dir <absolute-dir> --done-dir <absolute-dir> --groups <absolute-file> --at <YYYY-MM-DDTHH:MM:SSZ>
 ```
 
 | code | meaning | line |
 |---|---|---|
 | 0 | ok | the verb's output lines on stdout |
 | 1 | a refused input | `harness: goal refused: <reason>` on stderr; the `goal refused id=<id> reason=<reason>` line of `check` and `show` is on stdout |
+| 1 | `status` only: one or more open goals are IDLE | every line on stdout, as on exit 0; stderr is empty (see `harness goal status`) |
 | 2 | usage, setup or a damaged store | `harness: error: <reason>` on stderr |
 
-A non-zero exit prints nothing on stdout, except the `goal refused` line of `check` and `show`.
+A non-zero exit prints nothing on stdout, except the `goal refused` line of `check` and `show`, and the
+whole output of `status` on exit 1 (exit 1 prints all lines; it is a verdict, not a refused input).
 
 ### `harness goal add`
 
@@ -314,6 +318,165 @@ goal refused id=<id> reason=closed    (exit 1, a met or dropped goal)
 
 The two refusal lines are on stdout with nothing on stderr. A damaged store is exit 2 with nothing on stdout:
 `check` never prints `goal ok` for a store it could not read whole.
+
+### `harness goal status`
+
+```
+harness goal status --store <absolute-file> --lanes-dir <absolute-dir> --config <file> --tickets-dir <absolute-dir> --done-dir <absolute-dir> --groups <absolute-file> --at <YYYY-MM-DDTHH:MM:SSZ>
+```
+
+The engine verb of plan row A72 (ticket `a72-goal-status`, the second half of plan ticket 3): the state of
+each open goal at `--at`, read from proof, never from a typed note. It retires the host script
+`a72-group-check`. "Running" is read from proof (a bench in use, a bench job just finished, the group's files
+changing, or a start file), and a line in an "owed" list, a filed ticket that has not started, a WAITING item
+one step needs while others could go on, or a wiki or tracker PR about the group is none. An unknown or stale
+proof never makes a goal RUNNING. A goal is RUNNING only on a fresh proof: with none it reads IDLE, PAUSED or
+BLOCKED.
+
+Flags, each exactly once and each required, else exit 2 (`--<flag> is required` in usage order; an unknown
+option is `unknown option`, a flag given twice is `a flag was given twice`):
+
+- `--store`: the goal store, absolute (`--store must be an absolute path`).
+- `--lanes-dir`, `--tickets-dir`, `--done-dir`, `--groups`: absolute (`--<flag> must be an absolute path`), and
+  as the lane verbs spell their folders, not ending with `/` and holding no `.` or `..` part
+  (`--<flag> must not end with a slash or hold a . or .. part`).
+- `--config`: the lanes config, read as every lane verb reads it; its `lanes.count` bounds the lane record
+  names. It is the one input that may be a link.
+- `--at`: the time judged, `YYYY-MM-DDTHH:MM:SSZ`. No clock runs: the same inputs at the same `--at` give the
+  same answer. Any real instant of the form is judged, a far one included, and by the same rules as any
+  other: a file time or a `finalized_at` more than 30 minutes before it is stale and gives no proof, while a
+  live lane, or a done record finished 0 to 30 minutes before it, still proves RUNNING. Times are held wide
+  enough for that: no `--at` and no `finalized_at` of 12 digits can wrap.
+
+**The groups file** (`--groups`) is overlay data; no path of it is in this repo. A regular file, not a link
+and not a folder, at most 64 KiB, utf-8, not empty. Blank lines and lines starting `#` are skipped. One block
+per goal id:
+
+```
+goal bw-harness-running
+evidence=/absolute/evidence/folder
+prep=/absolute/prep/folder
+```
+
+A `goal <id>` line (the goal id rule above) opens a block; `evidence=<path>` and `prep=<path>` lines follow,
+each repeatable, each path absolute with no `..` part. A key line before any `goal` line, an unknown key, a
+relative path, a bad id, a second `goal` line for an id that already has a block, or a path whose text an
+earlier line of any block already names is exit 2 `the groups file has a bad line at line <n>`. The names are
+compared byte for byte, as written: a path text that is already named is refused, and two spellings of one
+folder are not detected. `<R>/ev-a` in one block and `<R>/ev-a/` or `<R>/ev-a/.` in another are both taken,
+and so are a folder and one nested in it; then one file can prove both goals. Every line is checked, the
+blocks of closed goals included. A block for an id not in the store is exit 2 `the groups file names a goal
+not in the store at line <n>`; a block for a closed goal is then ignored (its paths are not looked at).
+
+**The launch record home.** The `launch` folder in a goal's first evidence path holds one record per launch,
+`launch/<helper-name>.start`, holding one UTC time line. The verb does not read that line: the modification
+time of the record is its time. Only the first evidence path is read for launch records: the `launch` folder
+of a later evidence path of the same goal is not looked at.
+
+**What is read, and when.** Every run checks every input, whatever the state of a goal: a paused, blocked or
+already RUNNING goal whose evidence, prep or launch path is broken is exit 2 at once, so a bad path is never
+hidden until the goal needs it.
+
+- The store: the privacy list, then the stat, the read-only open, the shared lock and the store lint, as
+  `check` reads it. The two locks (store, lanes dir) are taken one after the other, never together.
+- The lanes dir: read under the lanes lock, as `lane list` reads it, so a claim in flight is never half seen.
+  A missing lanes dir holds no lane. Live records only: a parked record is no proof of work.
+- A ticket file (`<tickets-dir>/<ticket>.json`) is read for a live lane and for a done record finished 0 to
+  30 minutes before `--at`, since only then does its `goal` key decide anything; a regular file, not a link,
+  its `id` equal to its file name. The missing ticket file of an older record is not read and is not exit 2.
+- Every `.done` in `--done-dir`, at any age (its age is the `finalized_at=` line inside it, so it must be read
+  to be judged). Only names ending `.done` are read; the stem follows the id rule, else exit 2
+  `a done record file name is outside the id rule`, a name that is not utf-8 included (it is refused as `plan
+  check` refuses it, never skipped); each is a regular file, not a link, read whole up to 64 KiB; its first
+  line must be `ticket=<stem>`, else exit 2. A record that is not utf-8 is exit 2 too.
+- Evidence and prep paths: stat'ed without following a link. A path that is not there gives no proof. A path
+  that is there must be a real folder (a link or a regular file at the top path is exit 2); a folder that
+  cannot be read is exit 2. Each folder is walked: regular files only, a link is skipped and never followed.
+  The evidence walk skips the top `launch` folder of each evidence path, and only that one (a folder named
+  `launch` further down is walked); the prep walk skips nothing. A file of the top `launch` folder that is
+  not a `*.start` record is no proof at all: the launch reader counts `*.start` records alone.
+
+**The state of one goal.** The first that holds:
+
+1. **PAUSED**: a pause mark in effect at `--at` (written at or before `--at`, not ended by a pause unmark at
+   or before `--at`).
+2. **BLOCKED**: a block mark in effect and `--at` before its `until`; exactly at `until` is not BLOCKED. A
+   renewed block shows its newer mark.
+3. **RUNNING**, by the first proof in this order:
+   - a live lane whose ticket's `goal` key names the goal (`proof=lane-<n>`);
+   - a done record of a ticket of the goal whose `finalized_at` is 0 to 30 minutes before `--at`
+     (`proof=done`);
+   - the newest `*.start` record 0 to 30 minutes before `--at` (`proof=launch`);
+   - the newest file of the evidence walk 0 to 30 minutes before `--at` (`proof=evidence`);
+   - a run of prep (`proof=prep`): the prep times at or before `--at` split into runs at every gap over
+     30 minutes; the newest time must be 0 to 30 minutes old and the run must have started at most 2 hours
+     before `--at`. Getting a ticket ready counts as work for at most 2 hours in a row (WAITING-336 A,
+     WAITING-342 A).
+4. else **IDLE**.
+
+Mark and unmark rows are judged by their own times: one dated after `--at` is not yet in effect. The add and
+close rows are taken as written: a goal whose add row is dated after `--at` is printed, and a goal whose close
+row is dated after `--at` is closed and not printed.
+
+**Boundaries.** An age of exactly 30 minutes counts and 30 minutes 1 second does not. A file time after
+`--at` gives no proof. A gap of exactly 30 minutes joins the run. Exactly 2 hours of prep counts. A block mark
+is open while `--at` is before its `until`; the mark's own limit of 4 hours is the store lint's rule.
+
+**Done records.** Exactly one `finalized_at=` line whose value is 1 to 12 ASCII digits gives the time. A time
+after `--at` gives no proof, however many digits it has. No such line, two or more, or another value gives no
+proof too: the record counts for no goal, and the state of the goal is left to its other proofs, which can
+still make it RUNNING. The file's own modification time is never used. Another value is anything but the
+digits: `finalized_at=12x`, and `finalized_at=<digits>` with a carriage return at its end.
+
+**The goal match.** A lane or a done record counts only for the open goal its ticket's `goal` key names.
+Launch, evidence and prep count only for the goal whose block names the path. A goal with no block can still
+be RUNNING by a lane or a done record.
+
+**Output.** One line per open goal in add-row order, then the lanes that count for no goal, then the last line:
+
+```
+goal id=<id> state=RUNNING proof=<lane-<n>|done|launch|evidence|prep> age_min=<m>
+goal id=<id> state=BLOCKED proof=block waits_on=WAITING-<n> until=<UTC>
+goal id=<id> state=PAUSED proof=pause
+goal id=<id> state=IDLE proof=none
+lane=<n> goal=none
+lane=<n> goal=<id> counted=no reason=closed
+lane=<n> counted=no reason=not-in-store
+GROUPS: <id>=<STATE> <id>=<STATE> ...
+```
+
+The four states are PAUSED, BLOCKED, RUNNING, IDLE. `age_min` is whole minutes from the proof's time to
+`--at`, 0 for a lane. A live lane whose ticket has no `goal` key prints `lane=<n> goal=none`; one whose
+ticket names a closed goal prints `lane=<n> goal=<id> counted=no reason=closed`; one whose ticket names a
+goal not in the store prints `lane=<n> counted=no reason=not-in-store` and never the ticket's value, which no
+store lint scanned. A done ticket with no key, or with a closed or unknown one, counts for none and prints
+nothing. No stdout line holds a path or a ticket id.
+
+The `GROUPS:` keys are goal ids (`bw-harness-running`), not group names, in the same order as the goal lines.
+The cap on active goals is not checked here: a store that holds 4 active goals prints all of them. A store
+with no open goal prints no `goal` line: the `lane=` lines of the lanes in use, then `GROUPS:`, and it exits 0,
+since no goal is IDLE. The `GROUPS:` line stands alone only when no lane is in use.
+
+**Exit codes.** Exit 0 when no open goal is IDLE. Exit 1 when one or more is: on exit 1 prints all lines on
+stdout and stderr is empty, the one stated exception to the family rule above, so the `GROUPS:` line of a
+turn-end bullet is the engine's own output. Exit 2 when an input cannot be trusted: stdout is empty and
+stderr is one line `harness: error: <reason>`, the wording of the reader that owns the input (the store lint,
+the lane verbs, the config loader, `plan check` for ticket files and done records); on exit 2 there is no
+`GROUPS:` line at all, unlike the host script's `GROUPS: ERROR`, so a turn-end bullet with no `GROUPS:` line
+is counted as a miss and fails closed: on exit 2 the output has no GROUPS: line. The new reasons:
+
+- `--<flag> must be an absolute path`, `--<flag> must not end with a slash or hold a . or .. part`
+- `the tickets folder is missing or cannot be read`, `the done folder is missing or cannot be read`
+- `the tickets folder must be a real directory, not a link`, `the done folder must be a real directory, not a link`
+- `ticket <id>: the ticket file is missing`, `done record <id>: is over 64 KiB`
+- `the groups file is missing or cannot be read`, `the groups file must be a regular file, not a link`,
+  `the groups file is not utf-8`, `the groups file is empty`, `the groups file is over 64 KiB`,
+  `the groups file has a bad line at line <n>`, `the groups file names a goal not in the store at line <n>`
+- `an evidence path cannot be inspected`, `a prep path cannot be inspected`, `an evidence path is not a
+  real folder`, `a prep path is not a real folder`, `an evidence folder cannot be read`,
+  `a prep folder cannot be read`, `a launch folder is not a real folder`, `a launch folder cannot be read`
+
+A missing evidence, prep or launch path gives no proof and is not exit 2.
 
 ## Privacy
 

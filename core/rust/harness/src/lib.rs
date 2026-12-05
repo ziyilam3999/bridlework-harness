@@ -33,6 +33,8 @@ pub mod friction_suggest;
 pub mod friction_suggest_jev;
 #[cfg(unix)]
 pub mod goal;
+#[cfg(unix)]
+pub mod goal_status;
 pub mod gate_result;
 pub mod gates;
 pub mod gitio;
