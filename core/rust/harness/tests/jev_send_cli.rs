@@ -23,7 +23,7 @@ const TOOLS: [&str; 5] = ["curl", "jq", "date", "od", "wc"];
 /// A key made for these tests: lower case letters, hyphens and digits.
 const KEY: &str = "synthetic-jev-key-0001";
 const KEY_NAME: &str = "OPENROUTER_API_KEY";
-/// A line put into each bad key file: no byte of it may reach stderr.
+/// A line put into the bad key files that have a body: no byte of it may reach stderr.
 const SENTINEL: &str = "zzkeyfilezz-sentinel";
 /// The second entry of the test list: a body that holds it is refused.
 const PHRASE: &str = "zzphrasezz plover";
@@ -851,7 +851,8 @@ fn a_bad_argument_exits_6_before_any_connection() {
         ("a flag with an empty value", plus(&a, &[("--cap-usd", "")]), "needs a value"),
         ("an --out file in a folder that is missing", with_value(&a, "--out", p(&s.t.0.join("no-out-folder").join("answer.json"))), "--out must name"),
     ];
-    // An empty payload, then each other case on a good payload; each also gives its own stderr text.
+    // An empty payload, then the other cases on a good payload; cases of one kind (endpoint, missing flag) share
+    // one stderr text.
     fs::write(&s.payload, "").unwrap();
     let line = assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
     assert!(line.contains("payload empty or over"), "{line}");
