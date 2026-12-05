@@ -1,6 +1,6 @@
 //! Ticket a45-jev-send-own: `providers/jev/send.sh`, the send program of the Jev arm of `harness friction
-//! suggest`, run as a child against a fake loopback endpoint (one std-only server, many cases). Each key file,
-//! privacy list and answer is made here; the key file line is assembled from fragments at run time.
+//! suggest`, run as a child against a fake loopback endpoint (std only; a test starts its own server). The key
+//! files, privacy lists and answers are made by the tests; the privacy scan runs with the built engine binary.
 #![cfg(unix)]
 mod friction_common;
 use friction_common::*;
@@ -18,12 +18,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SEND: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../providers/jev/send.sh");
-/// The outside tools the program runs; the head comment of the program names the same list.
+/// The outside tools the program looks up on PATH; its head comment names the same list.
 const TOOLS: [&str; 5] = ["curl", "jq", "date", "od", "wc"];
 /// A key made for these tests: lower case letters, hyphens and digits.
 const KEY: &str = "synthetic-jev-key-0001";
 const KEY_NAME: &str = "OPENROUTER_API_KEY";
-/// A line put into the bad key files that have a body: no byte of it may reach stderr.
+/// A line put into some bad key files: the tests check that this whole string is not in the stderr line.
 const SENTINEL: &str = "zzkeyfilezz-sentinel";
 /// The second entry of the test list: a body that holds it is refused.
 const PHRASE: &str = "zzphrasezz plover";
@@ -33,7 +33,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(1);
 
 // ---------------------------------------------------------------- the scratch and the shims
 
-/// The scratch of one test: the program's files and a shim folder first on PATH.
+/// The scratch of one test: the files of a run and a shim folder (`S::path` puts it first on PATH).
 struct S {
     t: Tmp,
     bin: PathBuf,
@@ -87,8 +87,9 @@ fn scratch() -> S {
     let rec = t.0.join("argv");
     fs::create_dir_all(&bin).unwrap();
     fs::create_dir_all(&rec).unwrap();
-    // One shim per outside tool: an argument that names a url outside the loopback ends the run at once and is
-    // written down; else the shim writes down its argv, then runs the real tool.
+    // One shim per outside tool: an argument that starts with http: or https: and is not a loopback url is written
+    // to `escaped` and the shim ends with 99 (`run` then fails the test); else the shim writes down its argv and
+    // runs the real tool.
     for tool in TOOLS {
         let shim = format!(
             "#!/bin/sh\nfor a in \"$@\"; do\n case \"$a\" in\n  http://127.0.0.1:*|http://localhost:*) ;;\n  http:*|https:*) printf '%s\\n' \"$a\" >> '{}'; exit 99 ;;\n esac\ndone\nprintf '%s\\0' \"$@\" >> '{}'\nexec '{}' \"$@\"\n",
@@ -163,7 +164,7 @@ fn plus(args: &[String], more: &[(&str, &str)]) -> Vec<String> {
     out
 }
 
-/// The arguments with the value of one flag replaced.
+/// The arguments with the value of the first occurrence of a flag replaced.
 fn with_value(args: &[String], flag: &str, value: &str) -> Vec<String> {
     let mut out = args.to_vec();
     let i = out.iter().position(|a| a == flag).expect("the flag is in the arguments");
@@ -180,7 +181,7 @@ fn interp() -> PathBuf {
     INTERP.with(|i| i.borrow().clone()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
-/// Where dash is, found through `/bin/sh`; none when it is not installed.
+/// Where dash is, found through `/bin/sh`; none when it is not found there.
 fn dash_path() -> Option<PathBuf> {
     static D: OnceLock<Option<PathBuf>> = OnceLock::new();
     D.get_or_init(|| {
@@ -191,8 +192,9 @@ fn dash_path() -> Option<PathBuf> {
     .clone()
 }
 
-/// One start of the program under the shell of the thread (`/bin/sh`), in a cleared environment shaped like the
-/// engine's, with the shim folder first on PATH. A run that does not end within 40 s is killed and fails the test.
+/// One start of the program as the file given to the shell of the thread, in a cleared environment: PATH (the shim
+/// folder first), LANG, LC_ALL, TMPDIR, OPENROUTER_KEY_FILE when a key is given (no HOME), then the `env` pairs. A
+/// run that does not end within 40 s is killed and fails the test; so does a run after which `escaped` exists.
 fn run(s: &S, args: &[String], env: &[(&str, &str)], key: Option<&Path>) -> Run {
     let err_file = s.t.0.join(format!("stderr-{}.txt", SEQ.fetch_add(1, Ordering::SeqCst)));
     let mut c = Command::new(interp());
@@ -238,8 +240,9 @@ fn ledger_lines(s: &S) -> Vec<String> {
     String::from_utf8(ledger_bytes(s)).unwrap().lines().map(|l| l.to_string()).collect()
 }
 
-/// The arguments the shims wrote down for the runs of this scratch, tool by tool, each run in the order given.
-/// A run with a url outside the loopback is not written here: it ends at once and goes to `escaped`.
+/// The arguments the shims wrote down in this scratch: the tools in the order of `TOOLS`, the calls of a tool in
+/// their order, the argument lists of the calls not set apart. A call with a url outside the loopback goes to
+/// `escaped` and is not written here.
 fn recorded_argv(s: &S) -> Vec<String> {
     let mut all = Vec::new();
     for tool in TOOLS {
@@ -254,7 +257,7 @@ fn recorded_argv(s: &S) -> Vec<String> {
 }
 
 /// One run that must refuse before any request: the exit code, one stderr line that starts with the program's
-/// name, no new connection at the server and an unchanged ledger. It gives the stderr line.
+/// name, no new connection at the server and no change in the file `s.ledger`. It returns the stderr line.
 fn assert_refusal(s: &S, srv: &Server, name: &str, args: &[String], env: &[(&str, &str)], key: Option<&Path>, code: i32) -> String {
     let before = ledger_bytes(s);
     let (seen, taken) = (srv.requests().len(), srv.connections());
@@ -269,7 +272,7 @@ fn assert_refusal(s: &S, srv: &Server, name: &str, args: &[String], env: &[(&str
     lines[0].to_string()
 }
 
-/// A ledger row of the old program's shape, with an id of 16 hex signs.
+/// A ledger row with the five keys of a booked row, and an id of 16 hex signs.
 fn old_row(n: usize, cost: &str) -> String {
     format!("{{\"ts\":\"2026-11-01T00:00:00Z\",\"http\":200,\"cost\":{cost},\"latency_ms\":1,\"id\":\"a{n:015x}\"}}")
 }
@@ -297,7 +300,7 @@ fn utc_stamp(s: &str) -> bool {
         && b[19] == b'Z'
 }
 
-/// The row shape of the old program: one JSON object with five keys in this order.
+/// The shape of a ledger row: one JSON object with the five keys ts, http, cost, latency_ms and id in this order.
 fn assert_row(line: &str, http: u16, cost: &str) {
     assert!(line.starts_with('{') && line.ends_with('}'), "{line}");
     let parts: Vec<&str> = line[1..line.len() - 1].split(',').collect();
@@ -340,8 +343,8 @@ impl Req {
     }
 }
 
-/// A loopback HTTP server: it counts each connection it takes, and for one connection reads one request,
-/// writes down the request line, the headers and the body, then answers with the set reply.
+/// A loopback HTTP server: it counts the connections it takes; for a connection it reads one request, writes down
+/// the request line, the headers and the body (when they arrive), then answers with the set reply.
 struct Server {
     url: String,
     log: Arc<Mutex<Vec<Req>>>,
@@ -375,7 +378,7 @@ fn answer(mut c: TcpStream, reply: Arc<Mutex<Reply>>, log: Arc<Mutex<Vec<Req>>>)
         headers.iter().find(|h| h.to_ascii_lowercase().starts_with(&low)).map(|h| h[low.len()..].trim())
     };
     let len: usize = value_of("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    // A client that asks first sends its body only after this line.
+    // A client that sent an Expect header gets this line before it sends its body.
     if value_of("Expect").is_some() && c.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
         return;
     }
@@ -429,9 +432,9 @@ impl Server {
     }
 }
 
-/// A loopback port where a connection is refused. The ports below 10 are not in the range the system hands to
-/// the sockets of programs, so neither a listener of these tests (they bind port 0) nor a client takes one.
-/// Each candidate is tried once here: a machine that answers on all of them fails the test with its own text.
+/// A loopback port where a connection is refused. The ports below 10 are outside the ranges the system picks
+/// from for a bind to port 0 and for client sockets. The first of them that refuses a connection when tried here
+/// is used; the test panics with its own text when none does.
 fn refused_url() -> String {
     for port in 1u16..10 {
         if let Err(e) = TcpStream::connect(("127.0.0.1", port)) {
@@ -443,7 +446,7 @@ fn refused_url() -> String {
     panic!("no loopback port below 10 refuses a connection on this machine");
 }
 
-/// A file of mode 0755 whose content is no program.
+/// A file of mode 0755 with the given text.
 fn program_file(s: &S, name: &str, text: &str) -> PathBuf {
     let f = s.t.0.join(name);
     executable(&f, text);
@@ -454,8 +457,9 @@ fn program_file(s: &S, name: &str, text: &str) -> PathBuf {
 
 #[test]
 fn an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line() {
-    // Shapes of the key line: bare, with `export`, with either quote, with the line ends of the other system,
-    // with blanks around it, and after a line of another name.
+    // Shapes of the key file: a bare line, with `export`, with a double or a single quote, after a comment line with
+    // CR LF line ends, with blanks before `export` and after the value, after a line of another name, and after an
+    // earlier key line (the last one is used).
     let shapes = [
         format!("{KEY_NAME}={KEY}\n"),
         format!("export {KEY_NAME}={KEY}\n"),
@@ -464,6 +468,7 @@ fn an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line() {
         format!("# a comment\r\nexport {KEY_NAME}=\"{KEY}\"\r\n"),
         format!("  export {KEY_NAME}={KEY}  \n"),
         format!("OTHER_NAME=other\n{KEY_NAME}={KEY}\n"),
+        format!("{KEY_NAME}=an-earlier-value\n{KEY_NAME}={KEY}\n"),
     ];
     for shape in &shapes {
         let s = scratch();
@@ -547,8 +552,8 @@ fn a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row() {
     let s = scratch();
     let srv = Server::start(200, &answer_200());
     srv.set(200, &answer_200(), 15);
-    // The plain PATH: a shim is a fresh file that the system may be slow to start, and the 12 s count here is the
-    // program's own, not the start of a wrapper.
+    // The plain PATH, with no shim: a fresh shim file may be slow to start under load, and the 12 s are counted
+    // from the spawn of the program.
     let r = run(&s, &standard(&s, &srv.url), &[("PATH", real_path())], Some(&s.key));
     assert!(r.secs <= Duration::from_secs(12), "the program ended after {:?}", r.secs);
     assert_eq!(r.code, 9, "{}", r.stderr);
@@ -596,8 +601,27 @@ fn the_request_limit_counts_from_the_program_start() {
 }
 
 #[test]
+fn the_request_reads_no_curlrc_and_uses_no_proxy_of_the_environment() {
+    // A curlrc in HOME and CURL_HOME that adds a header, and proxy variables that name a second server: the
+    // request still goes to the endpoint, without that header, and the second server takes no connection.
+    let s = scratch();
+    let home = s.t.0.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".curlrc"), "header = \"X-From-Curlrc: yes\"\n").unwrap();
+    let srv = Server::start(200, &answer_200());
+    let proxy = Server::start(200, &answer_200());
+    let env = [("HOME", p(&home)), ("CURL_HOME", p(&home)), ("http_proxy", proxy.url.as_str()), ("all_proxy", proxy.url.as_str())];
+    let r = run(&s, &standard(&s, &srv.url), &env, Some(&s.key));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].header("X-From-Curlrc"), None, "{:?}", reqs[0].headers);
+    assert_eq!(proxy.connections(), 0, "the proxy took a connection");
+}
+
+#[test]
 fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
-    for printed in ["000 0.001", "garbage"] {
+    for printed in ["000 0.001", "garbage", "600 0.001", "999 0.001", "099 0.001"] {
         let s = scratch();
         executable(&s.bin.join("curl"), &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{printed}'\nexit 0\n"));
         let r = run(&s, &standard(&s, "http://127.0.0.1:9/decisions"), &[], Some(&s.key));
@@ -610,9 +634,41 @@ fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
 }
 
 #[test]
+fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
+    // (answer body, cost booked). Two values in one body, a string, a negative number, a list, text that is not
+    // JSON and an empty body book the worst case; the ledger keeps one line per call and the next call is not refused.
+    let cases: [(&str, &str); 11] = [
+        ("{\"usage\":{\"cost\":0.001}} {\"usage\":{\"cost\":0.002}}", "0.0014"),
+        ("{\"usage\":{\"cost\":0.001}}\n{\"usage\":{\"cost\":0.002}}", "0.0014"),
+        ("{\"usage\":{\"cost\":0.05}}", "0.05"),
+        ("{\"usage\":{\"cost\":0}}", "0"),
+        ("{\"usage\":{\"cost\":\"0.5\"}}", "0.0014"),
+        ("{\"usage\":{\"cost\":-0.5}}", "0.0014"),
+        ("{\"usage\":{}}", "0.0014"),
+        ("[{\"usage\":{\"cost\":0.25}}]", "0.0014"),
+        ("{\"usage\":{\"cost\":[0.25]}}", "0.0014"),
+        ("not json", "0.0014"),
+        ("", "0.0014"),
+    ];
+    for (body, cost) in cases {
+        let s = scratch();
+        let srv = Server::start(200, body);
+        let a = standard(&s, &srv.url);
+        let r = run(&s, &a, &[], Some(&s.key));
+        assert_eq!(r.code, 0, "{body:?}: {}", r.stderr);
+        let lines = ledger_lines(&s);
+        assert_eq!(lines.len(), 1, "{body:?}: {lines:?}");
+        assert_row(&lines[0], 200, cost);
+        let r = run(&s, &a, &[], Some(&s.key));
+        assert_eq!(r.code, 0, "{body:?}: the second run: {}", r.stderr);
+        assert_eq!(ledger_lines(&s).len(), 2, "{body:?}");
+    }
+}
+
+#[test]
 fn a_booking_that_cannot_be_proved_is_exit_11() {
     // A shim of `jq` that fails the one call that looks for the id of the new row: the row is in the ledger,
-    // the proof is not, and the answer is not used.
+    // the proof is not, and the run ends 11.
     let s = scratch();
     let shim = format!("#!/bin/sh\nfor a in \"$@\"; do\n [ \"$a\" = id ] && exit 1\ndone\nexec '{}' \"$@\"\n", real_tool("jq").display());
     executable(&s.bin.join("jq"), &shim);
@@ -682,19 +738,21 @@ fn a_scan_that_cannot_run_refuses_before_any_connection() {
     fs::create_dir_all(&folder).unwrap();
     let missing = s.t.0.join("no-such-list.txt");
     let key = Some(s.key.as_path());
-    let cases: Vec<(&str, Vec<String>)> = vec![
-        ("no --privacy-list flag", without(&a, "--privacy-list")),
-        ("no --privacy-harness flag", without(&a, "--privacy-harness")),
-        ("a missing list file", with_value(&a, "--privacy-list", p(&missing))),
-        ("a folder as the list file", with_value(&a, "--privacy-list", p(&folder))),
-        ("a file without the program bits", with_value(&a, "--privacy-harness", p(&text_file))),
-        ("a file that is not a program", with_value(&a, "--privacy-harness", p(&not_a_program))),
-        ("a relative list path", with_value(&a, "--privacy-list", "list.txt")),
-        ("a relative harness path", with_value(&a, "--privacy-harness", "bin/curl")),
+    // Each case: the arguments and a text its stderr line must hold; the program bits are checked before the scan runs.
+    let cases: Vec<(&str, Vec<String>, &str)> = vec![
+        ("no --privacy-list flag", without(&a, "--privacy-list"), "--privacy-list was not given"),
+        ("no --privacy-harness flag", without(&a, "--privacy-harness"), "--privacy-harness was not given"),
+        ("a missing list file", with_value(&a, "--privacy-list", p(&missing)), "names no readable file"),
+        ("a folder as the list file", with_value(&a, "--privacy-list", p(&folder)), "names no readable file"),
+        ("a file without the program bits", with_value(&a, "--privacy-harness", p(&text_file)), "names no program"),
+        ("a file that is not a program", with_value(&a, "--privacy-harness", p(&not_a_program)), "the engine ended"),
+        ("a relative list path", with_value(&a, "--privacy-list", "list.txt"), "--privacy-list must be an absolute path"),
+        ("a relative harness path", with_value(&a, "--privacy-harness", "bin/curl"), "--privacy-harness must be an absolute path"),
     ];
-    for (name, args) in &cases {
+    for (name, args, text) in &cases {
         let line = assert_refusal(&s, &srv, name, args, &[], key, 7);
         assert!(line.contains("privacy scan"), "{name}: {line}");
+        assert!(line.contains(text), "{name}: {line}");
     }
 }
 
@@ -730,7 +788,7 @@ fn a_ledger_one_call_under_the_cap_and_a_total_equal_to_the_cap_reach_the_server
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(srv.requests().len(), 1);
     assert_eq!(ledger_lines(&s).len(), 200);
-    // A total equal to the cap is not over it; a cap one step under the total refuses.
+    // A total equal to the cap is not over it; a cap of 0.4374, just under the total, refuses.
     write_rows(&s, &["0.25", "0.125", "0.0625"]);
     let r = run(&s, &plus(&a, &[("--cap-usd", "0.4375")]), &[], Some(&s.key));
     assert_eq!(r.code, 0, "{}", r.stderr);
@@ -767,7 +825,8 @@ fn a_ledger_row_without_a_cost_of_0_or_more_refuses_without_the_cap_text() {
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
     let good = old_row(0, "0.0001");
-    // Each row has the other four keys; only the cost differs: a string, null, none, negative, an object, a list, a flag.
+    // The rows hold ts, http, latency_ms and id; only the cost differs: a string, null, none (the key is left out),
+    // negative, an object, a list, a flag.
     let rows = [
         "{\"ts\":\"x\",\"http\":200,\"cost\":\"0.5\",\"latency_ms\":1,\"id\":\"a\"}",
         "{\"ts\":\"x\",\"http\":200,\"cost\":null,\"latency_ms\":1,\"id\":\"a\"}",
@@ -807,6 +866,13 @@ fn a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text() {
         assert!(line.contains("not a regular file"), "{name}: {line}");
         assert!(!line.contains("SPEND-CAP reached"), "{name}: {line}");
     }
+    // A dangling link is refused and its target is not made.
+    let target = s.t.0.join("ledger-target.jsonl");
+    let dangling = s.t.0.join("ledger-dangling");
+    symlink(&target, &dangling).unwrap();
+    let line = assert_refusal(&s, &srv, "a dangling link", &with_value(&a, "--spend-ledger", p(&dangling)), &[], Some(&s.key), 8);
+    assert!(line.contains("link to nothing"), "{line}");
+    assert!(!target.exists(), "the target of the link was made");
     // A link to a regular file is the file.
     let real = s.t.file("real-ledger.jsonl", format!("{}\n", old_row(0, "0.0001")));
     let link = s.t.0.join("ledger-link");
@@ -850,9 +916,10 @@ fn a_bad_argument_exits_6_before_any_connection() {
         ("no --out flag", without(&a, "--out"), "are required"),
         ("a flag with an empty value", plus(&a, &[("--cap-usd", "")]), "needs a value"),
         ("an --out file in a folder that is missing", with_value(&a, "--out", p(&s.t.0.join("no-out-folder").join("answer.json"))), "--out must name"),
+        ("an --out name with no folder part", with_value(&a, "--out", "answer.json"), "--out must name"),
+        ("an --out name in the root folder", with_value(&a, "--out", "/answer.json"), "--out must name"),
     ];
-    // An empty payload, then the other cases on a good payload; cases of one kind (endpoint, missing flag) share
-    // one stderr text.
+    // An empty payload, then the cases above on a good payload, then a payload that is too long.
     fs::write(&s.payload, "").unwrap();
     let line = assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
     assert!(line.contains("payload empty or over"), "{line}");
@@ -876,7 +943,7 @@ fn a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12() {
     let line = assert_refusal(&s, &srv, "a ledger in a missing folder", &with_value(&a, "--spend-ledger", p(&deep)), &[], Some(&s.key), 8);
     assert!(!line.contains("SPEND-CAP reached"), "{line}");
     assert!(!deep.exists(), "nothing was made");
-    // An existing empty file that takes no append.
+    // An existing empty file of mode 0444, which takes no append from a user that is not root.
     fs::write(&s.ledger, "").unwrap();
     fs::set_permissions(&s.ledger, fs::Permissions::from_mode(0o444)).unwrap();
     let line = assert_refusal(&s, &srv, "a ledger of mode 0444", &a, &[], Some(&s.key), 12);
@@ -885,7 +952,34 @@ fn a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12() {
 }
 
 #[test]
-fn a_bad_key_file_is_5_and_no_byte_of_it_reaches_stderr() {
+fn a_key_value_with_a_quote_sign_or_a_blank_left_is_refused() {
+    // Values with a lone quote sign, a quote sign inside a value or inside an outer pair, and a blank inside.
+    let s = scratch();
+    let srv = Server::start(200, &answer_200());
+    let a = standard(&s, &srv.url);
+    let values = [
+        "\"zzqa\"zzqb",
+        "\"zzqa\"zzqb\"",
+        "'zzqa'zzqb'",
+        "zzqa\"zzqb",
+        "zzqa'zzqb",
+        "\"zzqa",
+        "zzqa\"",
+        "'zzqa",
+        "zzqa'",
+        "\"'zzqa'\"",
+        "zzqa zzqb",
+    ];
+    for (n, value) in values.iter().enumerate() {
+        let file = s.t.file(&format!("quote-key-{n}.env"), format!("{KEY_NAME}={value}\n"));
+        let line = assert_refusal(&s, &srv, &format!("the value {value}"), &a, &[], Some(&file), 5);
+        assert!(line.contains("no usable key value"), "{value}: {line}");
+        assert!(!line.contains("zzq"), "{value}: {line}");
+    }
+}
+
+#[test]
+fn a_bad_key_file_is_5_and_its_text_is_not_on_stderr() {
     let s = scratch();
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
@@ -981,7 +1075,7 @@ fn the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200() 
         row("gc-1", "2026-11-03", "", "zeta third mkgc", &[]),
     ]);
     let srv = Server::start(402, "{\"error\":\"no credits\"}");
-    // The wrapper of the operator: it gives the endpoint and the two privacy flags, then the engine's arguments.
+    // A wrapper like the operator's: it gives the endpoint and the two privacy flags, then the engine's arguments.
     let wrapper = s.t.0.join("wrapper.sh");
     let text = format!("#!/bin/sh\nexec '{}' '{SEND}' --endpoint '{}' --privacy-harness '{BIN}' --privacy-list '{}' \"$@\"\n", interp().display(), srv.url, p(&s.list));
     executable(&wrapper, &text);
@@ -1039,9 +1133,9 @@ fn the_head_comment_names_the_flags_the_outside_tools_and_the_exit_codes() {
     // One usage line per flag.
     let usage: Vec<&str> = text.lines().filter(|l| l.starts_with("#   --")).map(|l| l.split_whitespace().nth(1).unwrap_or("")).collect();
     assert_eq!(usage, FLAGS);
-    // The exit code list holds each code.
+    // The exit code lines hold the text of the codes 0, 5 to 12.
     let codes: Vec<&str> = text.lines().filter(|l| l.starts_with("# Exit codes:") || l.starts_with("#             |")).collect();
-    assert_eq!(codes.len(), 3, "{codes:?}");
+    assert_eq!(codes.len(), 4, "{codes:?}");
     let joined = codes.join(" ");
     for token in ["0 answer", "5 key", "6 bad", "7 scan", "8 spend", "9 transport", "10 non-200", "11 ledger", "12 ledger"] {
         assert!(joined.contains(token), "no exit code text for {token}");
@@ -1066,7 +1160,7 @@ fn the_program_holds_loopback_urls_and_the_default_endpoint_line_only() {
 
 // ---------------------------------------------------------------- 9. dash
 
-/// Words of the shell that end a non-interactive dash when their redirection fails.
+/// The special builtins of the shell: a failed redirection on one ends a non-interactive POSIX shell such as dash.
 const SPECIAL: [&str; 15] = [":", "exec", ".", "eval", "set", "export", "readonly", "shift", "trap", "unset", "return", "exit", "break", "continue", "times"];
 
 #[test]
@@ -1077,7 +1171,8 @@ fn no_special_builtin_carries_a_redirection_in_the_program() {
         if line.trim_start().starts_with('#') {
             continue;
         }
-        // One word per command: split where a command can start.
+        // The first word of each part of the line: split at `;`, braces, parentheses and pipes (`&&` and `||`
+        // are first turned into `;`).
         let flat = line.replace("||", ";").replace("&&", ";");
         for seg in flat.split([';', '{', '}', '(', ')', '|']) {
             let mut words = seg.split_whitespace().skip_while(|w| matches!(*w, "then" | "do" | "else" | "!"));
@@ -1096,7 +1191,7 @@ macro_rules! cases {
     ($($f:ident),* $(,)?) => { vec![$((stringify!($f), $f as fn())),*] };
 }
 
-/// The tests that start the program: each runs a second time under dash.
+/// The tests that start the program: they run with `/bin/sh`, and again under dash when dash is found.
 fn dash_cases() -> Vec<(&'static str, fn())> {
     cases![
         an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line,
@@ -1106,7 +1201,9 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row,
         a_refused_connection_is_transport_and_leaves_the_ledger_unchanged,
         the_request_limit_counts_from_the_program_start,
+        the_request_reads_no_curlrc_and_uses_no_proxy_of_the_environment,
         a_curl_that_ends_0_without_a_http_code_is_booked_as_transport,
+        the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case,
         a_booking_that_cannot_be_proved_is_exit_11,
         a_body_with_a_phrase_of_the_list_is_refused_before_any_connection,
         the_list_flag_is_the_one_list_source_of_the_scan,
@@ -1120,14 +1217,15 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text,
         a_bad_argument_exits_6_before_any_connection,
         a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12,
-        a_bad_key_file_is_5_and_no_byte_of_it_reaches_stderr,
+        a_key_value_with_a_quote_sign_or_a_blank_left_is_refused,
+        a_bad_key_file_is_5_and_its_text_is_not_on_stderr,
         a_key_file_is_read_as_text_and_is_not_run_as_shell,
         the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200,
     ]
 }
 
-/// The tests that do not start the program (they read the file, or run it once under its own shebang), and the
-/// two of this section.
+/// The tests outside `dash_cases`: three read the program file, one runs it once through its own shebang, and two
+/// run or list the dash cases.
 const NOT_IN_DASH: [&str; 6] = [
     "the_program_is_executable_and_starts_under_its_own_shebang",
     "the_head_comment_names_the_flags_the_outside_tools_and_the_exit_codes",
@@ -1157,10 +1255,10 @@ fn each_test_of_the_file_runs_under_dash_or_is_named_as_not_doing_so() {
 
 #[test]
 fn the_program_tests_pass_again_when_dash_is_the_shell() {
-    // dash ends a script when the redirection of a special builtin fails; the program must not rely on the
-    // shell of the machine going on. The tests of `dash_cases` run again with dash as the shell of their thread.
+    // dash ends a script when the redirection of a special builtin fails. The tests of `dash_cases` run here with
+    // dash as the shell of their thread, so a program that relied on the shell going on after such a failure fails.
     let Some(dash) = dash_path() else {
-        eprintln!("dash is not installed: the dash run is skipped");
+        eprintln!("dash was not found through /bin/sh: the dash run is skipped");
         return;
     };
     let handles: Vec<(&str, thread::JoinHandle<()>)> = dash_cases()

@@ -1,28 +1,35 @@
 #!/bin/sh
 # providers/jev/send.sh -- the bridlework-owned send program of the Jev arm of `harness friction suggest`.
-# It makes the one model call of a run: spend cap, ledger probe, privacy scan of the final body, key, request.
+# One start makes at most one request, after these checks in this order: arguments, spend cap, ledger probe,
+# payload, privacy scan of the body, key.
 # Outside tools, found on PATH: curl, jq, date, od, wc.
+# The scan also runs the program named by --privacy-harness. The request needs a curl that reads headers from
+# stdin (7.55 or later).
 #
 # Usage, one line per flag:
-#   --payload <file>           the request body: a regular file of 1 to 200000 bytes
-#   --surface <prose|file>     the surface name the engine sends; the scan reads the body as text
-#   --spend-ledger <file>      the jsonl ledger of the booked calls: a regular file, made when missing, one JSON
-#                              object per line with a cost of 0 or more (else exit 8)
-#   --out <file>               where the answer body is written; its folder must exist
+#   --payload <file>           the request body: a regular file (or a link to one) of 1 to 200000 bytes
+#   --surface <prose|file>     the surface name the engine sends: prose or file, else exit 6; it changes nothing else
+#   --spend-ledger <file>      the jsonl ledger of the booked calls: a regular file or a link to one, made when
+#                              missing; exit 8 when it cannot be made or read, is a dangling link or another kind
+#                              of file, or holds a line that is not one JSON object with a cost of 0 or more
+#   --out <file>               where the answer body is written when the server answers, whatever the HTTP status;
+#                              a path <folder>/<name> whose folder exists and is not / (else exit 6)
 #   --endpoint <url>           loopback only: http://127.0.0.1:<port>[/...] or http://localhost:<port>[/...]
-#   --privacy-harness <file>   absolute path of the engine binary that runs `privacy scan --text`
+#                              with a port of 1 to 5 digits, not all zeros (else exit 6)
+#   --privacy-harness <file>   absolute path of the program that runs `privacy scan --text` (the engine binary)
 #   --privacy-list <file>      absolute path of the privacy list that scan reads
-#   --cap-usd <number>         the USD cap of one ledger file, at most 0.50 (default 0.10)
-#   --cap-calls <n>            the call cap of one ledger file (default 200)
+#   --cap-usd <number>         a ledger whose costs add to more than this refuses; at most 0.50 (default 0.10)
+#   --cap-calls <n>            a ledger with n rows or more refuses; n is 1 or more (default 200)
 # Without --endpoint the default endpoint of the Jev trial is used.
-# The key comes from the file named by OPENROUTER_KEY_FILE (a line `OPENROUTER_API_KEY=<value>`, `export` and
-# quotes allowed), read as text. It goes to the request in its Authorization header alone: on no command line,
-# in no stderr line, in no ledger row.
-# Exit codes: 0 answer written | 5 key problem | 6 bad arguments or payload | 7 scan refused or could not run
-#             | 8 spend cap reached, or ledger unreadable | 9 transport | 10 non-200 HTTP
+# The key comes from the file named by OPENROUTER_KEY_FILE: the last line `OPENROUTER_API_KEY=<value>` (a leading
+# `export ` and one pair of quotes around the value are allowed), read as text. It goes to the request in the
+# Authorization header, through stdin of curl, and is written to no command line, no stderr line and no ledger row.
+# Exit codes: 0 answer written (HTTP 200, row booked) | 5 key problem | 6 bad arguments, payload or tool
+#             | 7 scan refused or could not run | 8 spend cap reached, or ledger unusable for counting
+#             | 9 transport (curl failed, or gave no HTTP code of 100 to 599) | 10 non-200 HTTP
 #             | 11 ledger row did not land | 12 ledger not writable (before any request)
 set -u
-# Character ranges below are byte ranges whatever LANG the engine passes.
+# The sign ranges of the case patterns below are byte ranges whatever LANG the engine passes.
 LC_ALL=C
 export LC_ALL
 
@@ -65,7 +72,7 @@ done
 for tool in curl jq date od wc; do
   command -v "$tool" >/dev/null 2>&1 || die 6 "tool $tool is missing on PATH"
 done
-# The cap overrides are checked before the ledger is read: a USD cap above the hard ceiling is refused.
+# The cap flags are checked before the ledger is read: a number form, calls of 1 or more, USD up to the ceiling.
 jq -e -n --arg usd "$CAP_USD" --arg calls "$CAP_CALLS" --argjson ceiling "$HARD_CEILING_USD" \
   '($usd | test("^[0-9]+(\\.[0-9]+)?$")) and ($calls | test("^[0-9]+$")) and (($calls | tonumber) >= 1) and (($usd | tonumber) <= $ceiling)' \
   >/dev/null 2>&1 || die 6 "--cap-usd must be a number up to $HARD_CEILING_USD and --cap-calls a positive whole number"
@@ -77,7 +84,7 @@ case "$SURFACE" in prose|file) ;; *) die 6 "--surface must be prose or file" ;; 
 if [ -z "$ENDPOINT" ]; then
   ENDPOINT="$DEFAULT_ENDPOINT"
 else
-  # A loopback address with a port of 1 to 5 digits: nothing that another host could answer.
+  # A loopback address with a port of 1 to 5 digits, and no user part or other host name after it.
   BAD_ENDPOINT="--endpoint must be a loopback http url with a port"
   case "$ENDPOINT" in
     http://127.0.0.1:*) REST="${ENDPOINT#http://127.0.0.1:}" ;;
@@ -86,21 +93,23 @@ else
   esac
   PORT="${REST%%/*}"
   case "$PORT" in ''|*[!0-9]*) die 6 "$BAD_ENDPOINT" ;; esac
-  case "$REST" in "$PORT"|"$PORT"/*) ;; *) die 6 "$BAD_ENDPOINT" ;; esac
   { [ "${#PORT}" -le 5 ] && [ "$PORT" -gt 0 ]; } || die 6 "$BAD_ENDPOINT"
 fi
 
 # ---------------------------------------------------------------- spend cap (8), ledger probe (12)
 
-# No special builtin (`:`, `exec`, `.` ...) carries a redirection below: a failed one ends a dash shell.
-# A ledger that exists must be a regular file (a link to the null device would read empty for good).
+# No special builtin (`:`, `exec`, `.` ...) carries a redirection in this file: a failed one ends a POSIX shell such
+# as dash. A ledger that exists must be a regular file: a link to one counts, a link to the null device is refused
+# (it would read empty for good). A dangling link is refused, so that the link's target is not made.
 if [ -e "$LEDGER" ]; then
   [ -f "$LEDGER" ] || die 8 "spend ledger is not a regular file (fail closed)"
+elif [ -L "$LEDGER" ]; then
+  die 8 "spend ledger is a link to nothing (fail closed)"
 else
   { printf '' >"$LEDGER"; } 2>/dev/null || die 8 "spend ledger cannot be made or written (fail closed)"
 fi
-# Each line of the ledger is one JSON object with a cost that is a number of 0 or more, a missing cost too: a row
-# that cannot be counted is a refusal, not a 0 (the old program counted a missing cost as 0 and stopped on a string).
+# A ledger row is one JSON object whose cost is a number of 0 or more. Any other line, a missing cost too, is a
+# refusal: a row that cannot be counted is not counted as 0.
 CAP="$(jq -R -r -s --argjson calls "$CAP_CALLS" --argjson usd "$CAP_USD" '
   def spent: map(.cost) | add // 0;
   (if . == "" then [] else split("\n") | if .[-1] == "" then .[:-1] else . end | map(try fromjson catch null) end) as $rows
@@ -115,7 +124,7 @@ case "$CAP" in
   reached\ *) die 8 "SPEND-CAP $CAP -- refusing before scan and network" ;;
   *) die 8 "spend ledger unreadable (fail closed)" ;;
 esac
-# A zero-byte append proves the ledger can take a row, with no byte change.
+# A zero-byte append opens the ledger for append with no byte change: a ledger that refuses it ends the run here.
 { printf '' >>"$LEDGER"; } 2>/dev/null || die 12 "ledger booking failed -- the spend ledger is not writable (probed before any request, fail closed)"
 
 # ---------------------------------------------------------------- payload (6)
@@ -136,7 +145,8 @@ case "$PRIVACY_LIST" in /*) ;; *) die 7 "privacy scan cannot run: --privacy-list
 case "$PRIVACY_HARNESS" in /*) ;; *) die 7 "privacy scan cannot run: --privacy-harness must be an absolute path" ;; esac
 [ -f "$PRIVACY_LIST" ] && [ -r "$PRIVACY_LIST" ] || die 7 "privacy scan cannot run: --privacy-list names no readable file"
 [ -f "$PRIVACY_HARNESS" ] && [ -x "$PRIVACY_HARNESS" ] || die 7 "privacy scan cannot run: --privacy-harness names no program"
-# The flag is the one list source: the list variables of this environment do not reach the scan.
+# The scan runs without HARNESS_PRIVACY_LIST_SECRET and HARNESS_PRIVACY_OLD_LIST, and with HARNESS_PRIVACY_LIST
+# set to the flag: the flag is the one list source of this scan.
 SCAN_RC=0
 (
   unset HARNESS_PRIVACY_LIST_SECRET HARNESS_PRIVACY_OLD_LIST
@@ -171,18 +181,20 @@ LINE=""
     KEY="${LINE#OPENROUTER_API_KEY=}"
   done <"$KEY_FILE"
 } 2>/dev/null
-# Blanks at the end of the line are not part of the key; a quoted value loses its quotes.
+# Blanks at the end of the value are cut; a value inside a pair of the same quote loses the pair.
 while :; do case "$KEY" in "$SP"|"$TAB"|*"$SP"|*"$TAB") KEY="${KEY%?}" ;; *) break ;; esac; done
 case "$KEY" in
   "$DQ"*"$DQ") KEY="${KEY#"$DQ"}"; KEY="${KEY%"$DQ"}" ;;
   "$SQ"*"$SQ") KEY="${KEY#"$SQ"}"; KEY="${KEY%"$SQ"}" ;;
 esac
-# A key is a run of printable ASCII signs without a blank (the range from ! to ~); a leftover quote is refused.
-case "$KEY" in ''|"$DQ"*|*"$DQ"|"$SQ"*|*"$SQ"|*[!!!-~]*) die 5 "key file holds no usable key value" ;; esac
+# A key is a run of printable ASCII signs without a blank (the range from ! to ~) and without a quote sign; a
+# value that is empty, or holds a blank or a quote sign after the cuts above, is refused.
+case "$KEY" in ''|*"$DQ"*|*"$SQ"*|*[!!!-~]*) die 5 "key file holds no usable key value" ;; esac
 
-# ---------------------------------------------------------------- the one request: 10 s limit
+# ---------------------------------------------------------------- the one request
 
-# book <http> <cost> <latency_ms>: appends one row and fails closed unless its own id landed.
+# book <http> <cost> <latency_ms>: appends one row, and ends the run with 11 unless a row with its own id is
+# then found once in the ledger.
 book() {
   HEX="$(od -An -N8 -tx1 /dev/urandom 2>/dev/null)" || HEX=""
   RID=""
@@ -196,17 +208,18 @@ book() {
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CRC=0
-# The 10 s count from the start of the program: the time its earlier steps took is taken off the request limit (2 s at least).
+# The request limit is 10 s less the whole seconds the program has run, but not under 2 s and not over 10 s.
 NOW_SECONDS="$(date +%s 2>/dev/null)" || NOW_SECONDS="$START_SECONDS"
 LIMIT=$((REQUEST_SECONDS - (NOW_SECONDS - START_SECONDS)))
 [ "$LIMIT" -ge 2 ] || LIMIT=2
 [ "$LIMIT" -le "$REQUEST_SECONDS" ] || LIMIT="$REQUEST_SECONDS"
-# -q first: no curlrc. The key goes to curl on stdin (-H @-), so it is on no command line.
+# -q first: curl reads no curlrc. --noproxy '*': no proxy of the environment is used. The key goes to curl on stdin
+# (-H @-), so it is on no command line.
 META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -sS -m "$LIMIT" --noproxy '*' -o "$OUT" \
   -w '%{http_code} %{time_total}' -X POST -H @- -H 'Content-Type: application/json' \
   --data-binary "@$PAYLOAD" "$ENDPOINT" 2>/dev/null)" || CRC=$?
 if [ "$CRC" -ne 0 ]; then
-  # No byte left the machine on a resolve or connect failure (6, 7); a later failure is charged the worst case.
+  # A curl that ended 6 (resolve) or 7 (connect) sent no request: nothing is booked. Another failure books the worst case.
   case "$CRC" in
     6|7) ;;
     *) book 0 "$WORST_CASE_COST" 0 ;;
@@ -218,13 +231,15 @@ fi
 
 HTTP="${META%% *}"
 SECS="${META#* }"
-# curl can end 0 with a code that is not 100 to 599 (000): the request may have left, so it is booked as a transport failure.
+# curl can end 0 with a code that is not 100 to 599 (000): the request may have left, so a worst case row is booked
+# with http 0 and the run ends 9.
 case "$HTTP" in
-  [1-9][0-9][0-9]) ;;
+  [1-5][0-9][0-9]) ;;
   *) book 0 "$WORST_CASE_COST" 0; die 9 "curl gave no HTTP code" ;;
 esac
-# Only a JSON number of 0 or more is booked as this call's cost; anything else books the worst case.
-COST="$(jq -r '.usage.cost | if (type == "number") and (. >= 0) then tostring else empty end' "$OUT" 2>/dev/null)" || COST=""
+# The booked cost is the usage.cost of an answer that is exactly one JSON value, when that cost is a number of 0 or
+# more in plain digit form; any other answer books the worst case.
+COST="$(jq -r -s 'if length == 1 then (.[0].usage.cost | if (type == "number") and (. >= 0) then tostring else empty end | select(test("^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"))) else empty end' "$OUT" 2>/dev/null)" || COST=""
 [ -n "$COST" ] || COST="$WORST_CASE_COST"
 LAT="$(jq -n -r --arg s "$SECS" '(($s | tonumber? // 0) * 1000 | floor)' 2>/dev/null)" || LAT=""
 case "$LAT" in ''|*[!0-9]*) LAT=0 ;; esac
