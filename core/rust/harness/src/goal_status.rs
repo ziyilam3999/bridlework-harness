@@ -284,9 +284,11 @@ fn read_groups(path: &Path) -> Result<String, String> {
 /// The blocks of the groups file. Blank lines and lines starting `#` are skipped. One block per goal id:
 /// a `goal <id>` line, then `evidence=<path>` and `prep=<path>` lines, each repeatable. A bad line is a key
 /// line before any `goal` line, an unknown key, a relative path or one with a `..` part, a bad id, a second
-/// `goal` line for an id that already has a block, or a path an earlier line of any block already names
-/// (a folder cannot count for two goals). Every line is checked, the blocks of closed goals included. `Err`
-/// is the message after `harness: error: `.
+/// `goal` line for an id that already has a block, or a path whose text an earlier line of any block already
+/// names. That comparison is byte for byte on the text as written: two spellings of one folder (`<R>/ev-a`
+/// and `<R>/ev-a/`, a `.` part, or a folder and one nested in it) are not told apart, and one file under it
+/// can prove both goals. Every line is checked, the blocks of closed goals included. `Err` is the message
+/// after `harness: error: `.
 fn parse_groups(text: &str) -> Result<Vec<Block>, String> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut seen: Vec<&str> = Vec::new();

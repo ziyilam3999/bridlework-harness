@@ -360,11 +360,13 @@ prep=/absolute/prep/folder
 
 A `goal <id>` line (the goal id rule above) opens a block; `evidence=<path>` and `prep=<path>` lines follow,
 each repeatable, each path absolute with no `..` part. A key line before any `goal` line, an unknown key, a
-relative path, a bad id, a second `goal` line for an id that already has a block, or a path an earlier line of
-any block already names is exit 2 `the groups file has a bad line at line <n>`: a folder cannot count for two
-goals. Every line is checked, the blocks of closed goals included. A block for an id not in the store is
-exit 2 `the groups file names a goal not in the store at line <n>`; a block for a closed goal is then ignored
-(its paths are not looked at).
+relative path, a bad id, a second `goal` line for an id that already has a block, or a path whose text an
+earlier line of any block already names is exit 2 `the groups file has a bad line at line <n>`. The names are
+compared byte for byte, as written: a path text that is already named is refused, and two spellings of one
+folder are not detected. `<R>/ev-a` in one block and `<R>/ev-a/` or `<R>/ev-a/.` in another are both taken,
+and so are a folder and one nested in it; then one file can prove both goals. Every line is checked, the
+blocks of closed goals included. A block for an id not in the store is exit 2 `the groups file names a goal
+not in the store at line <n>`; a block for a closed goal is then ignored (its paths are not looked at).
 
 **The launch record home.** The `launch` folder in a goal's first evidence path holds one record per launch,
 `launch/<helper-name>.start`, holding one UTC time line. The verb does not read that line: the modification
@@ -452,7 +454,8 @@ nothing. No stdout line holds a path or a ticket id.
 
 The `GROUPS:` keys are goal ids (`bw-harness-running`), not group names, in the same order as the goal lines.
 The cap on active goals is not checked here: a store that holds 4 active goals prints all of them. A store
-with no open goal prints the `GROUPS:` line alone and exits 0: no goal is IDLE.
+with no open goal prints no `goal` line: the `lane=` lines of the lanes in use, then `GROUPS:`, and it exits 0,
+since no goal is IDLE. The `GROUPS:` line stands alone only when no lane is in use.
 
 **Exit codes.** Exit 0 when no open goal is IDLE. Exit 1 when one or more is: on exit 1 prints all lines on
 stdout and stderr is empty, the one stated exception to the family rule above, so the `GROUPS:` line of a

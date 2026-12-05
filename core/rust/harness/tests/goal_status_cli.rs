@@ -668,6 +668,33 @@ cases!(0;
         [running("g-a", "prep", 9), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
 );
 
+// Of several fresh proofs of one kind the newest counts, and its age is printed. Each case plants two, 5
+// and 20 minutes old. Read as the oldest (`.max()` to `.min()`: on the done times of `verdict`, or on the
+// fresh time of `fresh()` for launch and evidence) the line reads `age_min=20` and the case is red. Done
+// records are read in byte order of the name, and the newer one has the name that sorts first, so `.last()`
+// is red there too; the order of a folder walk is not defined, and nothing leans on it.
+cases!(0;
+    c2_good_two_fresh_done_records_the_newest_counts: |f| {
+        f.ticket("t-done-a", Some("g-a"));
+        f.ticket("t-done-b", Some("g-a"));
+        f.done("t-done-a", Some(5 * MIN));
+        f.done("t-done-b", Some(20 * MIN));
+    } =>
+        [running("g-a", "done", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
+
+    c2_good_two_fresh_launch_records_the_newest_counts: |f| {
+        f.ev_file(0, "launch/h-new.start", 5 * MIN);
+        f.ev_file(0, "launch/h-old.start", 20 * MIN);
+    } =>
+        [running("g-a", "launch", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
+
+    c2_good_two_fresh_evidence_files_the_newest_counts: |f| {
+        f.ev_file(0, "newer.txt", 5 * MIN);
+        f.ev_file(0, "older.txt", 20 * MIN);
+    } =>
+        [running("g-a", "evidence", 5), GB_PAUSED, GC_PAUSED, groups("g-a=RUNNING g-b=PAUSED g-c=PAUSED")];
+);
+
 cases!(1;
     c2_prep_gap_of_exactly_30_min_joins_and_makes_the_run_over_2_h: |f| {
         for m in (40..=140).step_by(10) {
@@ -967,6 +994,19 @@ fail_cases!(
         l[5] = l[2].clone();
         f.set_groups_lines(&l);
     } => "the groups file has a bad line at line 6";
+    // The repeat check holds for an `evidence=` line too, and against any earlier line of any block: a path
+    // is refused whether an earlier `evidence=` line or an earlier `prep=` line names its text. Without the
+    // check on the evidence line both lines are taken, and one folder counts for two goals.
+    c3_groups_evidence_path_named_again_at_line_8: |f, _| {
+        let mut l = f.default_groups();
+        l[7] = l[1].clone();
+        f.set_groups_lines(&l);
+    } => "the groups file has a bad line at line 8";
+    c3_groups_evidence_path_naming_an_earlier_prep_path_at_line_8: |f, _| {
+        let mut l = f.default_groups();
+        l[7] = format!("evidence={}", f.prep[0].display());
+        f.set_groups_lines(&l);
+    } => "the groups file has a bad line at line 8";
     c3_groups_relative_path_in_a_closed_goal_block_at_line_2: |f, _| {
         f.set_store(&with_closed_x(rows_bc_paused()));
         let mut l = vec!["goal g-x".to_string(), "evidence=ev-x".to_string()];
@@ -1226,7 +1266,8 @@ cases!(0;
         ];
 );
 
-/// A store with no open goal: no goal is IDLE, so exit 0, and the `GROUPS:` line stands alone.
+/// A store with no open goal and no lane in use: no goal is IDLE, so exit 0, and the `GROUPS:` line stands
+/// alone.
 #[test]
 fn c4_no_open_goal_prints_the_groups_line_alone() {
     let fx = Fx::new();
@@ -1236,6 +1277,25 @@ fn c4_no_open_goal_prints_the_groups_line_alone() {
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
     assert_eq!(err(&o), "");
     assert_eq!(out(&o), "GROUPS:\n");
+}
+
+/// A store with no open goal and lanes in use: no `goal` line, then the `lane=` line of each lane in use
+/// (none can count for a goal: a ticket with no `goal` key, and one naming a closed goal), by lane
+/// number, then `GROUPS:`, and exit 0, since no goal is IDLE. The lane lines are printed whatever the
+/// store holds: with them skipped when no goal is open this case is red.
+#[test]
+fn c4_no_open_goal_prints_the_lane_lines_then_the_groups_line() {
+    let fx = Fx::new();
+    fx.set_store(&with_closed_x(Vec::new()));
+    fx.set_groups("# no open goal\n");
+    fx.ticket("t-x", Some("g-x"));
+    fx.lane(2, "t-x");
+    fx.ticket("t-n", None);
+    fx.lane(1, "t-n");
+    let o = run(&fx);
+    assert_eq!(code(&o), 0, "stdout: {}stderr: {}", out(&o), err(&o));
+    assert_eq!(err(&o), "");
+    assert_eq!(out(&o), "lane=1 goal=none\nlane=2 goal=g-x counted=no reason=closed\nGROUPS:\n");
 }
 
 // ---------------------------------------------------------------- 6. usage
