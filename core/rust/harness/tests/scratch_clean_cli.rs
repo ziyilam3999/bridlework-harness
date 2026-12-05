@@ -29,6 +29,13 @@ impl Tmp {
     }
 }
 
+impl Tmp {
+    /// The root's unique folder name: every path of the test's scratch folders holds it.
+    fn name(&self) -> &str {
+        self.0.file_name().unwrap().to_str().unwrap()
+    }
+}
+
 impl Drop for Tmp {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -67,10 +74,26 @@ impl Drop for Gone {
     }
 }
 
-/// The spelled temp root (what a caller would type) and its canonical spelling: neither may appear on either stream.
-fn roots() -> (String, String) {
+/// The spelled temp roots, each opening a path (`<temp root>/`): what a printed path into the temp folder holds,
+/// raw or canonical. Only this spelling is a needle: the bare temp root is one of the program's own fixed words on
+/// a runner whose temp folder is `/tmp` (`job tmp is not <jobs root>/<id>/tmp` names no path), so it must not
+/// fire there. None when the temp folder is the filesystem root.
+fn temp_opens() -> Vec<String> {
     let raw = std::env::temp_dir();
-    (raw.to_str().unwrap().trim_end_matches('/').to_string(), raw.canonicalize().unwrap().to_str().unwrap().to_string())
+    let canon = raw.canonicalize().ok();
+    [Some(raw), canon]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.to_str().map(|t| format!("{}/", t.trim_end_matches('/'))))
+        .filter(|t| t != "/")
+        .collect()
+}
+
+/// Does either stream hold a path of the scratch folders under the root named `name`? Every path of them, raw or
+/// canonical, holds the root's unique folder name; a path into the temp folder that is not the arm's own holds a
+/// spelled temp root opening a path. Checked both ways in sc-privacy.
+fn leaks_scratch(o: &Output, name: &str, temp_opens: &[String]) -> bool {
+    leaks(o, name) || temp_opens.iter().any(|t| leaks(o, t))
 }
 
 fn s(p: &Path) -> String {
@@ -197,10 +220,10 @@ fn leaks(o: &Output, needle: &str) -> bool {
     out(o).contains(needle) || err(o).contains(needle)
 }
 
-/// No spelling of the temp root appears on either stream (the helper is checked against a leak in sc-privacy).
-fn private(o: &Output) {
-    let (raw, canon) = roots();
-    assert!(!leaks(o, &raw) && !leaks(o, &canon), "a temp root was printed: stdout {:?} stderr {:?}", out(o), err(o));
+/// No path of the test's scratch folders (under the root `t`) appears on either stream. The helper is checked both
+/// ways in sc-privacy.
+fn private(o: &Output, t: &Tmp) {
+    assert!(!leaks_scratch(o, t.name(), &temp_opens()), "a scratch path was printed: stdout {:?} stderr {:?}", out(o), err(o));
 }
 
 /// Every entry under `root`, in a fixed order: path, kind, size, mtime, the target of a link.
@@ -282,7 +305,31 @@ struct Fix {
 
 const CLEAN_CONFIG: &str = "repos:\n\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\n\nshadow:\n  p1a_cap: 5\n  p4a_cap: 10\n  d2a_cap: 20\n  p7_cap: 10\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\n\nlanes:\n  count: 4\n\nfriction:\n  inbox: /synthetic-inbox.jsonl\n\nfactory:\n  design_tier: T3\n";
 
-/// The fixture with the `cleanup` section holding `jobs_root` and `busy_minutes: 15`, then `extra` lines.
+/// The command of one run of the binary on `job_tmp`, with `config` as its `--config`; `ts_ms` is the run's
+/// `--ts-ms`. No git location variable and no `HARNESS_CONFIG` reaches the child.
+fn run_cmd(config: &Path, lanes: &Path, lanes_config: &Path, job_tmp: &Path, ts_ms: u64, extra: &[&str]) -> Command {
+    let mut v: Vec<String> = vec!["scratch".into(), "clean".into(), "--config".into(), s(config), "--lanes-dir".into(), s(lanes), "--lanes-config".into(), s(lanes_config), "--job-tmp".into(), s(job_tmp), "--ts-ms".into(), ts_ms.to_string()];
+    v.extend(extra.iter().map(|x| x.to_string()));
+    let mut c = Command::new(BIN);
+    c.args(&v).stdin(Stdio::null());
+    for k in ["HARNESS_CONFIG", "GIT_DIR", "GIT_WORK_TREE"] {
+        c.env_remove(k);
+    }
+    c
+}
+
+/// The fixture's config text: the engine config, then the `cleanup` section holding `jobs_root` and
+/// `busy_minutes: 15`, then `extra` lines (inside that section).
+fn cleanup_text(jobs: &Path, extra: &[String]) -> String {
+    let mut text = format!("{CLEAN_CONFIG}\ncleanup:\n  jobs_root: {}\n  busy_minutes: 15\n", s(jobs));
+    for e in extra {
+        text.push_str(e);
+        text.push('\n');
+    }
+    text
+}
+
+/// The fixture with the `cleanup` section, then `extra` lines.
 fn fixture(extra: &[String]) -> Fix {
     let t = Tmp::new();
     let jobs = t.0.join("jobs");
@@ -298,11 +345,7 @@ fn fixture(extra: &[String]) -> Fix {
     commit(&seed, "seed");
     let bare = t.0.join("bare.git");
     g(&t.0, &["clone", "-q", "--bare", &s(&seed), &s(&bare)]);
-    let mut text = format!("{CLEAN_CONFIG}\ncleanup:\n  jobs_root: {}\n  busy_minutes: 15\n", s(&jobs));
-    for e in extra {
-        text.push_str(e);
-        text.push('\n');
-    }
+    let text = cleanup_text(&jobs, extra);
     let config = t.0.join("harness.yaml");
     fs::write(&config, text).unwrap();
     let lanes_config = t.0.join("lanes.yaml");
@@ -332,14 +375,7 @@ impl Fix {
 
     /// The command of one run on `job_tmp`; `ts_ms` is the run's `--ts-ms`.
     fn cmd_at(&self, job_tmp: &Path, ts_ms: u64, extra: &[&str]) -> Command {
-        let mut v: Vec<String> = vec!["scratch".into(), "clean".into(), "--config".into(), s(&self.config), "--lanes-dir".into(), s(&self.lanes), "--lanes-config".into(), s(&self.lanes_config), "--job-tmp".into(), s(job_tmp), "--ts-ms".into(), ts_ms.to_string()];
-        v.extend(extra.iter().map(|x| x.to_string()));
-        let mut c = Command::new(BIN);
-        c.args(&v).stdin(Stdio::null());
-        for k in ["HARNESS_CONFIG", "GIT_DIR", "GIT_WORK_TREE"] {
-            c.env_remove(k);
-        }
-        c
+        run_cmd(&self.config, &self.lanes, &self.lanes_config, job_tmp, ts_ms, extra)
     }
 
     fn cmd(&self, ts_ms: u64, extra: &[&str]) -> Command {
@@ -462,6 +498,30 @@ fn sc_stash_a_stash_keeps_the_clone_by_a_ref_lookup_before_and_after_pack_refs()
 }
 
 #[test]
+fn sc_no_remote_a_clone_with_no_remote_is_kept_whatever_its_refs_say() {
+    let f = fix();
+    // a local commit and no remote to push it to
+    let a = clone_dir(&f.bare, &f.job_tmp.join("a"));
+    g(&a, &["remote", "remove", "origin"]);
+    commit(&a, "local");
+    // no remote, and a leftover remote-tracking ref that reaches its only commit: the pushed check alone lets
+    // this clone go (the control below), so the no-remote keep is the one check that stands before its delete
+    let b = clone_dir(&f.bare, &f.job_tmp.join("b"));
+    g(&b, &["remote", "remove", "origin"]);
+    g(&b, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    assert_eq!(g(&b, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: by its refs nothing is unpushed");
+    let c = f.clean("c");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep no-remote");
+    item(&o, "b", "keep no-remote");
+    item(&o, "c", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert!(a.is_dir() && b.is_dir() && !c.exists(), "a clone with no remote stays, whatever its refs say");
+    assert_eq!(g(&a, &["log", "-1", "--format=%s"]), "local", "the local commit is still there");
+}
+
+#[test]
 fn sc_dirty_a_changed_tracked_file_and_an_untracked_file_each_keep_the_clone() {
     let f = fix();
     let a = f.mk("a", |d| {
@@ -507,15 +567,23 @@ fn sc_ignored_only_ignored_files_outside_build_output_keep_the_clone() {
         fs::create_dir_all(d.join("node_modules/pkg")).unwrap();
         fs::write(d.join("node_modules/pkg/index.js"), b"j\n").unwrap();
     });
+    // a folder named node_modules at any depth is build output too (WAITING-385 A names node_modules, with no
+    // depth; an installed-package folder is one wherever a package installs it)
+    let i5 = f.mk("i5", |d| {
+        rule(d, "node_modules");
+        fs::create_dir_all(d.join("src/node_modules/pkg")).unwrap();
+        fs::write(d.join("src/node_modules/pkg/index.js"), b"j\n").unwrap();
+    });
     let o = f.apply(&[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     item(&o, "i1", "keep ignored-files");
     item(&o, "i2", "deleted");
     item(&o, "i3", "keep ignored-files");
     item(&o, "i4", "deleted");
-    total(&o, "apply", 2, 2, 0);
+    item(&o, "i5", "deleted");
+    total(&o, "apply", 3, 2, 0);
     assert!(i1.is_dir() && i3.is_dir(), "an ignored file outside build output keeps its clone; an untagged target is not build output");
-    assert!(!i2.exists() && !i4.exists(), "a cargo-tagged target and a node_modules folder are build output");
+    assert!(!i2.exists() && !i4.exists() && !i5.exists(), "a cargo-tagged target and a node_modules folder, at the top or below it, are build output");
 }
 
 #[test]
@@ -576,6 +644,43 @@ fn sc_alternates_a_shared_clone_and_its_source_are_both_kept() {
     item(&o, "dep", "keep alternates-source");
     total(&o, "apply", 0, 2, 0);
     assert!(src.is_dir() && dep.is_dir());
+}
+
+#[test]
+fn sc_alt_unreadable_an_alternates_entry_that_cannot_be_read_keeps_every_clone() {
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    // an entry that is not a regular file: it exists and cannot be read, on any runner
+    let alt = b.join(".git/objects/info/alternates");
+    fs::create_dir_all(&alt).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir(), "every clone stays: any of them could be the source the entry names");
+    // the same under --only: the limit does not reach the alternates read
+    let o = f.cmd(now_ms() + 3_600_000, &["--only", "a"]).args(f.applying()).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    no_item(&o, "b");
+    assert!(a.is_dir() && b.is_dir(), "a run naming one clone deletes nothing while an alternates entry cannot be read");
+    if root_runner() {
+        eprintln!("skipped: the effective uid is 0 and file modes are ignored");
+        return;
+    }
+    // a regular file no user can read
+    fs::remove_dir(&alt).unwrap();
+    fs::write(&alt, "/no-such-store/objects\n").unwrap();
+    fs::set_permissions(&alt, fs::Permissions::from_mode(0o000)).unwrap();
+    let _m = Mode(b.clone(), 0o600);
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir(), "every clone stays");
 }
 
 #[test]
@@ -721,6 +826,29 @@ fn sc_changed_a_commit_made_between_the_verdict_and_the_delete_keeps_the_clone()
     total_in(&r.lines, "apply", 0, 1, 0);
     assert!(a.is_dir(), "the clone is still on disk");
     assert_eq!(g(&a, &["log", "-1", "--format=%s"]), "made by the seam");
+}
+
+#[test]
+fn sc_swapped_a_clone_folder_swapped_for_another_between_the_verdict_and_the_delete_is_kept_changed() {
+    // the dev/ino chain is the one check between the delete and a same-named folder that is itself clean and
+    // pushed: read again, the verdict alone would let it go
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    let moved = f.t.0.join("moved");
+    let r = f.inproc(true, LIMITS, &|at| {
+        if at == a {
+            fs::rename(&a, &moved).unwrap();
+            fs::rename(&b, &a).unwrap();
+        }
+    });
+    assert_eq!(r.code, 0, "the run is not stopped: {:?}", r.stderr.as_deref());
+    assert!(r.stderr.is_none(), "{:?}", r.stderr);
+    item_in(&r.lines, "a", "keep changed");
+    total_in(&r.lines, "apply", 0, 2, 0);
+    assert!(moved.join(".git").is_dir(), "the clone the walk judged is still on disk");
+    assert!(a.join(".git").is_dir(), "the clone put in its place is still on disk");
+    assert!(!b.exists());
 }
 
 #[test]
@@ -923,6 +1051,21 @@ fn sc_inner_cap_bin_the_real_inner_cap_keeps_the_huge_clone_and_the_next_is_dele
     assert!(a.is_dir() && !b.exists());
 }
 
+#[test]
+fn sc_tmp_cap_over_the_job_tmp_walk_cap_stops_the_run_before_any_line() {
+    // in-process with a small cap (no knob reaches the binary). A dry run: nothing is deleted either way.
+    let f = fix();
+    let a = f.clean("a");
+    for i in 0..10 {
+        fs::write(f.job_tmp.join(format!("loose-{i}")), b"x\n").unwrap();
+    }
+    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000 }, &|_| {});
+    assert_eq!(r.code, 3, "one entry over the cap stops the run: {:?}", r.lines);
+    assert_eq!(r.stderr.as_deref(), Some("scratch: over the job tmp walk cap; nothing was deleted"));
+    assert!(r.lines.is_empty(), "no item line and no total line: {:?}", r.lines);
+    assert!(a.is_dir());
+}
+
 // ---- the job tmp shape, links, names, sizes
 
 #[test]
@@ -946,7 +1089,7 @@ fn sc_outside_every_other_job_tmp_shape_is_refused_and_nothing_is_deleted() {
         cmd.args(f.applying());
         let o = cmd.output().unwrap();
         refused(&o, "job tmp is not <jobs root>/<id>/tmp");
-        private(&o);
+        private(&o, &f.t);
     }
     assert!(c.join(".git").is_dir() && sibling.join(".git").is_dir(), "every clone is still there");
 }
@@ -1114,6 +1257,126 @@ fn sc_local_remote_only_a_local_path_remote_inside_the_roots_keeps_the_clone() {
     drop(_gone);
 }
 
+#[test]
+fn sc_pushurl_a_push_url_inside_the_roots_keeps_the_clone_like_a_fetch_url() {
+    let f = fix();
+    // a bare repo outside every root, in a uniquely named folder under the build's own temp folder
+    let far_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hsc-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+    let _gone = Gone(far_dir.clone());
+    let in_jobs = f.jobs.join("job-1/rem.git");
+    bare_clone(&f.bare, &in_jobs);
+    bare_clone(&f.bare, &far_dir.join("rem.git"));
+    // a: its fetch URL is https, its push URL a bare repo inside the jobs root; a commit is pushed there only.
+    // The push updates the tracking ref, so the pushed check lets this clone go: the push URL is what keeps it.
+    let a = f.clean("a");
+    g(&a, &["config", "remote.origin.pushurl", &s(&in_jobs)]);
+    commit(&a, "pushed to the scratch target");
+    g(&a, &["push", "-q", "origin", "main"]);
+    assert_eq!(g(&in_jobs, &["log", "-1", "--format=%s"]), "pushed to the scratch target", "the scratch target holds the commit");
+    assert_eq!(g(&a, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: the pushed check alone lets this clone go");
+    // b: a push URL that exists outside the roots keeps nothing, like such a fetch URL
+    let b = f.clean("b");
+    g(&b, &["config", "remote.origin.pushurl", &s(&far_dir.join("rem.git"))]);
+    // c: a push URL that is not there
+    let c = f.clean("c");
+    g(&c, &["config", "remote.origin.pushurl", &s(&f.jobs.join("job-1/gone/rem.git"))]);
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep local-remote");
+    item(&o, "b", "deleted");
+    item(&o, "c", "keep local-remote");
+    total(&o, "apply", 1, 2, 0);
+    assert!(a.is_dir() && c.is_dir() && !b.exists());
+    drop(_gone);
+}
+
+#[test]
+fn sc_roots_the_quarantine_dir_tmp_and_a_file_url_are_judged_like_the_other_roots() {
+    let f = fix();
+    // the quarantine dir set in the config: a remote inside it keeps the clone
+    let q = f.t.0.join("q");
+    fs::create_dir_all(&q).unwrap();
+    let in_q = q.join("rem.git");
+    bare_clone(&f.bare, &in_q);
+    let in_jobs = f.jobs.join("job-1/rem.git");
+    bare_clone(&f.bare, &in_jobs);
+    let a = f.clean("a");
+    set_remote(&a, &s(&in_q));
+    // a `file:` URL is a local path too
+    let c = f.clean("c");
+    set_remote(&c, &format!("file://{}", s(&in_jobs)));
+    let b = f.clean("b");
+    let cfg = f.t.0.join("with-q.yaml");
+    fs::write(&cfg, cleanup_text(&f.jobs, &[format!("  quarantine_dir: {}", s(&q))])).unwrap();
+    let o = run_cmd(&cfg, &f.lanes, &f.lanes_config, &f.job_tmp, now_ms() + 3_600_000, &[]).args(f.applying()).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep local-remote");
+    item(&o, "b", "deleted");
+    item(&o, "c", "keep local-remote");
+    total(&o, "apply", 1, 2, 0);
+    assert!(a.is_dir() && c.is_dir() && !b.exists(), "a remote inside the quarantine dir, or spelled as a file URL, keeps its clone");
+    // a quarantine dir that is not there, or that is not a folder, refuses the run (never read as "not set")
+    let d = f.clean("d");
+    fs::write(f.t.0.join("afile"), b"x\n").unwrap();
+    for (name, phrase) in [("no-q", "quarantine dir cannot be resolved"), ("afile", "quarantine dir is not a directory")] {
+        let cfg = f.t.0.join(format!("with-{name}.yaml"));
+        fs::write(&cfg, cleanup_text(&f.jobs, &[format!("  quarantine_dir: {}", s(&f.t.0.join(name)))])).unwrap();
+        let o = run_cmd(&cfg, &f.lanes, &f.lanes_config, &f.job_tmp, now_ms() + 3_600_000, &[]).args(f.applying()).output().unwrap();
+        refused(&o, phrase);
+        assert!(d.is_dir(), "a refused run deletes nothing");
+    }
+    // the temp folder of the run inside the jobs root: refused (the git output files would be written in a root)
+    let mut cmd = f.cmd(now_ms() + 3_600_000, &[]);
+    cmd.args(f.applying()).env("TMPDIR", f.jobs.join("job-1"));
+    refused(&cmd.output().unwrap(), "the temp folder lies inside the jobs root");
+    assert!(d.is_dir());
+    // a remote directly in `/tmp` (kept whenever that folder exists), with the run's own temp folder elsewhere
+    if let Ok(tmp) = Path::new("/tmp").canonicalize() {
+        let dir = tmp.join(format!("hsc-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
+        fs::create_dir_all(&dir).unwrap();
+        let _gone = Gone(dir.clone());
+        bare_clone(&f.bare, &dir.join("rem.git"));
+        let e = f.clean("e");
+        set_remote(&e, &s(&dir.join("rem.git")));
+        let td = f.t.0.join("td");
+        fs::create_dir_all(&td).unwrap();
+        let mut cmd = f.cmd(now_ms() + 3_600_000, &[]);
+        cmd.args(f.applying()).env("TMPDIR", &td);
+        let o = cmd.output().unwrap();
+        assert_eq!(code(&o), 0, "{}", err(&o));
+        item(&o, "e", "keep local-remote");
+        assert!(e.is_dir(), "a remote in /tmp keeps its clone");
+        drop(_gone);
+    }
+}
+
+#[test]
+fn sc_only_live_a_live_ticket_name_is_kept_under_only_and_a_dotted_name_is_a_whole_name() {
+    let f = fix();
+    fs::write(f.lanes.join("lane-1"), lane_rec("tk")).unwrap();
+    // a depth-1 name with dots (the wrapper's `<t>.<d>.<d>` clone names) is a name like any other for --only
+    let dotted = f.clean("tk.1234.5678");
+    let other = f.clean("other");
+    let ts = now_ms() + 3_600_000;
+    // --only skips the busy check only: a live ticket still keeps its clone
+    let o = f.cmd(ts, &["--only", "tk.1234.5678"]).args(f.applying()).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "tk.1234.5678", "keep live-lane");
+    no_item(&o, "other");
+    total(&o, "apply", 0, 1, 0);
+    assert!(dotted.is_dir() && other.is_dir());
+    // the name is matched as a whole: neither `tk` nor `other` reaches `tk.1234.5678`
+    let o = f.cmd(ts, &["--only", "tk"]).args(f.applying()).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(lines(&o).len(), 1, "no entry is named: {:?}", lines(&o));
+    total(&o, "apply", 0, 0, 0);
+    let o = f.cmd(ts, &["--only", "other"]).args(f.applying()).output().unwrap();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "other", "deleted");
+    no_item(&o, "tk.1234.5678");
+    assert!(!other.exists() && dotted.is_dir(), "only the clone --only names is handled");
+}
+
 // ---- refusals, the record, privacy, usage
 
 fn strs(v: &[&str]) -> Vec<String> {
@@ -1222,14 +1485,32 @@ fn sc_refuse_each_refusal_is_exit_2_one_line_and_deletes_nothing() {
         assert_eq!(code(&o), 2, "{label}: stdout {:?} stderr {:?}", out(&o), err(&o));
         assert!(out(&o).is_empty(), "{label}: a refusal prints nothing on stdout");
         assert_eq!(err(&o), *want, "{label}: the refusal is one stderr line");
-        private_label(&o, label);
+        private_label(&o, label, &f.t);
     }
     assert!(a.is_dir() && a2.is_dir(), "nothing was deleted by a refused run");
 }
 
-fn private_label(o: &Output, label: &str) {
-    let (raw, canon) = roots();
-    assert!(!leaks(o, &raw) && !leaks(o, &canon), "{label}: a temp root was printed");
+fn private_label(o: &Output, label: &str, t: &Tmp) {
+    assert!(!leaks_scratch(o, t.name(), &temp_opens()), "{label}: a scratch path was printed");
+}
+
+#[test]
+fn sc_root_slash_a_jobs_root_that_resolves_to_the_filesystem_root_is_refused() {
+    let f = fix();
+    let a = f.clean("a");
+    // the config loader refuses a value that ends in `/`, so the filesystem root reaches the verb through a link
+    // to it. With `/<id>/tmp` the accepted shape under that root (on macOS `/private/tmp` is one), a run that
+    // took it would walk a real top-level folder of the disk: the refusal comes before the job tmp is looked at.
+    let link = f.t.0.join("slash");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    let cfg = f.t.0.join("slash.yaml");
+    fs::write(&cfg, format!("{CLEAN_CONFIG}\ncleanup:\n  jobs_root: {}\n  busy_minutes: 15\n", s(&link))).unwrap();
+    for tmp in [f.job_tmp.clone(), PathBuf::from("/no-such-id/tmp")] {
+        let o = run_cmd(&cfg, &f.lanes, &f.lanes_config, &tmp, now_ms() + 3_600_000, &[]).args(f.applying()).output().unwrap();
+        refused(&o, "jobs root may not be the filesystem root");
+        private(&o, &f.t);
+    }
+    assert!(a.is_dir() && !f.rec.exists(), "a refused run deletes nothing and writes no record");
 }
 
 #[test]
@@ -1312,16 +1593,23 @@ fn sc_privacy_no_output_line_holds_a_temp_root() {
     for o in [f.dry(&[]), f.apply(&[])] {
         assert_eq!(code(&o), 0, "{}", err(&o));
         assert!(lines(&o).len() >= 4);
-        private(&o);
+        private(&o, &f.t);
     }
     let mut cmd = f.cmd(now_ms() + 3_600_000, &[]);
     cmd.args(f.applying()).env("TMPDIR", f.jobs.join("job-1"));
-    private(&cmd.output().unwrap());
-    private(&f.cmd(now_ms() + 3_600_000, &[]).args(f.applying()).arg("--record").arg(s(&f.jobs.join("r.log"))).output().unwrap());
-    // the helper catches a leak: a child that prints the root is caught
-    let (raw, _) = roots();
-    let printing = Command::new("/bin/echo").arg(&raw).output().unwrap();
-    assert!(leaks(&printing, &raw), "the helper sees a printed root");
+    private(&cmd.output().unwrap(), &f.t);
+    private(&f.cmd(now_ms() + 3_600_000, &[]).args(f.applying()).arg("--record").arg(s(&f.jobs.join("r.log"))).output().unwrap(), &f.t);
+    // the helper, both ways. On this machine: a child that prints a path of the scratch folders is caught.
+    let printing = Command::new("/bin/echo").arg(&f.job_tmp).output().unwrap();
+    assert!(leaks_scratch(&printing, f.t.name(), &temp_opens()), "the helper sees a printed scratch path");
+    // On a runner's values (a temp folder of `/tmp`, where the bare temp root is part of the program's fixed
+    // words): a printed scratch path and a printed path into the temp folder are caught, and the fixed words are
+    // not a leak (a helper that looked for the bare `/tmp` refused them: the CI failure of round 2).
+    let says = |text: &str| Command::new("/bin/echo").arg(text).output().unwrap();
+    let runner = ["/tmp/".to_string()];
+    assert!(leaks_scratch(&says("/tmp/hsc-7-0/jobs/job-1/tmp"), "hsc-7-0", &runner), "a printed scratch path is a leak");
+    assert!(leaks_scratch(&says("cannot read /tmp/.harness-scratch-7-0.out"), "hsc-7-0", &runner), "a printed path into the temp folder is a leak");
+    assert!(!leaks_scratch(&says("scratch: job tmp is not <jobs root>/<id>/tmp"), "hsc-7-0", &runner), "the fixed words are no leak");
     assert!(a.is_dir());
 }
 

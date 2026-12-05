@@ -904,6 +904,28 @@ fn local_path_of(url: &str, cand: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p.to_path_buf() } else { cand.join(p) })
 }
 
+/// The lines of a `git remote get-url` output, one URL each, as git prints them: an empty output is one empty URL
+/// (judged like any other, never skipped).
+fn url_lines(out: &[u8]) -> Vec<String> {
+    let body = out.strip_suffix(b"\n").unwrap_or(out);
+    body.split(|b| *b == b'\n').map(|l| String::from_utf8_lossy(l).trim().to_string()).collect()
+}
+
+/// Is a remote URL a local path that keeps the clone (`local-remote`), or one whose path cannot be looked at
+/// (`unreadable`)? A local path that exists outside the kept roots, and a URL that names no local path, keep nothing.
+fn local_remote(x: &Ctx, url: &str, cand: &Path) -> Option<&'static str> {
+    let p = local_path_of(url, cand)?;
+    match fs::symlink_metadata(&p) {
+        Err(e) if not_found(&e) => return Some("local-remote"),
+        Err(_) => return Some(UNREADABLE),
+        Ok(_) => {}
+    }
+    let Ok(canon) = p.canonicalize() else {
+        return Some(UNREADABLE);
+    };
+    x.local_roots.iter().any(|r| canon.starts_with(r)).then_some("local-remote")
+}
+
 /// The ignored entries of one `git status --porcelain -z --ignored=matching` output that are not build output: an
 /// ignored path is build output only inside a `target` folder holding the cargo cache tag, or inside a folder named
 /// `node_modules`. Any other ignored path keeps the clone (`ignored-files`); else `Delete`.
@@ -957,7 +979,12 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
     if let Some(reason) = kept {
         return (Keep(reason), bytes);
     }
-    if x.alt.unreadable || x.alt.named(c) || c.depends {
+    if x.alt.unreadable {
+        // an alternates entry that exists but cannot be read: every candidate is kept, since any of them could be
+        // the source it names; the reason is the failure of this read
+        return (Keep(UNREADABLE), bytes);
+    }
+    if x.alt.named(c) || c.depends {
         return (Keep("alternates-source"), bytes);
     }
     match live_hit(c, live, x.limits.inner_visited) {
@@ -1013,22 +1040,19 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
     if names.is_empty() {
         return (Keep("no-remote"), bytes);
     }
+    // every URL of every remote: all its fetch URLs and all its push URLs (a `pushurl` of its own included). A
+    // push updates the tracking refs the pushed check reads, so a commit pushed to a local push target only is
+    // pushed for that check: the push URLs are judged exactly like the fetch URLs. Any one that fails keeps the clone.
     for name in &names {
-        let Some(url) = run(&["remote", "get-url", name]) else {
-            return (Keep(GIT_FAILED), bytes);
-        };
-        let url = String::from_utf8_lossy(&url.out).trim().to_string();
-        let Some(p) = local_path_of(&url, &c.path) else { continue };
-        match fs::symlink_metadata(&p) {
-            Err(e) if not_found(&e) => return (Keep("local-remote"), bytes),
-            Err(_) => return (Keep(UNREADABLE), bytes),
-            Ok(_) => {}
-        }
-        let Ok(canon) = p.canonicalize() else {
-            return (Keep(UNREADABLE), bytes);
-        };
-        if x.local_roots.iter().any(|r| canon.starts_with(r)) {
-            return (Keep("local-remote"), bytes);
+        for flags in [&["--all"][..], &["--push", "--all"][..]] {
+            let Some(urls) = run(&[&["remote", "get-url"][..], flags, &[name.as_str()]].concat()) else {
+                return (Keep(GIT_FAILED), bytes);
+            };
+            for url in url_lines(&urls.out) {
+                if let Some(reason) = local_remote(x, &url, &c.path) {
+                    return (Keep(reason), bytes);
+                }
+            }
         }
     }
     // pushed = reachable from the clone's own remote-tracking refs, no fetch
