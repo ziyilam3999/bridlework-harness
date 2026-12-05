@@ -837,7 +837,8 @@ fn chdir_verified(comp: &std::ffi::OsStr) -> Result<Step, Stop> {
 /// stat-then-open walk followed a child swapped for a link between the stat and the `read_dir`, deleting every
 /// file in the link's target OUTSIDE the roots, 3 of 3 trials). A symlink entry is unlinked as the link only
 /// (the `node_modules` rule); an absent path deletes nothing (the clean no-op re-run).
-fn walk_and_delete(anchor: &Path, intermediates: &[std::ffi::OsString], final_name: &std::ffi::OsStr) -> Result<(), Stop> {
+/// `pub(crate)`: `scratch.rs` deletes a scratch clone through this same path and no other (the crate's one delete).
+pub(crate) fn walk_and_delete(anchor: &Path, intermediates: &[std::ffi::OsString], final_name: &std::ffi::OsStr) -> Result<(), Stop> {
     if let Step::Absent = chdir_verified(anchor.as_os_str())? {
         return Ok(()); // the root vanished since validation: nothing there, the clean no-op
     }
@@ -967,7 +968,8 @@ pub fn delete_listed(a: &DeleteArgs) -> Result<String, Stop> {
 /// from procfs; an unreadable answer (no procfs, an odd container) is a refusal, never a pass. The child verbs
 /// `harness quarantine delete-listed` and `harness quarantine drop-build` are single-threaded by construction, so
 /// the library callers (P1B-14 teardown, the later wrapper finish step) run them as their own processes.
-fn refuse_unless_single_thread() -> Result<(), Stop> {
+/// `pub(crate)`: `scratch.rs` calls it right before each of its deletes (it changes the working directory the same way).
+pub(crate) fn refuse_unless_single_thread() -> Result<(), Stop> {
     #[cfg(target_os = "macos")]
     let alone = {
         // One of the crate's two `unsafe` blocks (the other is `renameat` in the sweep's move): one call into
@@ -1012,9 +1014,9 @@ const DROP_MAX_VISITED: usize = 200_000;
 const DROP_MAX_DEPTH: usize = 16;
 
 /// The cache tag file name (the cache directory tag standard; the tag cargo writes).
-const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+pub(crate) const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
 /// The cache tag signature line, newline included: the first line the standard (and cargo) writes.
-const CACHE_TAG_SIG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
+pub(crate) const CACHE_TAG_SIG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
 
 /// One parsed `quarantine drop-build` command line. `dry_run` set means the walk runs and nothing is removed.
 pub struct DropArgs {
@@ -1146,7 +1148,7 @@ fn manifest_present(md: &Path, oid: &str) -> Result<bool, Stop> {
 /// Read the cache tag at `p`: opened with no link follow and no blocking (`O_NOFOLLOW | O_NONBLOCK`), the
 /// handle must be a regular file, at most 64 bytes read, and the bytes must start with the signature line.
 /// Any miss is `false`: the `target` folder is kept.
-fn cache_tag_ok(p: &Path) -> bool {
+pub(crate) fn cache_tag_ok(p: &Path) -> bool {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt;
     let Ok(f) = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW | O_NONBLOCK).open(p) else {

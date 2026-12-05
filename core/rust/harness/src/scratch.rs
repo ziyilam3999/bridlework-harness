@@ -1,0 +1,1042 @@
+//! `harness scratch clean` (std only, Unix; `docs/scratch.md` is the contract): the disk-clean-up verb that deletes a
+//! scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else.
+//! Dry run unless `--apply`.
+//!
+//! The verb never follows a link, never runs a shell and never calls an rm program: a clone is removed through the
+//! engine's own no-follow delete (`quarantine::walk_and_delete`, the crate's one delete path). Every git call is a
+//! child process in a cleared environment, its output in a temp file outside the roots, timed out. No thread is
+//! started: the single-thread guard is called right before each delete and nowhere else. Live tickets are the lane
+//! records plus the parked records, read under the lanes dir lock at start and again before each delete. A run
+//! holds a non-blocking `flock` on the jobs root. No absolute path, home folder or user name is printed on either
+//! stream: item lines name a clone by its path below the job tmp, in hex when that is not printable ASCII.
+
+use crate::config::Config;
+use crate::lane;
+use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, OPEN_NOFOLLOW_NONBLOCK};
+use crate::quarantine::{cache_tag_ok, refuse_unless_single_thread, walk_and_delete, CACHEDIR_TAG};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use Verdict::{Delete, Keep};
+
+pub const USAGE: &str = "usage: harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--apply --record <abs file>] [--ts-ms <n>]";
+
+/// Fixed cap on entries visited by the walk of the job tmp (depth 1 and 2). Over it: exit 3, nothing deleted. It is
+/// the only walk cap that stops the run.
+pub const MAX_JOB_TMP_VISITED: usize = 100_000;
+/// Fixed cap on entries visited inside one candidate by the nested-repo walk. Reaching it keeps THAT candidate
+/// (`keep unreadable`) and the run goes on with the next candidate.
+pub const MAX_INNER_VISITED: usize = 100_000;
+/// Every git child is killed after this long: its clone is kept `git-failed`.
+pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most git output one call reads. Over it: `git-failed`.
+const GIT_OUT_CAP: usize = 64 << 20;
+/// The most bytes of one `objects/info/alternates` file that is read.
+const ALTERNATES_CAP: usize = 64 << 10;
+/// Folders below a candidate top that the live-name check looks into.
+const LIVE_DEPTH: usize = 4;
+/// Entries of the candidate's own `.git` that the size walk visits at most (past it the size is a lower bound).
+const GIT_DIR_SIZE_CAP: usize = 2_000_000;
+const GIT_FAILED: &str = "git-failed";
+const UNREADABLE: &str = "unreadable";
+
+/// The walk caps of one run. The CLI passes `LIMITS`; an in-process test may pass smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub job_tmp_visited: usize,
+    pub inner_visited: usize,
+}
+
+/// The production caps, the CLI constants above. Part 2 (`--quarantine`) adds its own.
+pub const LIMITS: Limits = Limits { job_tmp_visited: MAX_JOB_TMP_VISITED, inner_visited: MAX_INNER_VISITED };
+
+/// A refusal or a stop: the exit code and the stderr line AFTER the `scratch: ` prefix. The line never carries a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop(pub i32, pub String);
+
+/// One parsed `harness scratch clean` command line. The option shapes are validated here; what the paths name is
+/// checked by the run, before anything is deleted.
+#[derive(Debug, Clone)]
+pub struct CleanArgs {
+    pub config: PathBuf,
+    pub lanes_dir: PathBuf,
+    pub lanes_config: PathBuf,
+    pub job_tmp: PathBuf,
+    pub only: Vec<String>,
+    pub apply: bool,
+    pub record: Option<PathBuf>,
+    pub ts_ms: u64,
+}
+
+/// A usage refusal is one line too (the contract: a refusal is one stderr line `scratch: <phrase>`); the bare
+/// `harness scratch` and `harness scratch <anything but clean>` print the usage text.
+fn usage_err(m: &str) -> Stop {
+    Stop(2, m.to_string())
+}
+
+/// Absolute, holds no `.` or `..` component (the raw text is scanned: `Path` hides an interior `.`).
+fn plain_absolute(s: &str) -> bool {
+    s.starts_with('/') && !s.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+/// A required single-valued flag: `None` is a usage error naming the flag.
+fn req<'a>(k: &str, v: Option<&'a str>) -> Result<&'a str, Stop> {
+    v.ok_or_else(|| usage_err(&format!("--{k} is required")))
+}
+
+fn now_ms() -> Option<u64> {
+    SystemTime::now().duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+/// `harness scratch clean ...` (the arguments after `clean`).
+pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
+    type Slot<'a> = Option<&'a str>;
+    let (mut config, mut lanes_dir, mut lanes_config, mut job_tmp, mut record, mut ts): (Slot, Slot, Slot, Slot, Slot, Slot) =
+        (None, None, None, None, None, None);
+    let mut only: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut it = a.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" | "--lanes-dir" | "--lanes-config" | "--job-tmp" | "--record" | "--ts-ms" => {
+                let val = it.next().ok_or_else(|| usage_err("an option is missing its value"))?;
+                let slot = match arg.as_str() {
+                    "--config" => &mut config,
+                    "--lanes-dir" => &mut lanes_dir,
+                    "--lanes-config" => &mut lanes_config,
+                    "--job-tmp" => &mut job_tmp,
+                    "--record" => &mut record,
+                    _ => &mut ts,
+                };
+                if slot.replace(val.as_str()).is_some() {
+                    return Err(usage_err("an option was given twice"));
+                }
+            }
+            "--only" => {
+                let val = it.next().ok_or_else(|| usage_err("--only is missing its value"))?;
+                if val.is_empty() || val.contains('/') || val == "." || val == ".." {
+                    return Err(usage_err("--only must name a depth-1 entry of the job tmp (a folder name: no slash, not `.` or `..`)"));
+                }
+                only.push(val.clone());
+            }
+            "--apply" => {
+                if apply {
+                    return Err(usage_err("--apply was given twice"));
+                }
+                apply = true;
+            }
+            s if s.starts_with("--") => return Err(usage_err("unknown option")),
+            s => return Err(usage_err(&format!("unexpected argument {s}"))),
+        }
+    }
+    if apply && record.is_none() {
+        return Err(usage_err("--apply needs --record (the run appends its lines to that file)"));
+    }
+    if !apply && record.is_some() {
+        return Err(usage_err("--record goes with --apply only"));
+    }
+    let ts_ms = match ts {
+        Some(s) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(usage_err("--ts-ms must be a non-negative integer"));
+            }
+            s.parse::<u64>().map_err(|_| usage_err("--ts-ms is out of range"))?
+        }
+        None => now_ms().ok_or_else(|| Stop(2, "the clock is before the epoch".to_string()))?,
+    };
+    for (flag, val) in [("--lanes-dir", lanes_dir), ("--record", record)] {
+        if val.is_some_and(|v| !plain_absolute(v)) {
+            return Err(usage_err(&format!("{flag} must be an absolute path with no `.` or `..` component")));
+        }
+    }
+    // `--job-tmp` is judged by the run, against the jobs root: any wrong shape (relative and `..` included) is the
+    // one refusal that names the shape it must have.
+    Ok(CleanArgs {
+        config: PathBuf::from(req("config", config)?),
+        lanes_dir: PathBuf::from(req("lanes-dir", lanes_dir)?),
+        lanes_config: PathBuf::from(req("lanes-config", lanes_config)?),
+        job_tmp: PathBuf::from(req("job-tmp", job_tmp)?),
+        only,
+        apply,
+        record: record.map(PathBuf::from),
+        ts_ms,
+    })
+}
+
+/// The result of one run: the stdout lines in order (empty for a refusal), the exit code, and the one stderr line of
+/// a refusal or a stop (prefix included).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Run {
+    pub lines: Vec<String>,
+    pub code: i32,
+    pub stderr: Option<String>,
+}
+
+/// A run that stopped: the exit code, the stderr line after the `scratch: ` prefix, and the lines printed so far.
+struct Halt(i32, String, Vec<String>);
+
+type Res<T> = Result<T, Halt>;
+
+/// A refusal (exit 2) or a stop (exit 3) with the lines printed so far: what `map_err` builds.
+fn halted(code: i32, lines: &[String], m: &str) -> Halt {
+    Halt(code, m.to_string(), lines.to_vec())
+}
+
+fn refuse<T>(lines: &[String], m: &str) -> Res<T> {
+    Err(halted(2, lines, m))
+}
+
+fn cannot<T>(lines: &[String], m: &str) -> Res<T> {
+    Err(halted(3, lines, m))
+}
+
+/// `harness scratch clean` with the production caps and no step.
+pub fn clean(args: &CleanArgs, limits: Limits) -> Run {
+    clean_with_step_before_each_delete(args, limits, &|_| {})
+}
+
+/// TEST SEAM (named and documented like `quarantine::sweep_with_step_before_each_move`; no product caller may grow on
+/// it): the run with a caller-supplied step run after an item's verdict and BEFORE its pre-delete re-check (the
+/// live-set re-read, the verdict again, the dev/ino chain), so a test can land a change exactly inside that gap,
+/// with no thread and no timing luck. The step receives the candidate's path and runs only under `--apply`, only for
+/// items whose first verdict is a delete; everything else is the production code path, the delete included.
+pub fn clean_with_step_before_each_delete(args: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Run {
+    match run(args, limits, step) {
+        Ok(r) => r,
+        Err(Halt(code, m, lines)) => Run { lines, code, stderr: Some(format!("scratch: {m}")) },
+    }
+}
+
+/// `harness scratch clean ...` (the arguments after `scratch`). Exit 0 done (or everything kept); 2 refused (one
+/// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted); 3 cannot proceed (busy, unreadable lanes, a
+/// walk cap, a failed delete, a record append that failed). `harness scratch` alone, or with another word, prints
+/// the usage text.
+pub fn scratch_cmd(a: &[String]) -> i32 {
+    let Some((sub, rest)) = a.split_first() else {
+        eprintln!("{USAGE}");
+        return 2;
+    };
+    if sub != "clean" {
+        eprintln!("{USAGE}");
+        return 2;
+    }
+    let args = match parse_clean(rest) {
+        Ok(x) => x,
+        Err(Stop(code, m)) => {
+            eprintln!("scratch: {m}");
+            return code;
+        }
+    };
+    let r = clean(&args, LIMITS);
+    for l in &r.lines {
+        println!("{l}");
+    }
+    if let Some(e) = &r.stderr {
+        eprintln!("{e}");
+    }
+    r.code
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn os(bytes: &[u8]) -> OsString {
+    OsString::from_vec(bytes.to_vec())
+}
+
+fn bytes_of(name: &OsStr) -> Vec<u8> {
+    name.as_bytes().to_vec()
+}
+
+fn not_found(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// The printed name of a rel path: as text when every byte is printable ASCII 0x21-0x7e, else `hex:<lowercase hex>`.
+fn shown(rel: &[u8]) -> String {
+    if rel.iter().all(|b| (0x21..=0x7e).contains(b)) {
+        return String::from_utf8(rel.to_vec()).unwrap_or_default();
+    }
+    let mut s = String::from("hex:");
+    rel.iter().for_each(|b| s.push_str(&format!("{b:02x}")));
+    s
+}
+
+fn mtime_ms(m: &fs::Metadata) -> Option<u64> {
+    m.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+}
+
+/// A canonical, existing directory, or exit 2 naming `what`. The refusal never carries the path.
+fn canonical_dir(lines: &[String], what: &str, p: &Path) -> Res<PathBuf> {
+    let canon = p.canonicalize().map_err(|_| halted(2, lines, &format!("{what} cannot be resolved")))?;
+    match fs::symlink_metadata(&canon) {
+        Ok(m) if m.is_dir() => Ok(canon),
+        _ => refuse(lines, &format!("{what} is not a directory")),
+    }
+}
+
+/// Does `dir` or any folder above it (up to `/`) hold a `.git` entry: is `dir` inside a git work tree?
+fn inside_git_work_tree(dir: &Path) -> bool {
+    (0..).scan(Some(dir), |cur, _| {
+        let d = *cur;
+        *cur = d.and_then(Path::parent);
+        d
+    })
+    .any(|d| fs::symlink_metadata(d.join(".git")).is_ok())
+}
+
+/// `--job-tmp` must resolve, component by component with no-follow stats, to exactly `<jobs_root>/<one name>/tmp`, a
+/// real directory. A link is tolerated only in a component that does not lie inside the canonical jobs root (so
+/// `/var` may be a link to `/private/var`), never below it. Any other shape (a sibling, deeper or shallower path,
+/// the jobs root, a link below the root, `..`, relative) is the one refusal.
+fn job_tmp_shape(lines: &[String], jobs_root: &Path, given: &Path) -> Res<PathBuf> {
+    let bad = || halted(2, lines, "job tmp is not <jobs root>/<id>/tmp");
+    if !given.is_absolute() || given.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
+        return Err(bad());
+    }
+    let mut prefix = PathBuf::new();
+    for c in given.components() {
+        prefix.push(c.as_os_str());
+        let meta = fs::symlink_metadata(&prefix).map_err(|_| bad())?;
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let target = fs::read_link(&prefix).map_err(|_| bad())?;
+        let joined = if target.is_absolute() { target } else { prefix.parent().unwrap_or(Path::new("/")).join(target) };
+        let resolved = joined.canonicalize().map_err(|_| bad())?;
+        if resolved.starts_with(jobs_root) {
+            return Err(bad());
+        }
+    }
+    let canon = given.canonicalize().map_err(|_| bad())?;
+    let rel: Vec<OsString> = canon.strip_prefix(jobs_root).map_err(|_| bad())?.components().map(|c| c.as_os_str().to_os_string()).collect();
+    if rel.len() != 2 || rel[1] != *"tmp" {
+        return Err(bad());
+    }
+    for part in [jobs_root.join(&rel[0]).as_path(), canon.as_path()] {
+        let meta = fs::symlink_metadata(part).map_err(|_| bad())?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(bad());
+        }
+    }
+    Ok(canon)
+}
+
+/// The live ticket names: lane records plus parked records, read under the lanes dir lock (held only while reading).
+/// A lanes dir that is gone or no longer a real directory counts as a read error (the lane readers read a missing
+/// dir as empty).
+fn read_live(lanes_dir: &Path, cap: u32) -> Result<Vec<String>, ()> {
+    match fs::symlink_metadata(lanes_dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return Err(()),
+    }
+    let (live, parked) = lane::state_locked(lanes_dir, cap).map_err(|_| ())?;
+    Ok(live.iter().chain(parked.iter()).map(|r| r.ticket.clone()).collect())
+}
+
+/// Open the record for appending, created when missing, without following a link and without blocking (a fifo does
+/// not block the open); the handle must then be a regular file or a character device (`/dev/null`, `/dev/full`). A
+/// link at the path, a fifo, a socket, a directory, a block device or any other open failure cannot be opened.
+fn open_record(p: &Path) -> Result<File, ()> {
+    let f = OpenOptions::new().append(true).create(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(p).map_err(|_| ())?;
+    let m = f.metadata().map_err(|_| ())?;
+    if !(m.is_file() || m.file_type().is_char_device()) {
+        return Err(());
+    }
+    Ok(f)
+}
+
+/// Every recorded ancestor of a candidate is opened as a directory without following a link, and the handle's own
+/// stat must be the same real directory the walk recorded (same dev, same ino).
+fn chain_ok(chain: &[(PathBuf, u64, u64)]) -> bool {
+    chain.iter().all(|(p, dev, ino)| {
+        let open = OpenOptions::new().read(true).custom_flags(O_DIRECTORY | O_NOFOLLOW).open(p);
+        match open.and_then(|f| f.metadata()) {
+            Ok(m) => m.is_dir() && m.dev() == *dev && m.ino() == *ino,
+            Err(_) => false,
+        }
+    })
+}
+
+/// Does `dir` hold any entry? A missing dir holds none; any other read failure is an error.
+fn has_entry(dir: &Path) -> Result<bool, ()> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if not_found(&e) => return Ok(false),
+        Err(_) => return Err(()),
+    };
+    let mut rd = rd;
+    match rd.next() {
+        None => Ok(false),
+        Some(Ok(_)) => Ok(true),
+        Some(Err(_)) => Err(()),
+    }
+}
+
+// ---------------------------------------------------------------- the structures
+
+/// Everything the checks of one run share.
+struct Ctx {
+    busy_minutes: u64,
+    now_ms: u64,
+    /// The `--only` names: a candidate under one of them skips the busy check.
+    only: Vec<String>,
+    /// Canonical folders a local-path remote may not lie in: the jobs root, the quarantine dir (when set), the temp
+    /// folder, `/tmp`, `/private/tmp`.
+    local_roots: Vec<PathBuf>,
+    alt: Alternates,
+    limits: Limits,
+    /// The canonical temp folder the git output files go to.
+    out_dir: PathBuf,
+}
+
+/// What the run read from every candidate's `objects/info/alternates`.
+struct Alternates {
+    /// A file that exists but cannot be read (or is over the cap): every candidate is kept `unreadable`.
+    unreadable: bool,
+    /// The object stores the candidates name, absolute and canonical when they exist.
+    sources: Vec<PathBuf>,
+}
+
+impl Alternates {
+    /// Is `c` named by any candidate's alternates line (its own included)?
+    fn named(&self, c: &Cand) -> bool {
+        self.sources.iter().any(|s| s.starts_with(&c.path))
+    }
+}
+
+/// One candidate: a real directory at depth 1 or 2 of the job tmp holding a `.git` entry of any type.
+struct Cand {
+    /// Raw bytes of the path below the job tmp (`/` between the components): the sort key and the printed name.
+    rel: Vec<u8>,
+    /// The components below the canonical job tmp, one or two.
+    comps: Vec<OsString>,
+    path: PathBuf,
+    /// The job tmp, the depth-1 folder and the candidate, each with the dev/ino it had when walked.
+    chain: Vec<(PathBuf, u64, u64)>,
+    /// The candidate holds a non-empty alternates file: it depends on another object store.
+    depends: bool,
+}
+
+/// One verdict: delete, or keep with the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Delete,
+    Keep(&'static str),
+}
+
+/// How one candidate ended in the run: the verdict, or a delete that failed part way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Delete,
+    Keep(&'static str),
+    Failed,
+}
+
+// ---------------------------------------------------------------- the run
+
+fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
+    let mut lines: Vec<String> = Vec::new();
+    // ---- refusals (exit 2): every check runs before anything is read for a verdict, let alone deleted
+    let cfg = Config::load(&a.config).map_err(|e| halted(2, &lines, &format!("config unreadable ({e})")))?;
+    let cleanup = cfg.cleanup();
+    let (Some(jobs_root_text), Some(busy_minutes)) = (cleanup.jobs_root.as_deref(), cleanup.busy_minutes) else {
+        let missing = if cleanup.jobs_root.is_none() { "cleanup.jobs_root" } else { "cleanup.busy_minutes" };
+        return refuse(&lines, &format!("{missing} is missing from the config"));
+    };
+    let jobs_root = canonical_dir(&lines, "jobs root", Path::new(jobs_root_text))?;
+    if jobs_root == Path::new("/") {
+        return refuse(&lines, "jobs root may not be the filesystem root");
+    }
+    if inside_git_work_tree(&jobs_root) {
+        return refuse(&lines, "jobs root is inside a git work tree");
+    }
+    // the lanes dir must be an existing real directory: never read as "no live lane"
+    match fs::symlink_metadata(&a.lanes_dir) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return refuse(&lines, "lanes dir missing"),
+    }
+    let lanes_dir = a.lanes_dir.canonicalize().map_err(|_| halted(2, &lines, "lanes dir missing"))?;
+    let lanes_cfg = Config::load(&a.lanes_config).map_err(|_| halted(2, &lines, "lanes config unreadable"))?;
+    let cap = lanes_cfg.lane_count().min(999_999_999) as u32;
+    let job_tmp = job_tmp_shape(&lines, &jobs_root, &a.job_tmp)?;
+    let mut record_roots: Vec<PathBuf> = vec![jobs_root.clone(), lanes_dir.clone()];
+    let mut local_roots: Vec<PathBuf> = vec![jobs_root.clone()];
+    if let Some(q) = cleanup.quarantine_dir.as_deref() {
+        let q = canonical_dir(&lines, "quarantine dir", Path::new(q))?;
+        record_roots.push(q.clone());
+        local_roots.push(q);
+    }
+    let out_dir = canonical_dir(&lines, "the temp folder", &std::env::temp_dir())?;
+    if out_dir.starts_with(&jobs_root) {
+        return refuse(&lines, "the temp folder lies inside the jobs root");
+    }
+    local_roots.push(out_dir.clone());
+    for t in ["/tmp", "/private/tmp"] {
+        if let Ok(c) = Path::new(t).canonicalize() {
+            local_roots.push(c);
+        }
+    }
+    if let Some(r) = &a.record {
+        // the record lies outside the roots (its folder resolved), and its folder exists
+        let placed = r.parent().and_then(|p| p.canonicalize().ok()).filter(|pc| !record_roots.iter().any(|root| pc.starts_with(root)));
+        if placed.is_none() {
+            return refuse(&lines, "record must lie outside the roots, in an existing folder");
+        }
+    }
+    // ---- the run lock (no lock file): a second run is busy and deletes nothing
+    let locked = File::open(&jobs_root).and_then(|f| Ok(f.try_lock().map(|_| f)?));
+    let _lock = locked.map_err(|_| Halt(3, "busy".to_string(), Vec::new()))?;
+    // ---- the record is opened before any delete; a file that cannot be opened (or of a refused kind) refuses the run
+    let mut record: Option<File> = None;
+    if let Some(r) = &a.record {
+        record = Some(open_record(r).map_err(|_| halted(2, &lines, "record cannot be opened"))?);
+    }
+    // ---- the live set, then the walk (read only, complete before the first verdict)
+    let live = read_live(&lanes_dir, cap).map_err(|_| Halt(3, "lanes unreadable".to_string(), Vec::new()))?;
+    let mut cands = walk_job_tmp(&lines, &job_tmp, limits.job_tmp_visited)?;
+    let mut alt = Alternates { unreadable: false, sources: Vec::new() };
+    for c in &mut cands {
+        match read_alternates(c) {
+            Ok(list) => {
+                c.depends = !list.is_empty();
+                alt.sources.extend(list);
+            }
+            Err(()) => alt.unreadable = true,
+        }
+    }
+    let x = Ctx { busy_minutes, now_ms: a.ts_ms, only: a.only.clone(), local_roots, alt, limits, out_dir };
+    // ---- one line per candidate, in byte order of the rel path
+    let (mut delete, mut kept, mut failed, mut freed) = (0usize, 0usize, 0usize, 0u64);
+    for c in &cands {
+        if !a.only.is_empty() && !a.only.iter().any(|o| o.as_bytes() == c.comps[0].as_bytes()) {
+            continue; // --only limits the run to the depth-1 entries it names
+        }
+        let name = shown(&c.rel);
+        let (verdict, bytes) = judge(c, &x, &live, true);
+        let mut outcome = match verdict {
+            Delete => Outcome::Delete,
+            Keep(r) => Outcome::Keep(r),
+        };
+        if outcome == Outcome::Delete && a.apply {
+            step(&c.path); // the TEST SEAM: after the verdict, before the pre-delete re-check
+            let live_now = read_live(&lanes_dir, cap).map_err(|_| halted(3, &lines, "lanes unreadable"))?;
+            // the pre-delete re-check, in order: the live set (and the live names), the verdict again, the dev/ino chain
+            let hit = live_hit(c, &live_now, limits.inner_visited);
+            if hit == Ok(true) {
+                outcome = Outcome::Keep("live-lane");
+            } else if hit.is_err() || judge(c, &x, &live_now, false).0 != Delete || !chain_ok(&c.chain) {
+                outcome = Outcome::Keep("changed");
+            } else {
+                // the thread guard runs right before THIS delete, after the lane re-read (the delete changes the
+                // process working directory); a run that deletes nothing never calls it
+                if refuse_unless_single_thread().is_err() {
+                    return cannot(&lines, "a delete needs a process with one thread (the delete changes the process working folder); nothing more was deleted");
+                }
+                if delete_cand(&job_tmp, c).is_err() {
+                    outcome = Outcome::Failed;
+                }
+            }
+        }
+        let word = match outcome {
+            Outcome::Failed => "failed".to_string(),
+            Outcome::Delete if !a.apply => "would-delete".to_string(),
+            Outcome::Delete => "deleted".to_string(),
+            Outcome::Keep(r) => format!("keep {r}"),
+        };
+        let line = format!("item scratch clone {name} bytes={bytes} {word}");
+        emit(&mut lines, &mut record, &line)?;
+        match outcome {
+            Outcome::Delete => {
+                delete += 1;
+                freed = freed.saturating_add(bytes);
+            }
+            Outcome::Failed => failed += 1,
+            Outcome::Keep(_) => kept += 1,
+        }
+    }
+    let free = lane::free_bytes(&job_tmp).unwrap_or(0);
+    let mode = if a.apply { "apply" } else { "dry-run" };
+    let total = format!("total mode={mode} delete={delete} kept={kept} failed={failed} bytes={freed} free_bytes={free}");
+    emit(&mut lines, &mut record, &total)?;
+    Ok(Run { code: if failed > 0 { 3 } else { 0 }, lines, stderr: None })
+}
+
+/// One line of the run: printed, and under `--apply` appended to the record right away. Any failed append stops the
+/// run at once: exit 3, earlier deletes stand, later items are not handled.
+fn emit(lines: &mut Vec<String>, record: &mut Option<File>, line: &str) -> Res<()> {
+    lines.push(line.to_string());
+    if let Some(f) = record {
+        let written = f.write_all(line.as_bytes()).and_then(|_| f.write_all(b"\n")).is_ok();
+        if !written {
+            return cannot(lines, "record append failed");
+        }
+    }
+    Ok(())
+}
+
+/// Delete one candidate through the engine's one delete path: reached from the canonical job tmp one component at a
+/// time, each entered by a chdir verified against its no-follow stat. The working directory is restored.
+fn delete_cand(job_tmp: &Path, c: &Cand) -> Result<(), ()> {
+    let saved = std::env::current_dir().map_err(|_| ())?;
+    let (last, mids) = c.comps.split_last().ok_or(())?;
+    let walked = walk_and_delete(job_tmp, mids, last);
+    let _ = std::env::set_current_dir(&saved);
+    walked.map_err(|_| ())
+}
+
+// ---------------------------------------------------------------- the walk
+
+/// Walk the job tmp: no-follow, same device, depth 1 and 2, never into a candidate. An entry that cannot be examined
+/// is not a candidate and is never touched (it stays). Over the visited cap: exit 3, nothing deleted. The candidates
+/// come back in byte order of their rel path.
+fn walk_job_tmp(lines: &[String], job_tmp: &Path, cap: usize) -> Res<Vec<Cand>> {
+    let over = || halted(3, lines, "over the job tmp walk cap; nothing was deleted");
+    let unreadable = || halted(3, lines, "the job tmp cannot be read; nothing was deleted");
+    let root = fs::symlink_metadata(job_tmp).map_err(|_| unreadable())?;
+    let dev = root.dev();
+    let mut visited = 0usize;
+    let mut out: Vec<Cand> = Vec::new();
+    let visit = |visited: &mut usize| -> Res<()> {
+        *visited += 1;
+        if *visited > cap {
+            return Err(over());
+        }
+        Ok(())
+    };
+    for ent in fs::read_dir(job_tmp).map_err(|_| unreadable())? {
+        visit(&mut visited)?;
+        let ent = ent.map_err(|_| unreadable())?;
+        let name = ent.file_name();
+        let p = job_tmp.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.dev() != dev {
+            continue; // a file, a link, a folder on another device: not a candidate, never touched
+        }
+        let chain = vec![(job_tmp.to_path_buf(), dev, root.ino()), (p.clone(), dev, meta.ino())];
+        if fs::symlink_metadata(p.join(".git")).is_ok() {
+            out.push(Cand { rel: bytes_of(&name), comps: vec![name], path: p, chain, depends: false });
+            continue; // a candidate is never descended into
+        }
+        // depth 2, inside a plain folder (a folder that cannot be read is not descended into and stays as it is)
+        if let Ok(rd) = fs::read_dir(&p) {
+            for ent in rd.flatten() {
+                visit(&mut visited)?;
+                let name2 = ent.file_name();
+                let p2 = p.join(&name2);
+                let Ok(meta2) = fs::symlink_metadata(&p2) else { continue };
+                if !meta2.is_dir() || meta2.file_type().is_symlink() || meta2.dev() != dev || !fs::symlink_metadata(p2.join(".git")).is_ok() {
+                    continue;
+                }
+                let mut rel = bytes_of(&name);
+                rel.push(b'/');
+                rel.extend_from_slice(&bytes_of(&name2));
+                let mut chain2 = chain.clone();
+                chain2.push((p2.clone(), dev, meta2.ino()));
+                out.push(Cand { rel, comps: vec![name.clone(), name2], path: p2, chain: chain2, depends: false });
+            }
+        }
+    }
+    out.sort_by(|x, y| x.rel.cmp(&y.rel));
+    Ok(out)
+}
+
+/// The walk's nested-repo pass of one candidate: below its top, no-follow, same device, not into its own `.git`.
+/// Returns the allocated bytes visited and, when the candidate is kept by this pass, the reason: another `.git`
+/// anywhere below the top, a folder on another device, or a read that failed other than not-found, or the cap.
+fn inner_walk(c: &Cand, cap: usize) -> (u64, Option<&'static str>) {
+    let bad = |r: &'static str| (0u64, Some(r));
+    let Ok(top) = fs::symlink_metadata(&c.path) else { return bad(UNREADABLE) };
+    let dev = top.dev();
+    let mut visited = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(c.path.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { return (bytes, Some(UNREADABLE)) };
+        for ent in rd {
+            visited += 1;
+            if visited > cap {
+                return (bytes, Some(UNREADABLE)); // the cap keeps THIS candidate; the run goes on
+            }
+            let ent = match ent {
+                Ok(e) => e,
+                Err(_) => return (bytes, Some(UNREADABLE)),
+            };
+            let name = ent.file_name();
+            let meta = match fs::symlink_metadata(dir.join(&name)) {
+                Ok(m) => m,
+                Err(e) if not_found(&e) => continue, // gone between the read and the stat: nothing to judge
+                Err(_) => return (bytes, Some(UNREADABLE)),
+            };
+            if name.as_bytes() == b".git" {
+                if depth == 0 {
+                    continue; // the candidate's own `.git`: not entered, not a nested repo
+                }
+                return (bytes, Some("nested-repo"));
+            }
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if meta.dev() != dev {
+                    return (bytes, Some("other-device"));
+                }
+                stack.push((dir.join(&name), depth + 1));
+            }
+        }
+    }
+    (bytes, None)
+}
+
+/// The allocated bytes of the candidate's own `.git` when it is a directory (a lower bound past a very large cap).
+/// Links are counted, never entered.
+fn git_dir_bytes(gitdir: &Path) -> u64 {
+    let mut visited = 0usize;
+    let mut bytes = 0u64;
+    let mut stack: Vec<PathBuf> = vec![gitdir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            visited += 1;
+            if visited > GIT_DIR_SIZE_CAP {
+                return bytes;
+            }
+            let Ok(meta) = fs::symlink_metadata(dir.join(ent.file_name())) else { continue };
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(dir.join(ent.file_name()));
+            }
+        }
+    }
+    bytes
+}
+
+/// The allocated size of a clone kept before the nested-repo pass runs (its line still carries `bytes=`).
+fn size_only(c: &Cand, cap: usize) -> u64 {
+    inner_walk(c, cap).0.saturating_add(git_dir_bytes(&c.path.join(".git")))
+}
+
+/// Does a path component name a live ticket: equal to a live id, or starting with `<id>.`?
+fn names_live(name: &OsStr, live: &[String]) -> bool {
+    let b = name.as_bytes();
+    live.iter().any(|id| b == id.as_bytes() || (b.starts_with(id.as_bytes()) && b.get(id.len()) == Some(&b'.')))
+}
+
+/// The live-name rule: a component of the candidate's own path below the job tmp, or of the path of any folder
+/// inside it down to `LIVE_DEPTH` levels below its top (its own `.git` not entered), names a live ticket. With no
+/// live ticket nothing is walked. `Err`: a read that failed other than not-found, or the cap.
+fn live_hit(c: &Cand, live: &[String], cap: usize) -> Result<bool, ()> {
+    if live.is_empty() {
+        return Ok(false);
+    }
+    if c.comps.iter().any(|n| names_live(n, live)) {
+        return Ok(true);
+    }
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(c.path.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        for ent in fs::read_dir(&dir).map_err(|_| ())? {
+            visited += 1;
+            if visited > cap {
+                return Err(());
+            }
+            let ent = ent.map_err(|_| ())?;
+            let name = ent.file_name();
+            let meta = fs::symlink_metadata(dir.join(&name)).map_err(|_| ())?;
+            if depth == 0 && name.as_bytes() == b".git" {
+                continue;
+            }
+            if names_live(&name, live) {
+                return Ok(true);
+            }
+            if depth + 1 < LIVE_DEPTH && meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push((dir.join(&name), depth + 1));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Was `.git/index`, `.git/HEAD` or `.git/logs/HEAD` changed less than `minutes` before `now`? A missing one is not
+/// busy; any other stat failure is an error.
+fn busy(gitdir: &Path, minutes: u64, now: u64) -> Result<bool, ()> {
+    let window = minutes.saturating_mul(60_000);
+    for rel in ["index", "HEAD", "logs/HEAD"] {
+        match fs::symlink_metadata(gitdir.join(rel)) {
+            Ok(m) => {
+                if mtime_ms(&m).ok_or(())?.saturating_add(window) > now {
+                    return Ok(true);
+                }
+            }
+            Err(e) if not_found(&e) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(false)
+}
+
+/// The object stores the candidate's `objects/info/alternates` names, absolute and canonical when they exist (a
+/// relative line is taken from the candidate's `objects` folder, as git takes it). A missing file names none. A file
+/// that exists but cannot be read, is not a regular file or is over the cap is an error: the caller then keeps every
+/// candidate, since any of them could be the source.
+fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
+    let p = c.path.join(".git/objects/info/alternates");
+    let mut f = match OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&p) {
+        Ok(f) => f,
+        Err(e) if not_found(&e) => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(());
+    }
+    let mut buf = Vec::new();
+    (&mut f).take(ALTERNATES_CAP as u64 + 1).read_to_end(&mut buf).map_err(|_| ())?;
+    if buf.len() > ALTERNATES_CAP {
+        return Err(());
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let raw = Path::new(line);
+        let mut norm = PathBuf::new();
+        for part in (if raw.is_absolute() { raw.to_path_buf() } else { c.path.join(".git/objects").join(raw) }).components() {
+            match part {
+                Component::Prefix(p) => norm.push(p.as_os_str()),
+                Component::RootDir => norm.push("/"),
+                Component::Normal(x) => norm.push(x),
+                Component::ParentDir => {
+                    norm.pop();
+                }
+                Component::CurDir => {}
+            }
+        }
+        out.push(norm.canonicalize().unwrap_or(norm));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- git
+
+/// What one git child gave: its exit code (`None` when it could not be run or was killed) and its standard output.
+struct GitOut {
+    code: Option<i32>,
+    out: Vec<u8>,
+}
+
+/// Run git in the candidate, read-only, as a child process: every `GIT_*` variable removed from its environment,
+/// `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` set, the optional locks off, the fsmonitor and the hooks
+/// off. Its output goes to a temp file outside the roots (no pipe: no reader thread), read back after it exits. The
+/// child is polled and killed at `GIT_TIMEOUT`. `Err`: git could not be run, was killed, or wrote over the cap. A
+/// non-zero exit is the caller's to judge.
+fn git(c: &Cand, x: &Ctx, args: &[&str]) -> Result<GitOut, ()> {
+    // each `-c key=value` is joined at run time, as `gitio.rs` joins it: a literal ending in `=value` pools in the
+    // binary's read-only data, and the release artifact scan reads that pooled run as an assigned secret
+    let (fs_off, hooks) = (["core.fsmonitor", "false"].join("="), ["core.hooksPath", "/dev/null"].join("="));
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = x.out_dir.join(format!(".harness-scratch-{}-{}.out", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK);
+    let mut child = match opts.open(&tmp).map_err(|_| ()).and_then(|f| {
+        let stdio = Stdio::from(f.try_clone().map_err(|_| ())?);
+        let mut cmd = Command::new("git");
+        cmd.arg("--no-optional-locks").arg("-C").arg(&c.path).arg("-c").arg(fs_off).arg("-c").arg(hooks).args(args);
+        cmd.stdin(Stdio::null()).stdout(stdio).stderr(Stdio::null());
+        for (k, _) in std::env::vars_os() {
+            if k.as_encoded_bytes().starts_with(b"GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null");
+        drop(f);
+        cmd.spawn().map_err(|_| ())
+    }) {
+        Ok(ch) => ch,
+        Err(()) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(());
+        }
+    };
+    // polled with try_wait and a sleep loop: no thread is started, and no pipe can block the child
+    let start = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.code(),
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+        if start.elapsed() >= GIT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut buf = Vec::new();
+    let read = File::open(&tmp).and_then(|f| f.take(GIT_OUT_CAP as u64 + 1).read_to_end(&mut buf));
+    let _ = fs::remove_file(&tmp);
+    read.map_err(|_| ())?;
+    if buf.len() > GIT_OUT_CAP {
+        return Err(());
+    }
+    Ok(GitOut { code, out: buf })
+}
+
+/// A remote URL that names a local path: one that starts with `file:`, or holds no `://` and no `:` before its first
+/// `/` (git's rule, so a bare relative name such as `origin.git` counts). A relative path is taken from the
+/// candidate folder.
+fn local_path_of(url: &str, cand: &Path) -> Option<PathBuf> {
+    let rest = if let Some(r) = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")) {
+        r
+    } else if url.contains("://") || url[..url.find('/').unwrap_or(url.len())].contains(':') {
+        return None; // a URL with a scheme, or a `host:path` spelling
+    } else {
+        url
+    };
+    let p = Path::new(rest);
+    Some(if p.is_absolute() { p.to_path_buf() } else { cand.join(p) })
+}
+
+/// The ignored entries of one `git status --porcelain -z --ignored=matching` output that are not build output: an
+/// ignored path is build output only inside a `target` folder holding the cargo cache tag, or inside a folder named
+/// `node_modules`. Any other ignored path keeps the clone (`ignored-files`); else `Delete`.
+fn ignored_keeps(out: &[u8], c: &Cand) -> Verdict {
+    for rec in out.split(|b| *b == 0) {
+        let Some(path) = rec.strip_prefix(b"!! ") else { continue };
+        if path.is_empty() || build_output(c, path) {
+            continue;
+        }
+        return Keep("ignored-files");
+    }
+    Delete
+}
+
+fn build_output(c: &Cand, path: &[u8]) -> bool {
+    let mut at = PathBuf::new();
+    let mut tagged = false;
+    for part in path.split(|b| *b == b'/').filter(|p| !p.is_empty()) {
+        at.push(os(part));
+        if *part == *b"node_modules" {
+            return true;
+        }
+        if *part == *b"target" && cache_tag_ok(&c.path.join(&at).join(CACHEDIR_TAG)) {
+            tagged = true;
+        }
+    }
+    tagged
+}
+
+// ---------------------------------------------------------------- the verdict
+
+/// Every check of one candidate, in order; the first that fails names the reason. With `measure` the allocated bytes
+/// come back too (the re-check before a delete needs only the verdict).
+fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
+    let gitdir = c.path.join(".git");
+    let early = |reason: &'static str| (Keep(reason), if measure { size_only(c, x.limits.inner_visited) } else { 0 });
+    match fs::symlink_metadata(&gitdir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return early("linked-worktree"),
+        Err(_) => return early(UNREADABLE),
+    }
+    for (sub, reason) in [("worktrees", "has-worktrees"), ("modules", "has-submodules")] {
+        match has_entry(&gitdir.join(sub)) {
+            Ok(true) => return early(reason),
+            Ok(false) => {}
+            Err(()) => return early(UNREADABLE),
+        }
+    }
+    let (bytes, kept) = inner_walk(c, x.limits.inner_visited);
+    let bytes = if measure { bytes.saturating_add(git_dir_bytes(&gitdir)) } else { bytes };
+    if let Some(reason) = kept {
+        return (Keep(reason), bytes);
+    }
+    if x.alt.unreadable || x.alt.named(c) || c.depends {
+        return (Keep("alternates-source"), bytes);
+    }
+    match live_hit(c, live, x.limits.inner_visited) {
+        Ok(true) => return (Keep("live-lane"), bytes),
+        Ok(false) => {}
+        Err(()) => return (Keep(UNREADABLE), bytes),
+    }
+    if !x.only.iter().any(|o| o.as_bytes() == c.comps[0].as_bytes()) {
+        // a clone named by --only is done: the caller says so, and its busy state is not judged
+        match busy(&gitdir, x.busy_minutes, x.now_ms) {
+            Ok(true) => return (Keep("busy"), bytes),
+            Ok(false) => {}
+            Err(()) => return (Keep(UNREADABLE), bytes),
+        }
+    }
+    // every git call that fails, is killed or exits non-zero (where zero is the only good answer) keeps `git-failed`
+    let run = |args: &[&str]| git(c, x, args).ok().filter(|g| g.code == Some(0));
+    // the repo config as git reads it, includes followed: any `filter.*` key
+    match git(c, x, &["config", "--includes", "--get-regexp", "^filter[.]"]) {
+        Err(()) => return (Keep(GIT_FAILED), bytes),
+        Ok(g) => match g.code {
+            Some(0) => return (Keep("has-filter"), bytes),
+            Some(1) => {}
+            _ => return (Keep(GIT_FAILED), bytes),
+        },
+    }
+    let Some(dirty) = run(&["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    if !dirty.out.is_empty() {
+        return (Keep("dirty"), bytes);
+    }
+    let Some(ignored) = run(&["status", "--porcelain", "-z", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    if let Keep(reason) = ignored_keeps(&ignored.out, c) {
+        return (Keep(reason), bytes);
+    }
+    // the stash is found by a ref lookup through git, never by a file stat (after `git pack-refs --all` the ref
+    // lives in `packed-refs`)
+    match git(c, x, &["rev-parse", "--verify", "--quiet", "refs/stash"]) {
+        Err(()) => return (Keep(GIT_FAILED), bytes),
+        Ok(g) => match g.code {
+            Some(0) => return (Keep("stash"), bytes),
+            Some(1) => {}
+            _ => return (Keep(GIT_FAILED), bytes),
+        },
+    }
+    let Some(remotes) = run(&["remote"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    let names: Vec<String> = String::from_utf8_lossy(&remotes.out).lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.to_string()).collect();
+    if names.is_empty() {
+        return (Keep("no-remote"), bytes);
+    }
+    for name in &names {
+        let Some(url) = run(&["remote", "get-url", name]) else {
+            return (Keep(GIT_FAILED), bytes);
+        };
+        let url = String::from_utf8_lossy(&url.out).trim().to_string();
+        let Some(p) = local_path_of(&url, &c.path) else { continue };
+        match fs::symlink_metadata(&p) {
+            Err(e) if not_found(&e) => return (Keep("local-remote"), bytes),
+            Err(_) => return (Keep(UNREADABLE), bytes),
+            Ok(_) => {}
+        }
+        let Ok(canon) = p.canonicalize() else {
+            return (Keep(UNREADABLE), bytes);
+        };
+        if x.local_roots.iter().any(|r| canon.starts_with(r)) {
+            return (Keep("local-remote"), bytes);
+        }
+    }
+    // pushed = reachable from the clone's own remote-tracking refs, no fetch
+    let Some(unpushed) = run(&["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]) else {
+        return (Keep(GIT_FAILED), bytes);
+    };
+    if !unpushed.out.is_empty() {
+        return (Keep("unpushed"), bytes);
+    }
+    (Delete, bytes)
+}

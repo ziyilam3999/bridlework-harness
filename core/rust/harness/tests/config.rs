@@ -614,3 +614,82 @@ fn design_tier_brand_refused_without_echo() {
     let o = check(&t.file("twin.yaml", twin), &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
 }
+
+// ---- the OPTIONAL `cleanup` section (ticket scratch-clean-clones; docs/scratch.md)
+
+/// `valid()` plus a `cleanup` section holding `jobs_root` and `busy_minutes`; `extra` lines go inside the section.
+fn with_cleanup(extra: &str) -> String {
+    format!("{}\ncleanup:\n  jobs_root: /synthetic-jobs\n  busy_minutes: 120\n{extra}", valid())
+}
+
+#[test]
+fn cleanup_section_is_optional_and_a_full_config_with_it_still_passes_the_check() {
+    let t = Tmp::new();
+    // absent: every key is `None`, and the check passes exactly as before
+    assert_eq!(Config::parse(&valid()).unwrap().cleanup(), &harness::config::Cleanup::default());
+    let o = check(&t.file("ok.yaml", valid()), &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "config ok repos=0 shadow=ok\n");
+    // present with every key: the check still passes, and each value is read from the text
+    let text = with_cleanup("  quarantine_dir: /synthetic-quarantine\n  quarantine_age_days: 30\n  alarm_free_gb: 65\n  alarm_job_tmp_gb: 40\n");
+    let c = Config::parse(&text).unwrap().cleanup().clone();
+    assert_eq!(c.jobs_root.as_deref(), Some("/synthetic-jobs"));
+    assert_eq!(c.quarantine_dir.as_deref(), Some("/synthetic-quarantine"));
+    assert_eq!((c.quarantine_age_days, c.busy_minutes, c.alarm_free_gb, c.alarm_job_tmp_gb), (Some(30), Some(120), Some(65), Some(40)));
+    let o = check(&t.file("cleanup.yaml", &text), &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "config ok repos=0 shadow=ok\n", "the check prints the same line as without the section");
+    // the ends of each range load, and a value is not compiled in
+    let ends = with_cleanup("  quarantine_age_days: 365\n").replace("  busy_minutes: 120", "  busy_minutes: 1440");
+    let c = Config::parse(&ends).unwrap().cleanup().clone();
+    assert_eq!((c.quarantine_age_days, c.busy_minutes), (Some(365), Some(1440)));
+    let low = with_cleanup("  alarm_free_gb: 1\n  alarm_job_tmp_gb: 10000\n").replace("  busy_minutes: 120", "  busy_minutes: 1").replace("  jobs_root: /synthetic-jobs", "  jobs_root: /other-jobs");
+    let c = Config::parse(&low).unwrap().cleanup().clone();
+    assert_eq!((c.jobs_root.as_deref(), c.busy_minutes, c.alarm_free_gb, c.alarm_job_tmp_gb), (Some("/other-jobs"), Some(1), Some(1), Some(10000)));
+    assert_eq!(Config::parse(&with_cleanup("").replace("  quarantine_age_days: 30\n", "")).unwrap().cleanup().quarantine_age_days, None, "a key the file leaves out stays unset");
+}
+
+#[test]
+fn cleanup_unknown_key_repeat_relative_path_and_out_of_range_each_refuse_naming_the_key_never_the_value() {
+    let t = Tmp::new();
+    // (label, the line planted in the section, the stderr must hold)
+    let cases: Vec<(&str, String, &str)> = vec![
+        ("unknown key", with_cleanup("  zz_unknown: 1\n"), "key `zz_unknown`"),
+        ("unknown key holding the mark", with_cleanup(&format!("  {FOLDER}: 1\n")), "key `key`"),
+        ("repeated key", with_cleanup("  busy_minutes: 30\n"), "duplicate key"),
+        ("repeated path key", with_cleanup("  jobs_root: /synthetic-other\n"), "duplicate key"),
+        ("repeated range key", with_cleanup("  alarm_free_gb: 70\n  alarm_free_gb: 80\n"), "duplicate key"),
+        ("relative folder", with_cleanup("  quarantine_dir: synthetic-folder-0xA1\n"), "key `quarantine_dir`"),
+        ("relative folder with dot-dot", with_cleanup("  quarantine_dir: /synthetic-folder-0xA1/..\n"), "key `quarantine_dir`"),
+        ("a quoted folder", with_cleanup("  quarantine_dir: \"/synthetic-folder-0xA1\"\n"), "must not be quoted"),
+        ("a quoted number", with_cleanup("  alarm_free_gb: \"70\"\n"), "must not be quoted"),
+        ("age over 365", with_cleanup("  quarantine_age_days: 366\n"), "must be a whole number from 1 to 365"),
+        ("age zero", with_cleanup("  quarantine_age_days: 0\n"), "positive whole number"),
+        ("busy over 1440", with_cleanup("").replace("  busy_minutes: 120", "  busy_minutes: 1441"), "must be a whole number from 1 to 1440"),
+        ("free gb over 10000", with_cleanup("  alarm_free_gb: 10001\n"), "must be a whole number from 1 to 10000"),
+        ("job tmp gb zero", with_cleanup("  alarm_job_tmp_gb: 0\n"), "positive whole number"),
+        ("a word for a number", with_cleanup("  alarm_job_tmp_gb: many\n"), "positive whole number"),
+        ("a leading zero", with_cleanup("  alarm_job_tmp_gb: 040\n"), "positive whole number"),
+    ];
+    // each refusal names the line, the section and the key, and never carries the value
+    for (label, text, want) in &cases {
+        let o = check(&t.file("bad.yaml", text), &[]);
+        assert_eq!(code(&o), 2, "{label}: the check must refuse: stdout {:?} stderr {:?}", out(&o), err(&o));
+        assert!(out(&o).is_empty(), "{label}");
+        let e = err(&o);
+        assert!(e.contains(want), "{label}: stderr should hold {want:?}, got {e:?}");
+        assert!(e.contains("section `cleanup`") && e.contains("line "), "{label}: {e:?}");
+        for secret in [MARK, "synthetic-folder", "synthetic-other", "366", "1441", "10001", "040"] {
+            if text.contains(secret) {
+                assert!(!leaks(&o, secret), "{label}: leaked {secret:?}: {e:?}");
+            }
+        }
+    }
+    // the section cannot repeat
+    let o = check(&t.file("twice.yaml", format!("{}\ncleanup:\n  alarm_free_gb: 70\n", with_cleanup(""))), &[]);
+    refused_clean(&o);
+    assert!(err(&o).contains("duplicate section"), "{}", err(&o));
+    // twin: the same lines in range load
+    let o = check(&t.file("twin.yaml", with_cleanup("  alarm_free_gb: 10000\n")), &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+}

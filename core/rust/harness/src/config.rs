@@ -59,9 +59,19 @@ pub const DESIGN_TIER_KEY: &str = "factory.design_tier";
 
 /// The OPTIONAL section (ticket 3703): builder state a signer brief must not name. `<entry-name>: <text>`.
 const BUILDER_STATE: &str = "builder_state";
-const SECTIONS: [&str; 7] = ["repos", "budgets", "shadow", "lanes", "friction", "factory", BUILDER_STATE];
+/// The second OPTIONAL section (ticket scratch-clean-clones): `harness scratch clean` reads it; every other verb
+/// parses a file with or without it exactly as before. Each key is optional, at most once.
+const CLEANUP: &str = "cleanup";
+const SECTIONS: [&str; 8] = ["repos", "budgets", "shadow", "lanes", "friction", "factory", BUILDER_STATE, CLEANUP];
 /// Sections 0..REQUIRED_SECTIONS must be present; the rest are optional.
 const REQUIRED_SECTIONS: usize = 6;
+/// The range of each numeric `cleanup` key, in key order: the smallest and the largest value accepted.
+const CLEANUP_NUMBERS: [(&str, u64, u64); 4] = [
+    ("quarantine_age_days", 1, 365),
+    ("busy_minutes", 1, 1440),
+    ("alarm_free_gb", 1, 10_000),
+    ("alarm_job_tmp_gb", 1, 10_000),
+];
 const YAML_WORDS: [&str; 11] = ["true", "false", "null", "yes", "no", "on", "off", "y", "n", ".inf", ".nan"];
 
 /// The wall-time and token limit of one ticket size.
@@ -102,6 +112,23 @@ pub struct Config {
     design_tier: Tier,
     /// The optional `builder_state` entries (ticket 3703), file order: (entry name, text). Never printed.
     builder_state: Vec<(String, String)>,
+    /// The optional `cleanup` section (ticket scratch-clean-clones): every key absent unless the file sets it.
+    cleanup: Cleanup,
+}
+
+/// The OPTIONAL `cleanup` section (ticket scratch-clean-clones), the settings of `harness scratch clean`
+/// (`docs/scratch.md`). Every key is optional; `None` means the file does not set it. The two path values are
+/// kept as written and never printed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    /// `cleanup.jobs_root`: the folder that holds one folder per job (`<jobs_root>/<id>/tmp`).
+    pub jobs_root: Option<String>,
+    /// `cleanup.quarantine_dir`: the folder a local-path remote may not lie in.
+    pub quarantine_dir: Option<String>,
+    pub quarantine_age_days: Option<u64>,
+    pub busy_minutes: Option<u64>,
+    pub alarm_free_gb: Option<u64>,
+    pub alarm_job_tmp_gb: Option<u64>,
 }
 
 /// A refusal that names the line, and the section and key when known. Never carries a value.
@@ -165,8 +192,9 @@ impl Config {
         if text.is_empty() {
             return Err("config: file is empty".to_string());
         }
-        let mut seen = [false; 7];
+        let mut seen = [false; 8];
         let mut builder_state: Vec<(String, String)> = Vec::new();
+        let mut cleanup = Cleanup::default();
         let mut section: Option<usize> = None;
         let mut repos: Vec<(RepoId, String)> = Vec::new();
         let mut nums: [Option<u64>; 15] = [None; 15];
@@ -313,6 +341,39 @@ impl Config {
                     Some(t) if t != Tier::T4 => t,
                     _ => return Err(refuse(n, &at, "must be one of T1, T2, T3")),
                 });
+            } else if sec == CLEANUP {
+                // The OPTIONAL `cleanup` section: six keys, each at most once, a value of the shape the key names.
+                // A refusal names the section, the key and the line, never the value (a path may be private).
+                if quoted {
+                    return Err(refuse(n, &at, "a value of this section must not be quoted"));
+                }
+                if key == "jobs_root" || key == "quarantine_dir" {
+                    let slot = if key == "jobs_root" { &mut cleanup.jobs_root } else { &mut cleanup.quarantine_dir };
+                    if slot.is_some() {
+                        return Err(refuse(n, &at, "duplicate key"));
+                    }
+                    if !folder_ok(val) {
+                        return Err(refuse(n, &at, "must be an absolute path, with no `..` component, no control character and no trailing `/`"));
+                    }
+                    *slot = Some(val.to_string());
+                } else if let Some(&(_, lo, hi)) = CLEANUP_NUMBERS.iter().find(|(k, _, _)| *k == key) {
+                    let slot = match key {
+                        "quarantine_age_days" => &mut cleanup.quarantine_age_days,
+                        "busy_minutes" => &mut cleanup.busy_minutes,
+                        "alarm_free_gb" => &mut cleanup.alarm_free_gb,
+                        _ => &mut cleanup.alarm_job_tmp_gb,
+                    };
+                    if slot.is_some() {
+                        return Err(refuse(n, &at, "duplicate key"));
+                    }
+                    let v = number(val).ok_or_else(|| refuse(n, &at, "must be a positive whole number (digits only, no leading zero, at most 15 digits)"))?;
+                    if !(lo..=hi).contains(&v) {
+                        return Err(refuse(n, &at, &format!("must be a whole number from {lo} to {hi}")));
+                    }
+                    *slot = Some(v);
+                } else {
+                    return Err(refuse(n, &at, "unknown key"));
+                }
             } else {
                 let full = format!("{sec}.{key}");
                 let slot = KEYS.iter().position(|k| *k == full).ok_or_else(|| refuse(n, &at, "unknown key"))?;
@@ -350,7 +411,13 @@ impl Config {
             min_free_gb,
             design_tier: design_tier.ok_or_else(|| format!("config: missing key `{DESIGN_TIER_KEY}`"))?,
             builder_state,
+            cleanup,
         })
+    }
+
+    /// The OPTIONAL `cleanup` section (`docs/scratch.md`): every key `None` when the file does not set it.
+    pub fn cleanup(&self) -> &Cleanup {
+        &self.cleanup
     }
 
     /// The `builder_state` entries in file order: (entry name, text). Empty when the section is absent.

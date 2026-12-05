@@ -75,6 +75,8 @@ pub mod review_recall;
 #[cfg(unix)]
 pub mod risk;
 pub mod runner;
+#[cfg(unix)]
+pub mod scratch;
 pub mod scan;
 #[cfg(all(test, unix))]
 mod seeded;
