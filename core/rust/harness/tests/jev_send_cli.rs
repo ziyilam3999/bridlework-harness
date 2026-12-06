@@ -175,6 +175,8 @@ fn with_value(args: &[String], flag: &str, value: &str) -> Vec<String> {
 thread_local! {
     /// The shell that runs the program in this test's thread: `/bin/sh` unless the dash test set another.
     static INTERP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// The folder the program starts in, in this test's thread: the folder of the test process unless a test set one.
+    static CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 fn interp() -> PathBuf {
@@ -210,6 +212,9 @@ fn run(s: &S, args: &[String], env: &[(&str, &str)], key: Option<&Path>) -> Run 
         .stderr(Stdio::from(fs::File::create(&err_file).unwrap()));
     if let Some(k) = key {
         c.env("OPENROUTER_KEY_FILE", k);
+    }
+    if let Some(dir) = CWD.with(|d| d.borrow().clone()) {
+        c.current_dir(dir);
     }
     for (name, value) in env {
         c.env(name, value);
@@ -647,12 +652,17 @@ fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
 
 #[test]
 fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
-    // (answer body, cost booked). Two values in one body, a string, a negative number, a number in exponent form, a
-    // list, text that is not JSON and an empty body book the worst case; the ledger keeps one line per call and the
-    // next call is not refused.
-    let cases: [(&str, &str); 13] = [
-        ("{\"usage\":{\"cost\":1e+2}}", "0.0014"),
-        ("{\"usage\":{\"cost\":1E-7}}", "0.0014"),
+    // (answer body, cost booked). A number of 0 or more is booked as its value, in exponent form too (rounded up to
+    // 1e-12). Two values in one body, a string, a negative number, a list, text that is not JSON and an empty body
+    // book the worst case. The ledger keeps one line per call; the next call is refused by the cap when the booked
+    // cost is over 0.10 and runs when it is not.
+    let cases: [(&str, &str); 17] = [
+        ("{\"usage\":{\"cost\":1e+2}}", "100"),
+        ("{\"usage\":{\"cost\":0.1e1}}", "1"),
+        ("{\"usage\":{\"cost\":0.0000001}}", "0.0000001"),
+        ("{\"usage\":{\"cost\":1E-7}}", "0.0000001"),
+        ("{\"usage\":{\"cost\":2e-3}}", "0.002"),
+        ("{\"usage\":{\"cost\":1e-13}}", "0.000000000001"),
         ("{\"usage\":{\"cost\":0.001}} {\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.001}}\n{\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.05}}", "0.05"),
@@ -675,8 +685,28 @@ fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
         assert_eq!(lines.len(), 1, "{body:?}: {lines:?}");
         assert_row(&lines[0], 200, cost);
         let r = run(&s, &a, &[], Some(&s.key));
-        assert_eq!(r.code, 0, "{body:?}: the second run: {}", r.stderr);
-        assert_eq!(ledger_lines(&s).len(), 2, "{body:?}");
+        if cost.parse::<f64>().unwrap() > 0.10 {
+            assert_eq!(r.code, 8, "{body:?}: the second run: {}", r.stderr);
+            assert!(r.stderr.contains("SPEND-CAP reached"), "{body:?}: {}", r.stderr);
+            assert_eq!(ledger_lines(&s).len(), 1, "{body:?}");
+        } else {
+            assert_eq!(r.code, 0, "{body:?}: the second run: {}", r.stderr);
+            assert_eq!(ledger_lines(&s).len(), 2, "{body:?}");
+        }
+    }
+}
+
+#[test]
+fn a_cost_over_9007_usd_is_booked_at_the_most_the_program_holds_and_ends_9() {
+    for body in ["{\"usage\":{\"cost\":1e5}}", "{\"usage\":{\"cost\":9007.2}}", "{\"usage\":{\"cost\":1e999}}"] {
+        let s = scratch();
+        let srv = Server::start(200, body);
+        let r = run(&s, &standard(&s, &srv.url), &[], Some(&s.key));
+        assert_eq!(r.code, 9, "{body}: {}", r.stderr);
+        assert!(r.stderr.contains("over 9007 USD"), "{body}: {}", r.stderr);
+        let lines = ledger_lines(&s);
+        assert_eq!(lines.len(), 1, "{body}: {lines:?}");
+        assert_row(&lines[0], 200, "9007.199254740991");
     }
 }
 
@@ -948,6 +978,7 @@ fn a_bad_argument_exits_6_before_any_connection() {
         ("an --out name that is a folder", with_value(&a, "--out", p(&out_folder)), "--out must name"),
         ("an --out name that ends in a slash", with_value(&a, "--out", &out_slash), "--out must name"),
         ("an --out folder that is two slashes", with_value(&a, "--out", "//answer.json"), "--out must name"),
+        ("an --out folder that resolves to the root", with_value(&a, "--out", "/./answer.json"), "--out must name"),
         ("a url glob of braces in the endpoint", with_value(&a, "--endpoint", &format!("{}/{{a,b,c}}", srv.url)), "loopback"),
         ("a url glob of brackets in the endpoint", with_value(&a, "--endpoint", &format!("{}/[1-3]", srv.url)), "loopback"),
     ];
@@ -972,6 +1003,53 @@ fn a_bad_argument_exits_6_before_any_connection() {
     fs::write(&s.payload, format!("{CLEAN}{}", " ".repeat(200001 - CLEAN.len()))).unwrap();
     let line = assert_refusal(&s, &srv, "a payload of 200001 bytes", &a, &[], key, 6);
     assert!(line.contains("payload empty or over"), "{line}");
+}
+
+#[test]
+fn an_out_file_that_is_an_input_file_is_refused_and_the_input_keeps_its_bytes() {
+    // --out as the ledger, the key file, the privacy list or the payload, by its own name, by a link and by a hard
+    // link: each refuses with 6, takes no connection and leaves every one of the four files as it was.
+    let s = scratch();
+    write_rows(&s, &["0.01", "0.02", "0.03"]);
+    let srv = Server::start(200, "{\"usage\":{\"cost\":0}}");
+    let a = standard(&s, &srv.url);
+    let files = [("ledger", s.ledger.clone()), ("key file", s.key.clone()), ("privacy list", s.list.clone()), ("payload", s.payload.clone())];
+    let before: Vec<Vec<u8>> = files.iter().map(|(_, f)| fs::read(f).unwrap()).collect();
+    for (name, file) in &files {
+        let soft = s.t.0.join("out").join(format!("soft-{}", name.replace(' ', "-")));
+        symlink(file, &soft).unwrap();
+        let hard = s.t.0.join("out").join(format!("hard-{}", name.replace(' ', "-")));
+        fs::hard_link(file, &hard).unwrap();
+        for (how, out_path) in [("its name", file.clone()), ("a link", soft), ("a hard link", hard)] {
+            let line = assert_refusal(&s, &srv, &format!("--out as the {name} by {how}"), &with_value(&a, "--out", p(&out_path)), &[], Some(&s.key), 6);
+            assert!(line.contains("--out names the same file"), "{name}: {how}: {line}");
+        }
+    }
+    let after: Vec<Vec<u8>> = files.iter().map(|(_, f)| fs::read(f).unwrap()).collect();
+    assert_eq!(before, after, "an input file changed");
+    // The same run with a file of its own for --out is answered.
+    let r = run(&s, &a, &[], Some(&s.key));
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(srv.requests().len(), 1);
+}
+
+#[test]
+fn a_payload_file_named_dash_is_sent_as_that_file() {
+    // The program starts in the folder that holds the file `-`: curl must read that file, not its stdin.
+    let s = scratch();
+    let dir = s.t.0.join("pd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("-"), CLEAN).unwrap();
+    let srv = Server::start(200, &answer_200());
+    let a = with_value(&standard(&s, &srv.url), "--payload", "-");
+    CWD.with(|d| *d.borrow_mut() = Some(dir));
+    let r = run(&s, &a, &[], Some(&s.key));
+    CWD.with(|d| *d.borrow_mut() = None);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let reqs = srv.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body, CLEAN.as_bytes(), "the body is the file named -");
+    assert_eq!(reqs[0].header("Authorization").as_deref(), Some(format!("Bearer {KEY}").as_str()));
 }
 
 #[test]
@@ -1247,6 +1325,7 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         the_request_reads_no_curlrc_and_uses_no_proxy_of_the_environment,
         a_curl_that_ends_0_without_a_http_code_is_booked_as_transport,
         the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case,
+        a_cost_over_9007_usd_is_booked_at_the_most_the_program_holds_and_ends_9,
         a_booking_that_cannot_be_proved_is_exit_11,
         a_body_with_a_phrase_of_the_list_is_refused_before_any_connection,
         the_list_flag_is_the_one_list_source_of_the_scan,
@@ -1259,6 +1338,8 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         a_ledger_row_without_a_cost_of_0_or_more_refuses_without_the_cap_text,
         a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text,
         a_bad_argument_exits_6_before_any_connection,
+        an_out_file_that_is_an_input_file_is_refused_and_the_input_keeps_its_bytes,
+        a_payload_file_named_dash_is_sent_as_that_file,
         a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12,
         a_key_value_with_a_quote_sign_or_a_blank_left_is_refused,
         a_bad_key_file_is_5_and_its_text_is_not_on_stderr,

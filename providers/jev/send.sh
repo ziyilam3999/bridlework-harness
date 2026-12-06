@@ -7,14 +7,16 @@
 # stdin (7.55 or later).
 #
 # Usage, one line per flag:
-#   --payload <file>           the request body: a regular file (or a link to one) of 1 to 200000 bytes
+#   --payload <file>           the request body: a regular file (or a link to one) of 1 to 200000 bytes; the file
+#                              scanned is the file sent, also when its relative name is -
 #   --surface <prose|file>     the surface name the engine sends: prose or file, else exit 6; it changes nothing else
 #   --spend-ledger <file>      the jsonl ledger of the booked calls: a regular file or a link to one, made when
 #                              missing; exit 8 when it cannot be made or read, is a dangling link or another kind
 #                              of file, or holds a line that is not one JSON object with a cost of 0 or more
 #   --out <file>               where the answer body is written when the server answers, whatever the HTTP status;
-#                              a path <folder>/<name>: the folder exists and is not made of / only, the name is
-#                              not empty and is not a folder (else exit 6)
+#                              a path <folder>/<name>: the folder exists and does not resolve to /, the name is not
+#                              empty and is not a folder; not the file (or a link to it) of --spend-ledger, --payload,
+#                              the key file or --privacy-list (else exit 6)
 #   --endpoint <url>           loopback only: http://127.0.0.1:<port>[/<path>] or http://localhost:<port>[/<path>]
 #                              with a port of 1 to 5 digits, not all zeros, and no [ ] { } in the url (else exit 6)
 #   --privacy-harness <file>   absolute path of the program that runs `privacy scan --text` (the engine binary)
@@ -28,7 +30,7 @@
 # Authorization header, through stdin of curl, and is written to no command line, no stderr line and no ledger row.
 # Exit codes: 0 answer written (HTTP 200, row booked) | 5 key problem | 6 bad arguments, payload or tool
 #             | 7 scan refused or could not run | 8 spend cap reached, or ledger unusable for counting
-#             | 9 transport (curl failed, or gave no HTTP code of 100 to 599) | 10 non-200 HTTP
+#             | 9 transport (curl failed, no HTTP code 100-599, cost over 9007 USD) | 10 non-200 HTTP
 #             | 11 ledger row did not land | 12 ledger not writable (before any request)
 set -u
 # The sign ranges of the case patterns below are byte ranges whatever LANG the engine passes.
@@ -88,6 +90,9 @@ BAD_OUT="--out must name a file in a folder that exists"
 case "${OUT%/*}" in *[!/]*) ;; *) die 6 "$BAD_OUT" ;; esac
 case "$OUT" in */) die 6 "$BAD_OUT" ;; esac
 [ ! -d "$OUT" ] || die 6 "$BAD_OUT"
+# The folder must not resolve to / (a link to / or a path such as /./name).
+OUT_DIR="$(cd -- "${OUT%/*}" 2>/dev/null && pwd -P)" || OUT_DIR=""
+[ -n "$OUT_DIR" ] && [ "$OUT_DIR" != "/" ] || die 6 "$BAD_OUT"
 
 if [ -z "$ENDPOINT" ]; then
   ENDPOINT="$DEFAULT_ENDPOINT"
@@ -137,6 +142,15 @@ case "$CAP" in
 esac
 # A zero-byte append opens the ledger for append with no byte change: a ledger that refuses it ends the run here.
 { printf '' >>"$LEDGER"; } 2>/dev/null || die 12 "ledger booking failed -- the spend ledger is not writable (probed before any request, fail closed)"
+
+# ---------------------------------------------------------------- --out is none of the input files (6)
+
+# curl writes --out with a truncating open: the same file (or a link or hard link to it) as the ledger, the payload,
+# the key file or the privacy list would lose its content.
+for INPUT in "$LEDGER" "$PAYLOAD" "${OPENROUTER_KEY_FILE:-}" "$PRIVACY_LIST"; do
+  [ -n "$INPUT" ] || continue
+  [ ! "$OUT" -ef "$INPUT" ] || die 6 "--out names the same file as the ledger, the payload, the key file or the privacy list"
+done
 
 # ---------------------------------------------------------------- payload (6)
 
@@ -227,9 +241,11 @@ LIMIT=$((REQUEST_SECONDS - (NOW_SECONDS - START_SECONDS)))
 [ "$LIMIT" -le "$REQUEST_SECONDS" ] || LIMIT="$REQUEST_SECONDS"
 # -q first: curl reads no curlrc. -g: no url glob. --noproxy '*': no proxy of the environment is used. The key goes
 # to curl on stdin (-H @-), so it is on no command line.
+# A relative payload path gets ./ in front: a file named - is read as that file, not as stdin.
+case "$PAYLOAD" in /*) BODY_FILE="$PAYLOAD" ;; *) BODY_FILE="./$PAYLOAD" ;; esac
 META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -g -sS -m "$LIMIT" --noproxy '*' -o "$OUT" \
   -w '%{http_code} %{time_total}' -X POST -H @- -H 'Content-Type: application/json' \
-  --data-binary "@$PAYLOAD" "$ENDPOINT" 2>/dev/null)" || CRC=$?
+  --data-binary "@$BODY_FILE" "$ENDPOINT" 2>/dev/null)" || CRC=$?
 if [ "$CRC" -ne 0 ]; then
   # A curl that ended 6 (resolve) or 7 (connect) sent no request: nothing is booked. Another failure books the worst case.
   case "$CRC" in
@@ -250,11 +266,26 @@ case "$HTTP" in
   *) book 0 "$WORST_CASE_COST" 0; die 9 "curl gave no HTTP code" ;;
 esac
 # The booked cost is the usage.cost of an answer that is exactly one JSON value, when that cost is a number of 0 or
-# more, written as digits with an optional fraction; any other answer (an exponent form too) books the worst case.
-COST="$(jq -r -s 'if length == 1 then (.[0].usage.cost | if (type == "number") and (. >= 0) then tostring else empty end | select(test("^[0-9]+(\\.[0-9]+)?$"))) else empty end' "$OUT" 2>/dev/null)" || COST=""
+# more, whatever its written form (an exponent too): the value in whole 1e-12 USD, rounded up, never below the cost.
+# Any other answer books the worst case. A cost over 9007 USD is booked as 9007.199254740991 (the most the program
+# holds), and the run then ends 9.
+COST="$(jq -r -s '
+  def top: 9007199254740991;
+  def digits: tostring | ("000000000000" + .)[-12:] | sub("0+$"; "");
+  def text: (. / 1000000000000 | floor) as $i | (. % 1000000000000 | digits) as $d
+    | if $d == "" then ($i | tostring) else "\($i).\($d)" end;
+  if length == 1 then
+    (.[0].usage.cost | if (type == "number") and (. >= 0) then
+       . as $c | ($c * 1000000000000 | round) as $r | (if ($r / 1000000000000) < $c then $r + 1 else $r end) as $u
+       | if $u > top then "big" else ($u | text) end
+     else empty end)
+  else empty end' "$OUT" 2>/dev/null)" || COST=""
+BIG=0
+[ "$COST" != big ] || { COST="9007.199254740991"; BIG=1; }
 [ -n "$COST" ] || COST="$WORST_CASE_COST"
 LAT="$(jq -n -r --arg s "$SECS" '(($s | tonumber? // 0) * 1000 | floor)' 2>/dev/null)" || LAT=""
 case "$LAT" in ''|*[!0-9]*) LAT=0 ;; esac
 book "$HTTP" "$COST" "$LAT"
+[ "$BIG" = 0 ] || die 9 "the answer's cost is over 9007 USD; booked 9007.199254740991"
 [ "$HTTP" = "200" ] || die 10 "HTTP $HTTP"
 exit 0
