@@ -177,7 +177,7 @@ thread_local! {
     static INTERP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// The folder the program starts in, in this test's thread: the folder of the test process unless a test set one.
     static CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    /// The program a run of this test's thread starts: send.sh unless a test set a copy of it.
+    /// The program a run of this test's thread starts: send.sh unless a test set a copy of it or the bare name of one.
     static PROGRAM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
@@ -185,15 +185,17 @@ fn interp() -> PathBuf {
     INTERP.with(|i| i.borrow().clone()).unwrap_or_else(|| PathBuf::from("/bin/sh"))
 }
 
+/// Where the shell `name` is, found through `/bin/sh`; none when it is not found there.
+fn shell_path(name: &str) -> Option<PathBuf> {
+    let o = Command::new("/bin/sh").args(["-c", "command -v \"$1\"", "sh", name]).output().unwrap();
+    let at = out(&o).trim().to_string();
+    (o.status.success() && at.starts_with('/')).then(|| PathBuf::from(at))
+}
+
 /// Where dash is, found through `/bin/sh`; none when it is not found there.
 fn dash_path() -> Option<PathBuf> {
     static D: OnceLock<Option<PathBuf>> = OnceLock::new();
-    D.get_or_init(|| {
-        let o = Command::new("/bin/sh").args(["-c", "command -v dash"]).output().unwrap();
-        let at = out(&o).trim().to_string();
-        (o.status.success() && at.starts_with('/')).then(|| PathBuf::from(at))
-    })
-    .clone()
+    D.get_or_init(|| shell_path("dash")).clone()
 }
 
 /// One start of the program as the file given to the shell of the thread, in a cleared environment: PATH (the shim
@@ -1081,6 +1083,101 @@ fn an_out_file_that_is_the_program_or_the_privacy_harness_is_refused() {
 }
 
 #[test]
+fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
+    // The hand start `sh send.sh` from another folder, with the folder of the copy first on PATH. A shell that looks
+    // a bare name up on PATH (the bash of macOS) runs the copy, with or without the program bits, and gives the
+    // program the bare name as $0: --out as the copy then refuses with 6 before the ledger step and the copy keeps
+    // its bytes, and --out as a file of its own is answered. A shell that does not (dash) ends before the program
+    // runs, which the runs from the other folder take as their other outcome; they are made under the shell of the
+    // thread and under bash when that is another program. In the folder of a copy both shells run the bare name,
+    // and the program refuses, also while PATH holds another copy.
+    let text = fs::read_to_string(SEND).unwrap();
+    let own_shell = interp();
+    // The shells of the runs from the other folder.
+    let mut shells = vec![own_shell.clone()];
+    if let Some(bash) = shell_path("bash") {
+        if !shells.contains(&bash) {
+            shells.push(bash);
+        }
+    }
+    // Whether the program put its line on stderr: it did not run when it did not.
+    let ran = |stderr: &str| stderr.lines().any(|l| l.starts_with("send.sh: "));
+    for mode in [0o755u32, 0o644] {
+        let s = scratch();
+        let hand = s.t.0.join("hand");
+        fs::create_dir_all(&hand).unwrap();
+        let copy = hand.join("send.sh");
+        fs::write(&copy, &text).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
+        let elsewhere = s.t.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        // A second copy, without the program bits, in a folder that is not on PATH.
+        let second = s.t.0.join("second");
+        fs::create_dir_all(&second).unwrap();
+        let second_copy = second.join("send.sh");
+        fs::write(&second_copy, &text).unwrap();
+        let srv = Server::start(200, &answer_200());
+        let a = standard(&s, &srv.url);
+        let path = format!("{}:{}", hand.display(), s.path());
+        // One start of the program by its bare name under `shell`, in the folder `cwd` and with `out` as --out: the
+        // exit code and the stderr.
+        let start = |out: &Path, cwd: &Path, shell: &Path| {
+            PROGRAM.with(|p| *p.borrow_mut() = Some(PathBuf::from("send.sh")));
+            CWD.with(|d| *d.borrow_mut() = Some(cwd.to_path_buf()));
+            let was = INTERP.with(|i| i.borrow().clone());
+            INTERP.with(|i| *i.borrow_mut() = Some(shell.to_path_buf()));
+            let r = run(&s, &with_value(&a, "--out", p(out)), &[("PATH", path.as_str())], Some(&s.key));
+            PROGRAM.with(|p| *p.borrow_mut() = None);
+            CWD.with(|d| *d.borrow_mut() = None);
+            INTERP.with(|i| *i.borrow_mut() = was);
+            (r.code, r.stderr)
+        };
+        for shell in &shells {
+            let tag = format!("mode {mode:o} under {}: ", shell.display());
+            let taken = srv.connections();
+            let ledger = ledger_state(&s);
+            // --out as the copy.
+            let (code, stderr) = start(&copy, &elsewhere, shell);
+            if ran(&stderr) {
+                assert_eq!(code, 6, "{tag}{stderr}");
+                assert_eq!(stderr.lines().count(), 1, "{tag}{stderr}");
+                assert!(stderr.contains("--out names the same file"), "{tag}{stderr}");
+            } else {
+                assert_ne!(code, 0, "{tag}the program ran and did not refuse: {stderr}");
+            }
+            assert_eq!(srv.connections(), taken, "{tag}a connection was made");
+            assert_eq!(ledger_state(&s), ledger, "{tag}the ledger changed");
+            assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{tag}the copy changed");
+            // --out as a file of its own: answered by a shell that ran the program.
+            let (code, stderr) = start(&s.out, &elsewhere, shell);
+            if code == 0 || ran(&stderr) {
+                assert_eq!(code, 0, "{tag}{stderr}");
+                assert_eq!(fs::read(&s.out).unwrap(), answer_200().as_bytes(), "{tag}the answer file");
+                assert_eq!(srv.connections(), taken + 1, "{tag}");
+            } else {
+                assert_ne!(code, 0, "{tag}{stderr}");
+                assert_eq!(srv.connections(), taken, "{tag}a connection was made");
+            }
+            assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{tag}the copy changed");
+        }
+        // In the folder of the copy, and in the folder of the second copy while PATH holds the first: the bare name
+        // is the file of the current folder, under the shell of the thread.
+        for (folder, started) in [(&hand, &copy), (&second, &second_copy)] {
+            let tag = format!("mode {mode:o} in the folder of a copy: ");
+            let taken = srv.connections();
+            let ledger = ledger_state(&s);
+            let (code, stderr) = start(started, folder, &own_shell);
+            assert_eq!(code, 6, "{tag}{stderr}");
+            assert!(stderr.contains("--out names the same file"), "{tag}{stderr}");
+            assert_eq!(srv.connections(), taken, "{tag}a connection was made");
+            assert_eq!(ledger_state(&s), ledger, "{tag}the ledger changed");
+        }
+        assert_eq!(fs::read_to_string(&copy).unwrap(), text, "mode {mode:o}: the copy changed");
+        assert_eq!(fs::read_to_string(&second_copy).unwrap(), text, "mode {mode:o}: the second copy changed");
+    }
+}
+
+#[test]
 fn a_payload_file_named_dash_is_sent_as_that_file() {
     // The program starts in the folder that holds the file `-`: curl must read that file, not its stdin.
     let s = scratch();
@@ -1387,6 +1484,7 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         a_bad_argument_exits_6_before_any_connection,
         an_out_file_that_is_an_input_file_is_refused_and_the_input_keeps_its_bytes,
         an_out_file_that_is_the_program_or_the_privacy_harness_is_refused,
+        a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file,
         a_payload_file_named_dash_is_sent_as_that_file,
         a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12,
         a_key_value_with_a_quote_sign_or_a_blank_left_is_refused,
