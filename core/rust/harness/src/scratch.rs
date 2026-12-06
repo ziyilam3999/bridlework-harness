@@ -4,10 +4,11 @@
 //!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
 //! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
-//! remote's path, an alternates entry, the real path of the object store a relative alternates line is taken from,
-//! and the compare of git's `--show-toplevel` with the clone folder. So does the
-//! stat that gives each folder on the path of an alternates entry its device and inode (the compare of an alternates
-//! entry with the candidates is by identity, not by spelling). The verb
+//! remote's path, an alternates line's store (the line is read as git reads it and its joined path is resolved through
+//! the file system, so a link is followed before a `..` after it applies), the real path of the object store a
+//! relative alternates line is taken from, and the compare of git's `--show-toplevel` with the clone folder. So does
+//! the stat that gives each folder on the path of an alternates entry its device and inode (the compare of an
+//! alternates entry with the candidates is by identity; a store that is gone is matched as spelled too). The verb
 //! never runs a shell or calls an rm program: a clone is removed through the engine's no-follow delete path
 //! (`quarantine::walk_and_delete`, the path `quarantine` uses for listed entries), which enters the job tmp by its
 //! canonical path and each folder below it by a chdir checked against its no-follow stat, and removes the clone with
@@ -412,10 +413,13 @@ struct Ctx {
 
 /// What the run read from every candidate's `objects/info/alternates`.
 struct Alternates {
-    /// An alternates file that exists but cannot be read (or is over the cap), or a repo scan that is incomplete:
-    /// every candidate not already kept by an earlier check (1 to 4) is kept `unreadable`.
+    /// An alternates file that exists but cannot be read (or is over the cap), a line of one that cannot be resolved
+    /// with certainty, or a repo scan that is incomplete: every candidate not already kept by an earlier check (1 to
+    /// 4) is kept `unreadable`. The same holds when a candidate's `.git` is a file (a linked worktree): there is no
+    /// `objects` folder below that file to read, so that read fails like an unreadable file.
     unreadable: bool,
-    /// The object stores the candidates name, absolute and canonical when they exist.
+    /// The object stores the alternates files name, absolute and canonical when the store is there, and as git spells
+    /// the joined path when the store is gone.
     sources: Vec<PathBuf>,
     /// The device and inode of every folder on the path of every store (the store's own folder included), found with
     /// a stat that follows links: a store spelled through another path of the same folder (a macOS firmlink such as
@@ -433,7 +437,8 @@ impl Alternates {
 
     /// Fill `ids` from `sources`. A path that does not exist, or that runs through a file, is skipped. A file at the
     /// end of a path is entered too: its identity is no folder's, so it can only keep a clone, never free one. Any
-    /// other stat failure leaves the identity unknown, so every clone is kept (`unreadable`).
+    /// other stat failure leaves the identity unknown, so every clone is kept (`unreadable`). The stat follows links,
+    /// so each folder of the path of a store that is there, or of a gone store's spelled path, is matched by identity.
     fn identify(&mut self) {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for s in &self.sources {
@@ -908,13 +913,29 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
     Ok(seen)
 }
 
-/// The object stores the `info/alternates` file of the object store `objects` names, absolute and canonical when they
-/// exist. An absolute line names its store as spelled. A relative line is taken from the REAL folder of `objects`, as
-/// git takes it (git resolves the real folder of the object store first): a store reached through a link (`objects`
-/// itself a link, or a link on the way to it) is the base, and from the spelled path the same line would name another
-/// folder, or none. A real folder that cannot be resolved, a file that exists but cannot be read, is not a regular
-/// file or is over the cap is an error: the caller then keeps every candidate, since any of them could be the source.
-/// A missing file names none.
+/// The object stores the `info/alternates` file of the object store `objects` names, each resolved the way git
+/// resolves it (the reading of git 2.54.0, pinned by the arms of `scratch_clean_cli.rs` and the unit tests below).
+///
+/// A line ends at a newline. An empty line and a line that starts with `#` name nothing. Nothing else is trimmed: a
+/// space, a tab or a carriage return is a byte of the path, and a `:` is an ordinary byte. A line is bytes, never
+/// text: a byte that is not UTF-8 is a name byte like any other.
+///
+/// A line that starts with `"` is C-quoted and is un-quoted by git's rules (`unquote_c`). The line must be that one
+/// quoted string: a quoted line with an escape outside those rules, with no closing quote, or with text after the
+/// closing quote is not resolved with certainty, and neither is a path whose canonicalisation fails for another
+/// reason than a missing component (a folder that cannot be examined, a link loop) or the real folder of `objects`
+/// when it cannot be found. Each of those is an error: the caller keeps every candidate, since any of them could be
+/// the store the line names.
+///
+/// An un-quoted or plain line names its store as spelled when it is absolute; a relative one is taken from the REAL
+/// folder of `objects` (git resolves the real folder of the object store first). The joined path is then resolved
+/// through the file system and never by folding `..` into the text: a link is followed first and a `..` after it
+/// applies to the link's target, as it does for git. A store that is there comes back as its real path. A store whose
+/// path holds a component that is not there is gone and names nothing git reads: it comes back as spelled, and the
+/// caller matches the folders of that path that exist by identity.
+///
+/// A file that exists but cannot be read, is not a regular file or is over the cap is an error too. A missing file
+/// names none.
 fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
     let p = objects.join("info/alternates");
     let mut f = match OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&p) {
@@ -930,12 +951,15 @@ fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
     if buf.len() > ALTERNATES_CAP {
         return Err(());
     }
-    let text = String::from_utf8_lossy(&buf).into_owned();
     let mut out = Vec::new();
     // the real folder of `objects`, found at the first relative line
     let mut real: Option<PathBuf> = None;
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let raw = Path::new(line);
+    for line in buf.split(|b| *b == b'\n') {
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let bytes = alternates_line(line)?;
+        let raw = Path::new(OsStr::from_bytes(&bytes));
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
@@ -945,21 +969,70 @@ fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
             // as git takes it: from the REAL folder of the object store, never from a link's spelling
             real.as_ref().unwrap().join(raw)
         };
-        let mut norm = PathBuf::new();
-        for part in full.components() {
-            match part {
-                Component::Prefix(p) => norm.push(p.as_os_str()),
-                Component::RootDir => norm.push("/"),
-                Component::Normal(x) => norm.push(x),
-                Component::ParentDir => {
-                    norm.pop();
-                }
-                Component::CurDir => {}
-            }
-        }
-        out.push(norm.canonicalize().unwrap_or(norm));
+        out.push(resolve_store(&full)?);
     }
     Ok(out)
+}
+
+/// The path bytes of one line of an alternates file as git reads the line: a line that does not start with a quote is
+/// its own bytes; one that does is un-quoted by git's C-quote rules and must be that one quoted string to the end of
+/// the line. `Err`: the quoted line cannot be read with certainty.
+fn alternates_line(line: &[u8]) -> Result<Vec<u8>, ()> {
+    if line[0] != b'"' {
+        return Ok(line.to_vec());
+    }
+    let (path, rest) = unquote_c(line).ok_or(())?;
+    if !rest.is_empty() {
+        return Err(());
+    }
+    Ok(path)
+}
+
+/// git's C-quote rules for one string (`quote.c`, `unquote_c_style`): the string starts with `"`. `\"` and `\\` are
+/// the quote and the backslash; `\a`, `\b`, `\f`, `\n`, `\r`, `\t` and `\v` are those control characters; `\NNN` is
+/// the byte written as exactly three octal digits, the first no larger than 3. A backslash before any other byte is
+/// no escape. The string ends at the first quote that no backslash precedes. The un-quoted bytes come back with what
+/// follows that closing quote; `None` when the line does not start with a quote, has no closing quote or holds no
+/// escape.
+fn unquote_c(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    if line.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut rest = &line[1..];
+    loop {
+        // the run of plain bytes, then the quote or the backslash that ends it
+        let run = rest.iter().position(|b| *b == b'"' || *b == b'\\')?;
+        out.extend_from_slice(&rest[..run]);
+        rest = &rest[run..];
+        let (byte, used) = match rest {
+            [b'"', ..] => return Some((out, &rest[1..])),
+            [b'\\', b'"' | b'\\', ..] => (rest[1], 2),
+            [b'\\', b'a', ..] => (0x07, 2),
+            [b'\\', b'b', ..] => (0x08, 2),
+            [b'\\', b'f', ..] => (0x0c, 2),
+            [b'\\', b'n', ..] => (b'\n', 2),
+            [b'\\', b'r', ..] => (b'\r', 2),
+            [b'\\', b't', ..] => (b'\t', 2),
+            [b'\\', b'v', ..] => (0x0b, 2),
+            [b'\\', d0 @ b'0'..=b'3', d1 @ b'0'..=b'7', d2 @ b'0'..=b'7', ..] => ((d0 - b'0') << 6 | (d1 - b'0') << 3 | (d2 - b'0'), 4),
+            _ => return None,
+        };
+        out.push(byte);
+        rest = &rest[used..];
+    }
+}
+
+/// Where an alternates line's store lies: the joined path resolved through the file system, as git resolves it. A path
+/// that resolves is the store's real path. A path with a component that is not there, or that runs into a file, names
+/// a store that is gone: it comes back as spelled, for the caller's identity match of the folders that exist on it.
+/// Any other failure (a folder that cannot be examined, a link loop) is an error: the store is then unknown.
+fn resolve_store(full: &Path) -> Result<PathBuf, ()> {
+    match full.canonicalize() {
+        Ok(real) => Ok(real),
+        Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => Ok(full.to_path_buf()),
+        Err(_) => Err(()),
+    }
 }
 
 // ---------------------------------------------------------------- git
@@ -1242,4 +1315,90 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
         return (Keep("unpushed"), bytes);
     }
     (Delete, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{alternates_line, read_store_alternates, unquote_c};
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    fn v(b: &[u8]) -> Vec<u8> {
+        b.to_vec()
+    }
+
+    /// A line is bytes: a byte that is not UTF-8, a space, a colon or a carriage return is a byte of the path, and no
+    /// quoted shape is looked for on a line that does not start with a quote.
+    #[test]
+    fn a_plain_alternates_line_is_its_own_bytes() {
+        assert_eq!(alternates_line(b"/a/b/.git/objects").ok(), Some(v(b"/a/b/.git/objects")));
+        assert_eq!(alternates_line(b"/a/\xff\xfe/b").ok(), Some(v(b"/a/\xff\xfe/b")));
+        assert_eq!(alternates_line(b"/a:b/.git/objects").ok(), Some(v(b"/a:b/.git/objects")));
+        assert_eq!(alternates_line(b"/a/b\r").ok(), Some(v(b"/a/b\r")));
+        assert_eq!(alternates_line(b" /a/b ").ok(), Some(v(b" /a/b ")));
+        assert_eq!(alternates_line(b"../../x/.git/objects").ok(), Some(v(b"../../x/.git/objects")));
+        // a quote inside a line is an ordinary byte: only a line that starts with one is quoted
+        assert_eq!(alternates_line(b"/a/\"b\"").ok(), Some(v(b"/a/\"b\"")));
+        assert_eq!(unquote_c(b"/a/\"b\""), None);
+    }
+
+    /// The escapes git's `unquote_c_style` reads, each of which made git 2.54.0 read the store an alternates line
+    /// named (probed 2026-12-06): the quote and the backslash, seven control characters, and a byte in three octal
+    /// digits.
+    #[test]
+    fn a_quoted_alternates_line_is_unquoted_by_gits_c_quote_rules() {
+        assert_eq!(alternates_line(b"\"/a/b\"").ok(), Some(v(b"/a/b")));
+        assert_eq!(alternates_line(b"\"../../../s/.git/objects\"").ok(), Some(v(b"../../../s/.git/objects")));
+        assert_eq!(alternates_line(b"\"/a/\\163\"").ok(), Some(v(b"/a/s")));
+        assert_eq!(alternates_line(b"\"/a/\\377\\001\\000\"").ok(), Some(v(b"/a/\xff\x01\x00")));
+        assert_eq!(alternates_line(b"\"/a/\\\"b\\\"\"").ok(), Some(v(b"/a/\"b\"")));
+        assert_eq!(alternates_line(b"\"/a/\\\\b\"").ok(), Some(v(b"/a/\\b")));
+        assert_eq!(alternates_line(b"\"/a\\tb\\n\\rc\"").ok(), Some(v(b"/a\tb\n\rc")));
+        assert_eq!(alternates_line(b"\"/a\\a\\b\\f\\vc\"").ok(), Some(v(b"/a\x07\x08\x0c\x0bc")));
+        // what follows the closing quote comes back with the string
+        assert_eq!(unquote_c(b"\"/a\"x").map(|(p, r)| (p, v(r))), Some((v(b"/a"), v(b"x"))));
+        assert_eq!(unquote_c(b"\"\"").map(|(p, r)| (p, v(r))), Some((v(b""), v(b""))));
+    }
+
+    /// Each shape git gave up on in the same probe (it then took the raw line as a relative path that is not there), and
+    /// the text after a closing quote that git reads by no rule this verb can copy: the line is not resolved with
+    /// certainty, and the caller keeps every clone.
+    #[test]
+    fn a_quoted_alternates_line_outside_those_rules_is_not_resolved() {
+        for line in [
+            &b"\"/a"[..],
+            &b"\"/a\\\""[..],
+            &b"\"/a\\"[..],
+            &b"\"/a\\x2fb\""[..],
+            &b"\"/a\\eb\""[..],
+            &b"\"/a\\cb\""[..],
+            &b"\"/a\\16b\""[..],
+            &b"\"/a\\1b\""[..],
+            &b"\"/a\\16\""[..],
+            &b"\"/a\\400b\""[..],
+            &b"\"/a\\378\""[..],
+        ] {
+            assert_eq!(alternates_line(line), Err(()), "no escape: {line:?}");
+        }
+        // one quoted string to the end of the line: anything after the closing quote is not read with certainty
+        for line in [&b"\"/a\"x"[..], &b"\"/a\" "[..], &b"\"/a\"\t"[..], &b"\"/a\"\"/b\""[..]] {
+            assert_eq!(alternates_line(line), Err(()), "text after the closing quote: {line:?}");
+        }
+    }
+
+    /// The decoder path on a file: a line with a byte that is not UTF-8 comes back byte for byte, and the comment
+    /// line and the empty line beside it name nothing. The store is gone here (the default macOS file system refuses
+    /// a name with such a byte), so the line comes back as spelled.
+    #[test]
+    fn a_line_with_a_byte_that_is_not_utf8_comes_back_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!("harness-scratch-unit-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let objects = dir.join("objects");
+        std::fs::create_dir_all(objects.join("info")).unwrap();
+        std::fs::write(objects.join("info/alternates"), b"# a comment\n\n/no-such-store/\xff/x\n").unwrap();
+        let out = read_store_alternates(&objects);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.ok(), Some(vec![PathBuf::from(OsString::from_vec(v(b"/no-such-store/\xff/x")))]));
+    }
 }

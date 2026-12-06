@@ -641,18 +641,22 @@ fn sc_nested_a_repo_spelled_dot_git_in_capitals_or_a_bare_repo_inside_build_outp
 }
 
 #[test]
-fn sc_worktree_a_linked_worktree_and_its_main_clone_are_both_kept() {
+fn sc_worktree_a_linked_worktree_and_its_main_clone_are_both_kept_and_every_other_clone_is_kept_unreadable() {
     let f = fix();
     let m = f.clean("m");
     let wt = f.job_tmp.join("wt");
     g(&m, &["worktree", "add", "-q", "-b", "side", &s(&wt)]);
     assert!(wt.join(".git").is_file(), "the worktree holds a `.git` file");
+    // a clone that borrows from nothing: it is kept `unreadable` while a linked worktree is a candidate, since the
+    // read of an alternates file below the worktree's `.git` file fails like an unreadable file (known limits)
+    let ok = f.clean("ok");
     let o = f.apply(&[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     item(&o, "m", "keep has-worktrees");
     item(&o, "wt", "keep linked-worktree");
-    total(&o, "apply", 0, 2, 0);
-    assert!(m.is_dir() && wt.is_dir());
+    item(&o, "ok", "keep unreadable");
+    total(&o, "apply", 0, 3, 0);
+    assert!(m.is_dir() && wt.is_dir() && ok.is_dir());
 }
 
 #[test]
@@ -737,6 +741,17 @@ fn borrow(src: &Path, dest: &Path, bare: bool) {
 /// The borrower still reads its objects (they live in the source's object store).
 fn reads_objects(repo: &Path) {
     assert_eq!(g(repo, &["cat-file", "-t", "HEAD"]), "commit", "the borrower still reads the commit it borrows");
+}
+
+/// Does the borrower read the commit it borrows through its alternates file as that file stands? The control of the
+/// arms on how a line is read: the real git's own answer.
+fn git_reads(repo: &Path) -> bool {
+    gitcmd(repo, &["cat-file", "-t", "HEAD"]).output().unwrap().status.success()
+}
+
+/// The alternates file of the borrower `dep` (a work tree clone), holding `text`.
+fn alternates_of(dep: &Path, text: impl AsRef<[u8]>) {
+    fs::write(dep.join(".git/objects/info/alternates"), text).unwrap();
 }
 
 #[test]
@@ -892,13 +907,22 @@ fn sc_borrowers_an_alternates_line_spelled_through_another_path_of_the_same_fold
     borrow(&src, &dep, false);
     fs::write(dep.join(".git/objects/info/alternates"), format!("{}\n", s(&spelled))).unwrap();
     reads_objects(&dep);
+    // a store that is GONE, spelled the same way: the line does not start with the candidate's own path, so only the
+    // identity of the folders that exist on it keeps that clone
+    let x = f.clean("x");
+    let gone = f.job_tmp.join("q/r/gone");
+    borrow(&x, &gone, false);
+    let spelled_gone = format!("{}{}", data.display(), s(&x.join("sub/.git/objects")));
+    fs::write(gone.join(".git/objects/info/alternates"), format!("{spelled_gone}\n")).unwrap();
+    assert!(!x.join("sub").exists() && !Path::new(&spelled_gone).starts_with(&x), "the control: the store of that line is gone and the line is not spelled through the clone's own path");
     let ok = f.clean("ok");
     let o = f.apply(&[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     item(&o, "src", "keep alternates-source");
+    item(&o, "x", "keep alternates-source");
     item(&o, "ok", "deleted");
-    total(&o, "apply", 1, 1, 0);
-    assert!(src.join(".git").is_dir() && !ok.exists());
+    total(&o, "apply", 1, 2, 0);
+    assert!(src.join(".git").is_dir() && x.join(".git").is_dir() && !ok.exists(), "the source spelled through the firmlink and the clone above a gone store spelled that way stay");
     reads_objects(&dep);
 }
 
@@ -971,9 +995,10 @@ fn sc_scan_unreadable_a_folder_the_scan_cannot_read_keeps_every_clone() {
 }
 
 #[test]
-fn sc_alt_gone_a_gone_store_keeps_by_spelling_only_and_an_unexamined_store_keeps_every_clone() {
-    // a store that is gone names no folder: nothing is borrowed from it. It is matched as spelled, so the candidate
-    // on the spelled path stays, and a candidate whose own file names a store stays too; the run goes on.
+fn sc_alt_gone_a_gone_store_keeps_the_clone_on_its_path_and_a_path_that_cannot_be_resolved_keeps_every_clone() {
+    // a store that is gone names no folder: nothing is borrowed from it. The line is matched as spelled and the
+    // folders above the store that exist are matched by identity, so the candidate on the spelled path stays, and a
+    // candidate whose own file names a store stays too; the run goes on.
     let f = fix();
     let x = f.clean("x");
     let dep = f.job_tmp.join("q/r/dep");
@@ -989,6 +1014,21 @@ fn sc_alt_gone_a_gone_store_keeps_by_spelling_only_and_an_unexamined_store_keeps
     item(&o, "x", "keep alternates-source");
     total(&o, "apply", 1, 2, 0);
     assert!(x.join(".git").is_dir() && holder.is_dir() && !ok.exists(), "a gone store keeps the clone on its spelled path and the clone whose file names it; a clone it does not touch goes");
+    // a link that points at itself on the way to a store: the path cannot be resolved, so the store is unknown and
+    // every clone stays
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    std::os::unix::fs::symlink("loop", f.job_tmp.join("loop")).unwrap();
+    let ldep = f.job_tmp.join("q/r/ldep");
+    borrow(&a, &ldep, false);
+    fs::write(ldep.join(".git/objects/info/alternates"), format!("{}/loop/../a/.git/objects\n", s(&f.job_tmp))).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir(), "a path that cannot be resolved may name any clone: every clone stays");
     if root_runner() {
         eprintln!("skipped the unexamined part: the effective uid is 0 and file modes are ignored");
         return;
@@ -1009,6 +1049,210 @@ fn sc_alt_gone_a_gone_store_keeps_by_spelling_only_and_an_unexamined_store_keeps
     item(&o, "b", "keep unreadable");
     total(&o, "apply", 0, 2, 0);
     assert!(a.is_dir() && b.is_dir(), "a store that may be there but cannot be examined keeps every clone");
+}
+
+// ---- how an alternates line is read (word check round 8): as git reads it, and resolved as git resolves it
+
+#[test]
+fn sc_alt_quoted_a_line_in_quotes_is_unquoted_and_names_its_store() {
+    // git un-quotes a line that starts with `"` by its C-quote rules. Read as a plain line, it was a relative path
+    // that starts with a quote character: it named a folder that is not there, its source was not named, and the
+    // source went.
+    let f = fix();
+    let src1 = f.clean("src1");
+    let dep1 = f.job_tmp.join("q/r/dep1");
+    borrow(&src1, &dep1, false);
+    alternates_of(&dep1, format!("\"{}\"\n", s(&src1.join(".git/objects"))));
+    reads_objects(&dep1);
+    // a relative line, in quotes
+    let src2 = f.clean("src2");
+    let dep2 = f.job_tmp.join("q/r/dep2");
+    borrow(&src2, &dep2, false);
+    alternates_of(&dep2, "\"../../../../../src2/.git/objects\"\n");
+    reads_objects(&dep2);
+    // one byte of the path written as three octal digits
+    let src3 = f.clean("src3");
+    let dep3 = f.job_tmp.join("q/r/dep3");
+    borrow(&src3, &dep3, false);
+    let store = s(&src3.join(".git/objects"));
+    alternates_of(&dep3, format!("\"{}\\163\"\n", store.strip_suffix('s').unwrap()));
+    reads_objects(&dep3);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "src1", "keep alternates-source");
+    item(&o, "src2", "keep alternates-source");
+    item(&o, "src3", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 3, 0);
+    assert!(src1.join(".git").is_dir() && src2.join(".git").is_dir() && src3.join(".git").is_dir(), "each source a quoted line names stays");
+    assert!(!ok.exists(), "a clone nothing borrows from goes");
+    for dep in [&dep1, &dep2, &dep3] {
+        reads_objects(dep);
+    }
+}
+
+#[test]
+fn sc_alt_quoted_a_quoted_line_that_cannot_be_unquoted_keeps_every_clone() {
+    // git gives a quoted line with an escape outside its rules, or with no closing quote, up: it then takes the raw
+    // line as a relative path that is not there. With text after the closing quote it reads the quoted string by no
+    // rule this verb copies. None of the three is resolved with certainty, so every clone stays.
+    let f = fix();
+    let s1 = f.clean("s1");
+    let bad1 = f.job_tmp.join("q/r/bad1");
+    borrow(&s1, &bad1, false);
+    alternates_of(&bad1, format!("\"{}\\x\"\n", s(&s1.join(".git/objects"))));
+    let s2 = f.clean("s2");
+    let bad2 = f.job_tmp.join("q/r/bad2");
+    borrow(&s2, &bad2, false);
+    alternates_of(&bad2, format!("\"{}\n", s(&s2.join(".git/objects"))));
+    let s3 = f.clean("s3");
+    let bad3 = f.job_tmp.join("q/r/bad3");
+    borrow(&s3, &bad3, false);
+    alternates_of(&bad3, format!("\"{}\" x\n", s(&s3.join(".git/objects"))));
+    // the controls, from the real git: the first two borrowers read nothing through their line, the third reads its store
+    assert!(!git_reads(&bad1) && !git_reads(&bad2), "git reads no store through a quoted line outside its rules");
+    assert!(git_reads(&bad3), "git reads the quoted string of a line with text after its closing quote");
+    let a = f.clean("a");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for rel in ["a", "s1", "s2", "s3"] {
+        item(&o, rel, "keep unreadable");
+    }
+    total(&o, "apply", 0, 4, 0);
+    assert!(a.is_dir() && s1.is_dir() && s2.is_dir() && s3.is_dir(), "a quoted line the verb cannot read keeps every clone");
+    // twin: with the three lines gone, the same clones go
+    for bad in [&bad1, &bad2, &bad3] {
+        fs::remove_file(bad.join(".git/objects/info/alternates")).unwrap();
+    }
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    for rel in ["a", "s1", "s2", "s3"] {
+        item(&o, rel, "deleted");
+    }
+    total(&o, "apply", 4, 0, 0);
+    assert!(!a.exists() && !s1.exists() && !s2.exists() && !s3.exists());
+}
+
+#[test]
+fn sc_alt_dots_an_absolute_line_with_a_link_then_dotdot_names_the_store_git_resolves() {
+    // git resolves a path through the file system: the link first, then the `..` after it, which lands beside the
+    // link's target. The same line folded on paper names the folder beside the link instead: the decoy.
+    let f = fix();
+    let src = f.clean("d1/src3");
+    fs::create_dir_all(f.job_tmp.join("d1/sub")).unwrap();
+    std::os::unix::fs::symlink("d1/sub", f.job_tmp.join("lnk")).unwrap();
+    let decoy = f.clean("src3");
+    let dep = f.job_tmp.join("q/r/dep");
+    borrow(&src, &dep, false);
+    alternates_of(&dep, format!("{}/lnk/../src3/.git/objects\n", s(&f.job_tmp)));
+    // the controls: git reads the store through the link, and the spelled path resolves to the store inside `d1`
+    reads_objects(&dep);
+    let spelled = f.job_tmp.join("lnk/../src3/.git/objects").canonicalize().unwrap();
+    assert_eq!(spelled, src.join(".git/objects").canonicalize().unwrap(), "the control: the link is resolved before the `..`");
+    assert_ne!(spelled, decoy.join(".git/objects").canonicalize().unwrap(), "the control: the decoy is another store");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "d1/src3", "keep alternates-source");
+    item(&o, "src3", "deleted");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 2, 1, 0);
+    assert!(src.join(".git").is_dir(), "the source git reads is still on disk");
+    assert!(!decoy.exists() && !ok.exists(), "the folder the folded text names borrows nothing: it goes like a clone nothing names");
+    reads_objects(&dep);
+}
+
+#[test]
+fn sc_alt_dots_a_relative_line_with_a_link_then_dotdot_names_the_store_git_resolves() {
+    // the same line, relative to the real folder of the borrower's object store
+    let f = fix();
+    let src = f.clean("d2/src4");
+    fs::create_dir_all(f.job_tmp.join("d2/sub")).unwrap();
+    std::os::unix::fs::symlink("d2/sub", f.job_tmp.join("lnk2")).unwrap();
+    let decoy = f.clean("src4");
+    let dep = f.job_tmp.join("q/r/dep");
+    borrow(&src, &dep, false);
+    alternates_of(&dep, "../../../../../lnk2/../src4/.git/objects\n");
+    reads_objects(&dep);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "d2/src4", "keep alternates-source");
+    item(&o, "src4", "deleted");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 2, 1, 0);
+    assert!(src.join(".git").is_dir() && !decoy.exists() && !ok.exists());
+    reads_objects(&dep);
+}
+
+#[test]
+fn sc_alt_nonutf8_a_line_holding_a_byte_that_is_not_utf8_names_its_store() {
+    // a line is bytes: a name with a byte that is not UTF-8 comes through as it is. The default macOS file system
+    // refuses such a name, so the arm runs where a file system takes it; the decoder is pinned by the unit tests of
+    // `scratch.rs` either way.
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let f = fix();
+    let name = OsString::from_vec(b"s\xffp".to_vec());
+    let src = f.job_tmp.join(&name);
+    let made = gitcmd(&f.job_tmp, &["clone", "-q", "--no-hardlinks", &s(&f.bare)]).arg(&name).output().unwrap();
+    if !made.status.success() {
+        eprintln!("skipped: the file system refuses a folder name with a byte that is not UTF-8");
+        return;
+    }
+    set_remote(&src, URL);
+    let dep = f.job_tmp.join("q/r/dep");
+    fs::create_dir_all(dep.parent().unwrap()).unwrap();
+    let made = gitcmd(&f.job_tmp, &["clone", "-q", "--shared"]).arg(&src).arg("q/r/dep").output().unwrap();
+    assert!(made.status.success(), "the borrower is cloned: {}", String::from_utf8_lossy(&made.stderr));
+    let alt = fs::read(dep.join(".git/objects/info/alternates")).unwrap();
+    assert!(alt.windows(3).any(|w| w == [b's', 0xff, b'p']), "the control: the line holds the byte of the name as it is");
+    reads_objects(&dep);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "hex:73ff70", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert!(src.join(".git").is_dir() && !ok.exists());
+    reads_objects(&dep);
+}
+
+#[test]
+fn sc_alt_lines_a_comment_line_is_skipped_and_a_padded_line_or_a_carriage_return_names_nothing_git_reads() {
+    // as git reads the file: an empty line and a line that starts with `#` name nothing; a space or a carriage
+    // return is a byte of the path
+    let f = fix();
+    let src = f.clean("src");
+    let a = f.job_tmp.join("q/r/a");
+    borrow(&src, &a, false);
+    alternates_of(&a, format!("# the store\n\n{}\n", s(&src.join(".git/objects"))));
+    reads_objects(&a);
+    // a line with a space before the path: git takes it as a relative path that is not there
+    let s2 = f.clean("s2");
+    let b = f.job_tmp.join("q/r/b");
+    borrow(&s2, &b, false);
+    alternates_of(&b, format!(" {}\n", s(&s2.join(".git/objects"))));
+    assert!(!git_reads(&b), "the control: git reads no store through a line with a leading space");
+    // a line that ends with a carriage return: the path of a store that is not there
+    let s3 = f.clean("s3");
+    let c = f.job_tmp.join("q/r/c");
+    borrow(&s3, &c, false);
+    alternates_of(&c, format!("{}\r\n", s(&s3.join(".git/objects"))));
+    assert!(!git_reads(&c), "the control: git reads no store through a line that ends with a carriage return");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "ok", "deleted");
+    item(&o, "s2", "deleted");
+    item(&o, "s3", "keep alternates-source");
+    item(&o, "src", "keep alternates-source");
+    total(&o, "apply", 2, 2, 0);
+    assert!(src.join(".git").is_dir(), "the source named past a comment line and an empty line stays");
+    assert!(!s2.exists() && !ok.exists(), "git reads nothing from the clone named by the padded line, so it goes like a clone nothing names");
+    assert!(s3.join(".git").is_dir(), "the folders above the store of a line that ends with a carriage return exist: the clone on that path stays");
+    reads_objects(&a);
 }
 
 #[test]
