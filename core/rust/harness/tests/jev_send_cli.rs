@@ -1091,6 +1091,7 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
     // runs, which the runs from the other folder take as their other outcome; they are made under the shell of the
     // thread and under bash when that is another program. In the folder of a copy both shells run the bare name,
     // and the program refuses, also while PATH holds another copy.
+    // The last two starts under a shell put a copy of mode 000 before the folder of the copy on PATH.
     let text = fs::read_to_string(SEND).unwrap();
     let own_shell = interp();
     // The shells of the runs from the other folder.
@@ -1100,7 +1101,8 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
             shells.push(bash);
         }
     }
-    // Whether the program put its line on stderr: it did not run when it did not.
+    // Whether stderr holds a line that starts with the program's name: the program writes one when it refuses, and
+    // none when it is answered.
     let ran = |stderr: &str| stderr.lines().any(|l| l.starts_with("send.sh: "));
     for mode in [0o755u32, 0o644] {
         let s = scratch();
@@ -1109,6 +1111,12 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
         let copy = hand.join("send.sh");
         fs::write(&copy, &text).unwrap();
         fs::set_permissions(&copy, fs::Permissions::from_mode(mode)).unwrap();
+        // A copy that cannot be read, in a folder that is put before `hand` on PATH in the last two starts under a
+        // shell.
+        let blind = s.t.0.join("blind");
+        fs::create_dir_all(&blind).unwrap();
+        fs::write(blind.join("send.sh"), &text).unwrap();
+        fs::set_permissions(blind.join("send.sh"), fs::Permissions::from_mode(0o000)).unwrap();
         let elsewhere = s.t.0.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
         // A second copy, without the program bits, in a folder that is not on PATH.
@@ -1119,14 +1127,15 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
         let srv = Server::start(200, &answer_200());
         let a = standard(&s, &srv.url);
         let path = format!("{}:{}", hand.display(), s.path());
-        // One start of the program by its bare name under `shell`, in the folder `cwd` and with `out` as --out: the
-        // exit code and the stderr.
-        let start = |out: &Path, cwd: &Path, shell: &Path| {
+        let blind_path = format!("{}:{}", blind.display(), path);
+        // One start of the program by its bare name under `shell`, with `path` as PATH, in the folder `cwd` and with
+        // `out` as --out: the exit code and the stderr.
+        let start = |out: &Path, cwd: &Path, shell: &Path, path: &str| {
             PROGRAM.with(|p| *p.borrow_mut() = Some(PathBuf::from("send.sh")));
             CWD.with(|d| *d.borrow_mut() = Some(cwd.to_path_buf()));
             let was = INTERP.with(|i| i.borrow().clone());
             INTERP.with(|i| *i.borrow_mut() = Some(shell.to_path_buf()));
-            let r = run(&s, &with_value(&a, "--out", p(out)), &[("PATH", path.as_str())], Some(&s.key));
+            let r = run(&s, &with_value(&a, "--out", p(out)), &[("PATH", path)], Some(&s.key));
             PROGRAM.with(|p| *p.borrow_mut() = None);
             CWD.with(|d| *d.borrow_mut() = None);
             INTERP.with(|i| *i.borrow_mut() = was);
@@ -1137,7 +1146,7 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
             let taken = srv.connections();
             let ledger = ledger_state(&s);
             // --out as the copy.
-            let (code, stderr) = start(&copy, &elsewhere, shell);
+            let (code, stderr) = start(&copy, &elsewhere, shell, &path);
             if ran(&stderr) {
                 assert_eq!(code, 6, "{tag}{stderr}");
                 assert_eq!(stderr.lines().count(), 1, "{tag}{stderr}");
@@ -1149,7 +1158,7 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
             assert_eq!(ledger_state(&s), ledger, "{tag}the ledger changed");
             assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{tag}the copy changed");
             // --out as a file of its own: answered by a shell that ran the program.
-            let (code, stderr) = start(&s.out, &elsewhere, shell);
+            let (code, stderr) = start(&s.out, &elsewhere, shell, &path);
             if code == 0 || ran(&stderr) {
                 assert_eq!(code, 0, "{tag}{stderr}");
                 assert_eq!(fs::read(&s.out).unwrap(), answer_200().as_bytes(), "{tag}the answer file");
@@ -1159,6 +1168,25 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
                 assert_eq!(srv.connections(), taken, "{tag}a connection was made");
             }
             assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{tag}the copy changed");
+            // The same two starts with the copy of mode 000 first on PATH. The first start is answered when the shell
+            // passed over the copy it cannot read and ran the copy in `hand`: the second start then refuses with 6.
+            // Without an answer and without a line of the program on the second start, that start is not answered
+            // either: the outcome of a shell that starts nothing there (dash, which cannot open the bare name).
+            // The second start takes no connection and does not change the ledger or the copy.
+            let tag = format!("mode {mode:o} under {}, a copy of mode 000 first on PATH: ", shell.display());
+            let (code, _) = start(&s.out, &elsewhere, shell, &blind_path);
+            let answered = code == 0;
+            let held = (srv.connections(), ledger_state(&s));
+            let (code, stderr) = start(&copy, &elsewhere, shell, &blind_path);
+            if answered || ran(&stderr) {
+                assert_eq!(code, 6, "{tag}{stderr}");
+                assert_eq!(stderr.lines().count(), 1, "{tag}{stderr}");
+                assert!(stderr.contains("--out names the same file"), "{tag}{stderr}");
+            } else {
+                assert_ne!(code, 0, "{tag}the program ran and did not refuse: {stderr}");
+            }
+            assert_eq!((srv.connections(), ledger_state(&s)), held, "{tag}a connection was made or the ledger changed");
+            assert_eq!(fs::read_to_string(&copy).unwrap(), text, "{tag}the copy changed");
         }
         // In the folder of the copy, and in the folder of the second copy while PATH holds the first: the bare name
         // is the file of the current folder, under the shell of the thread.
@@ -1166,7 +1194,7 @@ fn a_program_that_the_shell_finds_on_path_is_refused_as_the_out_file() {
             let tag = format!("mode {mode:o} in the folder of a copy: ");
             let taken = srv.connections();
             let ledger = ledger_state(&s);
-            let (code, stderr) = start(started, folder, &own_shell);
+            let (code, stderr) = start(started, folder, &own_shell, &path);
             assert_eq!(code, 6, "{tag}{stderr}");
             assert!(stderr.contains("--out names the same file"), "{tag}{stderr}");
             assert_eq!(srv.connections(), taken, "{tag}a connection was made");

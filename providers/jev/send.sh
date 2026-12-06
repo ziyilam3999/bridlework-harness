@@ -52,14 +52,14 @@ PAYLOAD=""; SURFACE=""; LEDGER=""; OUT=""; ENDPOINT=""; PRIVACY_HARNESS=""; PRIV
 # die <exit code> <cause>: one stderr line.
 die() { printf 'send.sh: %s\n' "$2" >&2; exit "$1"; }
 
-# self_file <name>: the regular file of that name in the current folder, else the first regular file of that name in
-# the folders of PATH (an empty entry is the current folder), else nothing. It runs in a command substitution: it
-# changes IFS and the glob switch of its shell.
+# self_file <name>: the regular file of that name in the current folder that can be read, else the first regular file
+# of that name in the folders of PATH (an empty entry is the current folder) that can be read, else nothing. It runs
+# in a command substitution: it changes IFS and the glob switch of its shell.
 self_file() {
   IFS=:
   set -f
   for DIR in . ${PATH:-}; do
-    [ -f "${DIR:-.}/$1" ] || continue
+    [ -f "${DIR:-.}/$1" ] && [ -r "${DIR:-.}/$1" ] || continue
     printf '%s\n' "${DIR:-.}/$1"
     return 0
   done
@@ -110,9 +110,10 @@ OUT_DIR="$(cd -- "${OUT%/*}" 2>/dev/null && pwd -P)" || OUT_DIR=""
 [ -n "$OUT_DIR" ] && [ "$OUT_DIR" != "/" ] || die 6 "$BAD_OUT"
 # curl writes --out with a truncating open: the same file (or a link or hard link to it) as this program, the program
 # of --privacy-harness, the ledger, the payload, the key file or the privacy list would lose its content.
-# This program as the shell runs it: a $0 without a / stands for the regular file of that name in the current folder,
-# else the first one on PATH (the start `sh send.sh` from another folder under macOS sh, which runs that file with or
-# without the program bits).
+# This program as the shell runs it: a $0 without a / stands for the regular file of that name in the current folder
+# that can be read, else the first one on PATH that can be read (the start `sh send.sh` from another folder under the
+# sh and the bash of macOS, which run the first file of that name on PATH that they can read, with or without the
+# program bits).
 SELF="$0"
 case "$SELF" in
   */*) ;;
