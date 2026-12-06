@@ -177,6 +177,8 @@ thread_local! {
     static INTERP: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// The folder the program starts in, in this test's thread: the folder of the test process unless a test set one.
     static CWD: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    /// The program a run of this test's thread starts: send.sh unless a test set a copy of it.
+    static PROGRAM: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 fn interp() -> PathBuf {
@@ -200,7 +202,7 @@ fn dash_path() -> Option<PathBuf> {
 fn run(s: &S, args: &[String], env: &[(&str, &str)], key: Option<&Path>) -> Run {
     let err_file = s.t.0.join(format!("stderr-{}.txt", SEQ.fetch_add(1, Ordering::SeqCst)));
     let mut c = Command::new(interp());
-    c.arg(SEND)
+    c.arg(PROGRAM.with(|p| p.borrow().clone()).unwrap_or_else(|| PathBuf::from(SEND)))
         .args(args)
         .env_clear()
         .env("PATH", s.path())
@@ -652,17 +654,31 @@ fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
 
 #[test]
 fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
-    // (answer body, cost booked). A number of 0 or more is booked as its value, in exponent form too (rounded up to
-    // 1e-12). Two values in one body, a string, a negative number, a list, text that is not JSON and an empty body
-    // book the worst case. The ledger keeps one line per call; the next call is refused by the cap when the booked
-    // cost is over 0.10 and runs when it is not.
-    let cases: [(&str, &str); 17] = [
+    // (answer body, cost booked). A number of 0 or more is booked as its value in whole 1e-12 USD, rounded up from
+    // the digits jq prints for it: an exponent form too, a positive cost below one unit as one unit (1e-400 with its
+    // digits; 1e-99999999999, which jq 1.7.1 prints as 0 with a negative exponent), 9007.19 as 9007.19 and not as a
+    // float product, and a zero with a minus sign as 0. A cost below 0 that jq prints with a digit, two values in
+    // one body, a string, a list, text that is not JSON and an empty body book the worst case. The ledger keeps one
+    // line per call; the next call is refused by the cap when the booked cost is over 0.10 and runs when it is not.
+    let cases: [(&str, &str); 29] = [
         ("{\"usage\":{\"cost\":1e+2}}", "100"),
         ("{\"usage\":{\"cost\":0.1e1}}", "1"),
         ("{\"usage\":{\"cost\":0.0000001}}", "0.0000001"),
         ("{\"usage\":{\"cost\":1E-7}}", "0.0000001"),
         ("{\"usage\":{\"cost\":2e-3}}", "0.002"),
         ("{\"usage\":{\"cost\":1e-13}}", "0.000000000001"),
+        ("{\"usage\":{\"cost\":5e-13}}", "0.000000000001"),
+        ("{\"usage\":{\"cost\":1e-400}}", "0.000000000001"),
+        ("{\"usage\":{\"cost\":1e-99999999999}}", "0.000000000001"),
+        ("{\"usage\":{\"cost\":0.0000000000015}}", "0.000000000002"),
+        ("{\"usage\":{\"cost\":0.0000000000010}}", "0.000000000001"),
+        ("{\"usage\":{\"cost\":100.000000000000001}}", "100.000000000001"),
+        ("{\"usage\":{\"cost\":9007.19}}", "9007.19"),
+        ("{\"usage\":{\"cost\":9007.199254740991}}", "9007.199254740991"),
+        ("{\"usage\":{\"cost\":-0}}", "0"),
+        ("{\"usage\":{\"cost\":-0.0}}", "0"),
+        ("{\"usage\":{\"cost\":-1e-99999999999}}", "0"),
+        ("{\"usage\":{\"cost\":-1e-400}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.001}} {\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.001}}\n{\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.05}}", "0.05"),
@@ -697,13 +713,15 @@ fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
 }
 
 #[test]
-fn a_cost_over_9007_usd_is_booked_at_the_most_the_program_holds_and_ends_9() {
-    for body in ["{\"usage\":{\"cost\":1e5}}", "{\"usage\":{\"cost\":9007.2}}", "{\"usage\":{\"cost\":1e999}}"] {
+fn a_cost_over_9007_199254740991_usd_is_booked_at_the_most_the_program_holds_and_ends_9() {
+    // 9007.199254740991 USD is 2^53-1 units of 1e-12, the most the program holds (a cost of exactly that is booked
+    // as it is, in the table above); the third body is one digit past it.
+    for body in ["{\"usage\":{\"cost\":1e5}}", "{\"usage\":{\"cost\":9007.2}}", "{\"usage\":{\"cost\":9007.1992547409911}}", "{\"usage\":{\"cost\":1e999}}"] {
         let s = scratch();
         let srv = Server::start(200, body);
         let r = run(&s, &standard(&s, &srv.url), &[], Some(&s.key));
         assert_eq!(r.code, 9, "{body}: {}", r.stderr);
-        assert!(r.stderr.contains("over 9007 USD"), "{body}: {}", r.stderr);
+        assert!(r.stderr.contains("over 9007.199254740991 USD"), "{body}: {}", r.stderr);
         let lines = ledger_lines(&s);
         assert_eq!(lines.len(), 1, "{body}: {lines:?}");
         assert_row(&lines[0], 200, "9007.199254740991");
@@ -1027,10 +1045,39 @@ fn an_out_file_that_is_an_input_file_is_refused_and_the_input_keeps_its_bytes() 
     }
     let after: Vec<Vec<u8>> = files.iter().map(|(_, f)| fs::read(f).unwrap()).collect();
     assert_eq!(before, after, "an input file changed");
+    // A ledger at the call cap does not turn the refusal into 8: the check is among the argument checks, before the
+    // spend cap.
+    write_rows(&s, &vec!["0.0001"; 200]);
+    let line = assert_refusal(&s, &srv, "the key file with a ledger at the call cap", &with_value(&a, "--out", p(&s.key)), &[], Some(&s.key), 6);
+    assert!(line.contains("--out names the same file"), "{line}");
     // The same run with a file of its own for --out is answered.
+    write_rows(&s, &["0.01", "0.02", "0.03"]);
     let r = run(&s, &a, &[], Some(&s.key));
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(srv.requests().len(), 1);
+}
+
+#[test]
+fn an_out_file_that_is_the_program_or_the_privacy_harness_is_refused() {
+    // Two copies of the program in the scratch: one is started as the program and named by --out, the other is named
+    // by --privacy-harness and by --out. Each refuses with 6 before the ledger step, and both copies keep their bytes.
+    let s = scratch();
+    let started = s.t.0.join("started-copy.sh");
+    let harness = s.t.0.join("harness-copy.sh");
+    fs::copy(SEND, &started).unwrap();
+    fs::copy(SEND, &harness).unwrap();
+    let text = fs::read_to_string(SEND).unwrap();
+    let srv = Server::start(200, &answer_200());
+    let a = standard(&s, &srv.url);
+    PROGRAM.with(|p| *p.borrow_mut() = Some(started.clone()));
+    let line = assert_refusal(&s, &srv, "--out as the program", &with_value(&a, "--out", p(&started)), &[], Some(&s.key), 6);
+    PROGRAM.with(|p| *p.borrow_mut() = None);
+    assert!(line.contains("--out names the same file"), "{line}");
+    let args = with_value(&with_value(&a, "--privacy-harness", p(&harness)), "--out", p(&harness));
+    let line = assert_refusal(&s, &srv, "--out as the privacy harness", &args, &[], Some(&s.key), 6);
+    assert!(line.contains("--out names the same file"), "{line}");
+    assert_eq!(fs::read_to_string(&started).unwrap(), text);
+    assert_eq!(fs::read_to_string(&harness).unwrap(), text);
 }
 
 #[test]
@@ -1325,7 +1372,7 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         the_request_reads_no_curlrc_and_uses_no_proxy_of_the_environment,
         a_curl_that_ends_0_without_a_http_code_is_booked_as_transport,
         the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case,
-        a_cost_over_9007_usd_is_booked_at_the_most_the_program_holds_and_ends_9,
+        a_cost_over_9007_199254740991_usd_is_booked_at_the_most_the_program_holds_and_ends_9,
         a_booking_that_cannot_be_proved_is_exit_11,
         a_body_with_a_phrase_of_the_list_is_refused_before_any_connection,
         the_list_flag_is_the_one_list_source_of_the_scan,
@@ -1339,6 +1386,7 @@ fn dash_cases() -> Vec<(&'static str, fn())> {
         a_ledger_that_is_not_a_regular_file_refuses_without_the_cap_text,
         a_bad_argument_exits_6_before_any_connection,
         an_out_file_that_is_an_input_file_is_refused_and_the_input_keeps_its_bytes,
+        an_out_file_that_is_the_program_or_the_privacy_harness_is_refused,
         a_payload_file_named_dash_is_sent_as_that_file,
         a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12,
         a_key_value_with_a_quote_sign_or_a_blank_left_is_refused,
