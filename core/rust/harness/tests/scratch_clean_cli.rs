@@ -603,6 +603,44 @@ fn sc_nested_another_git_entry_anywhere_below_the_top_keeps_the_clone() {
 }
 
 #[test]
+fn sc_nested_a_repo_spelled_dot_git_in_capitals_or_a_bare_repo_inside_build_output_keeps_the_clone() {
+    let f = fix();
+    let rule = |d: &Path, r: &str| {
+        fs::write(d.join(".gitignore"), format!("{r}\n")).unwrap();
+        commit(d, "ignore rule");
+    };
+    // a: a nested repo whose git folder is spelled `.GIT` (a case-insensitive file system finds it), kept in an
+    // ignored folder, so `git status` shows only the ignored folder
+    let a = f.mk("a", |d| rule(d, "node_modules"));
+    let n = a.join("node_modules/inner");
+    fs::create_dir_all(&n).unwrap();
+    git_init(&n);
+    fs::write(n.join("f"), b"n\n").unwrap();
+    commit(&n, "unpushed work of the nested repo");
+    fs::rename(n.join(".git"), n.join(".GIT")).unwrap();
+    // b: only a gitfile spelled `.GIT` (a nested checkout whose git folder lies elsewhere): a name check alone sees it
+    let b = f.mk("b", |d| rule(d, "node_modules"));
+    fs::create_dir_all(b.join("node_modules/linked")).unwrap();
+    fs::write(b.join("node_modules/linked/.GIT"), b"gitdir: ../../../elsewhere\n").unwrap();
+    // c: a bare repo with no `.git` entry in ignored build output
+    let c = f.mk("c", |d| rule(d, "node_modules"));
+    bare_clone(&f.bare, &c.join("node_modules/pkg/bare.git"));
+    // control: the same ignored folder holding no repo is build output, and the clone goes
+    let ok = f.mk("ok", |d| rule(d, "node_modules"));
+    fs::create_dir_all(ok.join("node_modules/pkg")).unwrap();
+    fs::write(ok.join("node_modules/pkg/index.js"), b"j\n").unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep nested-repo");
+    item(&o, "b", "keep nested-repo");
+    item(&o, "c", "keep nested-repo");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 3, 0);
+    assert!(n.join(".GIT").exists() && b.join("node_modules/linked/.GIT").is_file() && c.join("node_modules/pkg/bare.git").is_dir());
+    assert!(!ok.exists());
+}
+
+#[test]
 fn sc_worktree_a_linked_worktree_and_its_main_clone_are_both_kept() {
     let f = fix();
     let m = f.clean("m");
@@ -750,7 +788,8 @@ fn sc_borrowers_a_borrower_kept_inside_a_bare_repo_or_a_git_folder_keeps_its_sou
     bare_clone(&f.bare, &store);
     let inner = store.join("inner.git");
     borrow(&src1, &inner, true);
-    // a clone `host` whose own `.git` folder holds a bare borrower of `src2` (not the `modules` folder)
+    // a clone `host` whose own `.git` folder holds a bare borrower of `src2` (not the `modules` folder): the clone
+    // holds a repo of its own, so it is kept `nested-repo`, and the source the borrower names stays too
     let src2 = f.clean("src2");
     let host = f.clean("host");
     let inner2 = host.join(".git/inner2.git");
@@ -760,12 +799,67 @@ fn sc_borrowers_a_borrower_kept_inside_a_bare_repo_or_a_git_folder_keeps_its_sou
     assert_eq!(code(&o), 0, "{}", err(&o));
     item(&o, "src1", "keep alternates-source");
     item(&o, "src2", "keep alternates-source");
-    item(&o, "host", "deleted");
+    item(&o, "host", "keep nested-repo");
     item(&o, "ok", "deleted");
-    total(&o, "apply", 2, 2, 0);
+    total(&o, "apply", 1, 3, 0);
     assert!(src1.join(".git").is_dir() && src2.join(".git").is_dir(), "the sources the borrowers name are still on disk");
-    assert!(!ok.exists() && !host.exists(), "a clone nothing borrows from goes");
+    assert!(host.join(".git").is_dir() && !ok.exists(), "the clone holding a repo stays; a clone nothing borrows from goes");
     reads_objects(&inner);
+    reads_objects(&inner2);
+}
+
+#[test]
+fn sc_borrowers_a_bare_borrower_with_a_linked_head_or_a_linked_objects_keeps_its_source() {
+    // git accepts a bare repo whose `HEAD` is a link to a ref, or whose `objects` is a link to the folder
+    let f = fix();
+    let src1 = f.clean("src1");
+    let sym_head = f.job_tmp.join("u/v/sym-head.git");
+    borrow(&src1, &sym_head, true);
+    fs::remove_file(sym_head.join("HEAD")).unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", sym_head.join("HEAD")).unwrap();
+    reads_objects(&sym_head);
+    let src2 = f.clean("src2");
+    let sym_obj = f.job_tmp.join("u/v/sym-objects.git");
+    borrow(&src2, &sym_obj, true);
+    fs::rename(sym_obj.join("objects"), sym_obj.join("objects-real")).unwrap();
+    std::os::unix::fs::symlink("objects-real", sym_obj.join("objects")).unwrap();
+    reads_objects(&sym_obj);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "src1", "keep alternates-source");
+    item(&o, "src2", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert!(src1.join(".git").is_dir() && src2.join(".git").is_dir(), "the sources the borrowers name are still on disk");
+    assert!(!ok.exists());
+    reads_objects(&sym_head);
+    reads_objects(&sym_obj);
+}
+
+#[test]
+fn sc_borrowers_an_alternates_line_spelled_through_another_path_of_the_same_folder_keeps_its_source() {
+    // the macOS firmlink: `/System/Volumes/Data/<path>` is the folder `<path>`, and realpath keeps the prefix
+    let data = Path::new("/System/Volumes/Data");
+    let f = fix();
+    let src = f.clean("src");
+    let spelled = PathBuf::from(format!("{}{}", data.display(), s(&src.join(".git/objects"))));
+    if !data.is_dir() || !spelled.is_dir() || !spelled.canonicalize().is_ok_and(|c| c.starts_with(data)) {
+        eprintln!("skipped: no /System/Volumes/Data spelling of a folder that realpath keeps (not macOS)");
+        return;
+    }
+    let dep = f.job_tmp.join("q/r/dep");
+    borrow(&src, &dep, false);
+    fs::write(dep.join(".git/objects/info/alternates"), format!("{}\n", s(&spelled))).unwrap();
+    reads_objects(&dep);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "src", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert!(src.join(".git").is_dir() && !ok.exists());
+    reads_objects(&dep);
 }
 
 #[test]
@@ -791,7 +885,7 @@ fn sc_borrowers_a_submodule_repo_that_borrows_keeps_its_source() {
 }
 
 #[test]
-fn sc_store_cap_more_than_1000_stores_in_chained_alternates_keeps_every_clone() {
+fn sc_store_cap_more_than_1000_stores_keeps_every_clone() {
     let f = fix();
     let dep = f.clean("dep");
     let ok = f.clean("ok");

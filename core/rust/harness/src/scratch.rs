@@ -4,7 +4,9 @@
 //!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
 //! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
-//! remote's path, an alternates entry, and the compare of git's `--show-toplevel` with the clone folder. The verb
+//! remote's path, an alternates entry, and the compare of git's `--show-toplevel` with the clone folder. So does the
+//! stat that gives each folder on the path of an alternates entry its device and inode (the compare of an alternates
+//! entry with the candidates is by identity, not by spelling). The verb
 //! never runs a shell or calls an rm program: a clone is removed through the engine's no-follow delete path
 //! (`quarantine::walk_and_delete`, the path `quarantine` uses for listed entries), which enters the job tmp by its
 //! canonical path and each folder below it by a chdir checked against its no-follow stat, and removes the clone with
@@ -22,6 +24,7 @@ use crate::config::Config;
 use crate::lane;
 use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, OPEN_NOFOLLOW_NONBLOCK};
 use crate::quarantine::{cache_tag_ok, refuse_unless_single_thread, walk_and_delete, CACHEDIR_TAG};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -50,7 +53,8 @@ const GIT_OUT_CAP: usize = 64 << 20;
 const ALTERNATES_CAP: usize = 64 << 10;
 /// Folders below a candidate top that the live-name check looks into.
 const LIVE_DEPTH: usize = 4;
-/// Entries of the candidate's own `.git` that the size walk visits at most (past it the size is a lower bound).
+/// Entries of the candidate's own `.git` that its repo walk visits at most (past it the candidate is kept
+/// `unreadable`).
 const GIT_DIR_SIZE_CAP: usize = 2_000_000;
 const GIT_FAILED: &str = "git-failed";
 const UNREADABLE: &str = "unreadable";
@@ -412,12 +416,38 @@ struct Alternates {
     unreadable: bool,
     /// The object stores the candidates name, absolute and canonical when they exist.
     sources: Vec<PathBuf>,
+    /// The device and inode of every folder on the path of every store (the store's own folder included), found with
+    /// a stat that follows links: a store spelled through another path of the same folder (a macOS firmlink such as
+    /// `/System/Volumes/Data/...`, a bind mount) is told from the spelling by identity.
+    ids: HashSet<(u64, u64)>,
 }
 
 impl Alternates {
-    /// Is `c` named by any candidate's alternates line (its own included)?
+    /// Is `c` named by any candidate's alternates line (its own included)? A store lies inside `c` when `c` is the
+    /// folder of one of its path components: by identity first, then by the spelled path.
     fn named(&self, c: &Cand) -> bool {
-        self.sources.iter().any(|s| s.starts_with(&c.path))
+        let own = c.chain.last().map(|(_, dev, ino)| (*dev, *ino));
+        own.is_some_and(|k| self.ids.contains(&k)) || self.sources.iter().any(|s| s.starts_with(&c.path))
+    }
+
+    /// Fill `ids` from `sources`. A folder of a path that does not exist (or is not a folder) is skipped; any other
+    /// stat failure leaves the identity unknown, so every clone is kept (`unreadable`).
+    fn identify(&mut self) {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        for s in &self.sources {
+            for a in s.ancestors() {
+                if !seen.insert(a.to_path_buf()) {
+                    break; // this folder and every one above it were done with an earlier store
+                }
+                match fs::metadata(a) {
+                    Ok(m) => {
+                        self.ids.insert((m.dev(), m.ino()));
+                    }
+                    Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {}
+                    Err(_) => self.unreadable = true,
+                }
+            }
+        }
     }
 }
 
@@ -511,7 +541,7 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     // ---- the live set, then the walk (read only, complete before the first verdict)
     let live = read_live(&lanes_dir, cap).map_err(|_| Halt(3, "lanes unreadable".to_string(), Vec::new()))?;
     let mut cands = walk_job_tmp(&lines, &job_tmp, limits.job_tmp_visited)?;
-    let mut alt = Alternates { unreadable: false, sources: Vec::new() };
+    let mut alt = Alternates { unreadable: false, sources: Vec::new(), ids: HashSet::new() };
     for c in &mut cands {
         match read_alternates(c) {
             Ok(list) => {
@@ -528,6 +558,7 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
         Ok(list) => alt.sources.extend(list),
         Err(()) => alt.unreadable = true,
     }
+    alt.identify();
     let x = Ctx { busy_minutes, now_ms: a.ts_ms, only: a.only.clone(), local_roots, alt, limits, out_dir };
     // ---- one line per candidate, in byte order of the rel path
     let (mut delete, mut kept, mut failed, mut freed) = (0usize, 0usize, 0usize, 0u64);
@@ -667,19 +698,23 @@ fn walk_job_tmp(lines: &[String], job_tmp: &Path, cap: usize) -> Res<Vec<Cand>> 
     Ok(out)
 }
 
-/// The walk's nested-repo pass of one candidate: below its top, no-follow, same device, not into its own `.git`.
-/// Returns the allocated bytes visited (a part of the size when the pass stops early) and, when the candidate is kept
-/// by this pass, the reason: another `.git` anywhere below the top, a folder on another device, any read that fails
-/// (a not-found stat of an entry inside the walk is skipped), or the cap.
-fn inner_walk(c: &Cand, cap: usize) -> (u64, Option<&'static str>) {
-    let bad = |r: &'static str| (0u64, Some(r));
-    let Ok(top) = fs::symlink_metadata(&c.path) else { return bad(UNREADABLE) };
+/// The nested-repo pass over the folder `root`: the candidate's work tree (`work_tree`, its own top-level `.git` entry
+/// is not entered and is not a nested repo) or its `.git` folder itself (nothing in it is a repo of its own). No-follow,
+/// same device. Returns the allocated bytes visited (a part of the size when the pass stops early) and, when the
+/// candidate is kept by this pass, the reason: a repo inside `root`, a folder on another device, any read that fails
+/// (a not-found stat of an entry inside the walk is skipped), or the cap. A repo is an entry named `.git` (any case,
+/// any type: a case-insensitive file system finds a `.GIT` folder or gitfile) or, below the top of `root`, a folder
+/// holding an entry named `HEAD` and one named `objects` (any case, any type: a bare repo, with no `.git` entry, kept
+/// in build output or inside the `.git` folder).
+fn inner_walk(root: &Path, cap: usize, work_tree: bool) -> (u64, Option<&'static str>) {
+    let Ok(top) = fs::symlink_metadata(root) else { return (0, Some(UNREADABLE)) };
     let dev = top.dev();
     let mut visited = 0usize;
     let mut bytes = 0u64;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(c.path.clone(), 0)];
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     while let Some((dir, depth)) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { return (bytes, Some(UNREADABLE)) };
+        let (mut head, mut objects) = (false, false);
         for ent in rd {
             visited += 1;
             if visited > cap {
@@ -695,12 +730,15 @@ fn inner_walk(c: &Cand, cap: usize) -> (u64, Option<&'static str>) {
                 Err(e) if not_found(&e) => continue, // gone between the read and the stat: nothing to judge
                 Err(_) => return (bytes, Some(UNREADABLE)),
             };
-            if name.as_bytes() == b".git" {
-                if depth == 0 {
-                    continue; // the candidate's own `.git`: not entered, not a nested repo
+            let raw = name.as_bytes();
+            if raw.eq_ignore_ascii_case(b".git") {
+                if work_tree && depth == 0 && raw == b".git" {
+                    continue; // the candidate's own `.git`: not entered here, not a nested repo
                 }
                 return (bytes, Some("nested-repo"));
             }
+            head |= raw.eq_ignore_ascii_case(b"HEAD");
+            objects |= raw.eq_ignore_ascii_case(b"objects");
             bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
             if meta.is_dir() && !meta.file_type().is_symlink() {
                 if meta.dev() != dev {
@@ -709,36 +747,16 @@ fn inner_walk(c: &Cand, cap: usize) -> (u64, Option<&'static str>) {
                 stack.push((dir.join(&name), depth + 1));
             }
         }
+        if depth > 0 && head && objects {
+            return (bytes, Some("nested-repo"));
+        }
     }
     (bytes, None)
 }
 
-/// The allocated bytes of the candidate's own `.git` when it is a directory (a lower bound past a very large cap).
-/// Links are counted, never entered.
-fn git_dir_bytes(gitdir: &Path) -> u64 {
-    let mut visited = 0usize;
-    let mut bytes = 0u64;
-    let mut stack: Vec<PathBuf> = vec![gitdir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for ent in rd.flatten() {
-            visited += 1;
-            if visited > GIT_DIR_SIZE_CAP {
-                return bytes;
-            }
-            let Ok(meta) = fs::symlink_metadata(dir.join(ent.file_name())) else { continue };
-            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                stack.push(dir.join(ent.file_name()));
-            }
-        }
-    }
-    bytes
-}
-
-/// The allocated size of a clone kept before the nested-repo pass runs (its line still carries `bytes=`).
+/// The allocated size of a clone kept before the nested-repo passes run (its line still carries `bytes=`).
 fn size_only(c: &Cand, cap: usize) -> u64 {
-    inner_walk(c, cap).0.saturating_add(git_dir_bytes(&c.path.join(".git")))
+    inner_walk(&c.path, cap, true).0.saturating_add(inner_walk(&c.path.join(".git"), GIT_DIR_SIZE_CAP, false).0)
 }
 
 /// Does a path component name a live ticket: equal to a live id, or starting with `<id>.`?
@@ -805,10 +823,20 @@ fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
     read_store_alternates(&c.path.join(".git/objects"))
 }
 
-/// The folders that can hold a repo borrowing from another repo's objects: a work tree's `.git` folder, or a bare
-/// folder (`HEAD` file and `objects` folder).
-fn is_bare_gitdir(dir: &Path) -> bool {
-    fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file()) && fs::symlink_metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
+/// Does `dir` hold an entry named `name`, of any type (a link too)? Not found is no; any other stat failure is an error.
+fn has_name(dir: &Path, name: &str) -> Result<bool, ()> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(_) => Ok(true),
+        Err(e) if not_found(&e) => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
+/// A bare folder that can hold a repo borrowing from another repo's objects: it holds an entry named `HEAD` and one
+/// named `objects`, each of any type (git accepts a bare repo whose `HEAD` is a link to a ref or whose `objects` is a
+/// link). A work tree's `.git` folder is recognised by its name instead.
+fn is_bare_gitdir(dir: &Path) -> Result<bool, ()> {
+    Ok(has_name(dir, "HEAD")? && has_name(dir, "objects")?)
 }
 
 /// The most object stores one scan follows through chained alternates (a cap of this verb's own).
@@ -817,7 +845,10 @@ const MAX_STORES: usize = 1000;
 /// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
 /// stores those name in turn (chained alternates), absolute and canonical when they exist. The walk is no-follow and
 /// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
-/// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. Its cap counts folders
+/// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. A folder is entered only
+/// after a no-follow stat says it is a folder; one swapped for a link after that stat and before its read is read
+/// through the link (a read only: nothing is deleted or written by the scan). A `.git` folder is found by its name
+/// in any case, a bare repo by an entry named `HEAD` and one named `objects` of any type. Its cap counts folders
 /// read, `job_tmp_visited` of the run's limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read,
 /// a folder on another device, an alternates file that cannot be read, too many stores): the caller keeps every
 /// clone, since a repo the scan did not see could be a borrower of any of them.
@@ -845,12 +876,12 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
             let p = dir.join(&name);
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.dev() != dev => return Err(()),
-                Ok(m) if !m.is_dir() => continue, // swapped for a link or a file since the directory read: never entered
+                Ok(m) if !m.is_dir() => continue, // swapped for a link or a file before this stat: not entered
                 Ok(_) => {}
                 Err(e) if not_found(&e) => continue,
                 Err(_) => return Err(()),
             }
-            if name.as_bytes() == b".git" || is_bare_gitdir(&p) {
+            if name.as_bytes().eq_ignore_ascii_case(b".git") || is_bare_gitdir(&p)? {
                 queue.extend(read_store_alternates(&p.join("objects"))?);
             }
             stack.push(p); // entered too: a repo kept inside a bare repo or a `.git` folder is read like any other
@@ -1065,9 +1096,11 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
             Err(()) => return early(UNREADABLE),
         }
     }
-    let (bytes, kept) = inner_walk(c, x.limits.inner_visited);
-    let bytes = if measure { bytes.saturating_add(git_dir_bytes(&gitdir)) } else { bytes };
-    if let Some(reason) = kept {
+    // the two nested-repo passes: the work tree, then the `.git` folder (a bare repo can sit inside it too)
+    let (bytes, kept) = inner_walk(&c.path, x.limits.inner_visited, true);
+    let (git_bytes, git_kept) = inner_walk(&gitdir, GIT_DIR_SIZE_CAP, false);
+    let bytes = bytes.saturating_add(git_bytes);
+    if let Some(reason) = kept.or(git_kept) {
         return (Keep(reason), bytes);
     }
     if x.alt.unreadable {
