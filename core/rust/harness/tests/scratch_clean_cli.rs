@@ -838,6 +838,46 @@ fn sc_borrowers_a_bare_borrower_with_a_linked_head_or_a_linked_objects_keeps_its
 }
 
 #[test]
+fn sc_borrowers_a_relative_alternates_line_is_taken_from_the_real_folder_of_a_linked_objects() {
+    // git takes a relative alternates line from the REAL folder of the object store, not from the path as spelled:
+    // a borrower whose `objects` is a link to a folder at another depth names its source by a line that resolves only
+    // from where the folder lies. From the link's spelling the same line names a folder that is not there, so the
+    // source would not be named, and it would be deleted.
+    let f = fix();
+    // a bare borrower at depth 3: its store really lies at `u/real`
+    let src = f.clean("src");
+    let b = f.job_tmp.join("u/v/b.git");
+    borrow(&src, &b, true);
+    let real = f.job_tmp.join("u/real");
+    fs::rename(b.join("objects"), &real).unwrap();
+    std::os::unix::fs::symlink("../../real", b.join("objects")).unwrap();
+    fs::write(real.join("info/alternates"), "../../src/.git/objects\n").unwrap();
+    // a work tree borrower at depth 3: its store really lies at `p/real`
+    let src2 = f.clean("src2");
+    let w = f.job_tmp.join("p/q/w");
+    borrow(&src2, &w, false);
+    let real2 = f.job_tmp.join("p/real");
+    fs::rename(w.join(".git/objects"), &real2).unwrap();
+    std::os::unix::fs::symlink("../../../real", w.join(".git/objects")).unwrap();
+    fs::write(real2.join("info/alternates"), "../../src2/.git/objects\n").unwrap();
+    // the control: from each link's spelling its line names a folder that is not there
+    assert!(!f.job_tmp.join("u/v/src").exists() && !f.job_tmp.join("p/q/w/src2").exists(), "the spelling of each link is not the base of its line");
+    reads_objects(&b);
+    reads_objects(&w);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "src", "keep alternates-source");
+    item(&o, "src2", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert!(src.join(".git").is_dir() && src2.join(".git").is_dir(), "the sources the borrowers name are still on disk");
+    assert!(!ok.exists(), "a clone nothing borrows from goes");
+    reads_objects(&b);
+    reads_objects(&w);
+}
+
+#[test]
 fn sc_borrowers_an_alternates_line_spelled_through_another_path_of_the_same_folder_keeps_its_source() {
     // the macOS firmlink: `/System/Volumes/Data/<path>` is the folder `<path>`, and realpath keeps the prefix
     let data = Path::new("/System/Volumes/Data");
@@ -928,6 +968,47 @@ fn sc_scan_unreadable_a_folder_the_scan_cannot_read_keeps_every_clone() {
     item(&o, "b", "keep unreadable");
     total(&o, "apply", 0, 2, 0);
     assert!(a.is_dir() && b.is_dir(), "a folder that cannot be read may hold a borrower: every clone stays");
+}
+
+#[test]
+fn sc_alt_gone_a_gone_store_keeps_by_spelling_only_and_an_unexamined_store_keeps_every_clone() {
+    // a store that is gone names no folder: nothing is borrowed from it. It is matched as spelled, so the candidate
+    // on the spelled path stays, and a candidate whose own file names a store stays too; the run goes on.
+    let f = fix();
+    let x = f.clean("x");
+    let dep = f.job_tmp.join("q/r/dep");
+    borrow(&x, &dep, false);
+    fs::write(dep.join(".git/objects/info/alternates"), format!("{}/sub/.git/objects\n", s(&x))).unwrap();
+    let holder = f.clean("holder");
+    fs::write(holder.join(".git/objects/info/alternates"), "/no-such-store/objects\n").unwrap();
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "holder", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    item(&o, "x", "keep alternates-source");
+    total(&o, "apply", 1, 2, 0);
+    assert!(x.join(".git").is_dir() && holder.is_dir() && !ok.exists(), "a gone store keeps the clone on its spelled path and the clone whose file names it; a clone it does not touch goes");
+    if root_runner() {
+        eprintln!("skipped the unexamined part: the effective uid is 0 and file modes are ignored");
+        return;
+    }
+    // a store path that cannot be examined (a folder of mode 000 on the way): the store may be there, so every clone
+    // stays
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    let locked = f.t.0.join("locked");
+    fs::create_dir_all(locked.join("store/objects")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _m = Mode(locked.clone(), 0o700);
+    fs::write(a.join(".git/objects/info/alternates"), format!("{}/store/objects\n", s(&locked))).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir(), "a store that may be there but cannot be examined keeps every clone");
 }
 
 #[test]
@@ -1228,6 +1309,27 @@ fn sc_live_a_live_ticket_name_in_the_path_or_below_keeps_the_clone() {
     item(&o, "other", "deleted");
     total(&o, "apply", 1, 2, 0);
     assert!(a.is_dir() && x.join("sub/live-tk.1").is_dir(), "both clones named by the live ticket stay");
+    assert!(!other.exists(), "a clone the ticket does not name goes");
+}
+
+#[test]
+fn sc_live_case_a_live_ticket_name_in_another_ascii_case_keeps_the_clone() {
+    // the default macOS file system is case-insensitive: a folder spelled `Live-TK` is the folder `live-tk`, so a
+    // name is compared with a live ticket id without regard to ASCII case
+    let f = fix();
+    fs::write(f.lanes.join("lane-1"), lane_rec("live-tk")).unwrap();
+    let a = f.clean("Live-TK");
+    let b = f.mk("x", |d| {
+        fs::create_dir_all(d.join("sub/LIVE-TK.1")).unwrap();
+    });
+    let other = f.clean("other");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "Live-TK", "keep live-lane");
+    item(&o, "x", "keep live-lane");
+    item(&o, "other", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert!(a.is_dir() && b.join("sub/LIVE-TK.1").is_dir(), "both clones named by the ticket, in another case, stay");
     assert!(!other.exists(), "a clone the ticket does not name goes");
 }
 

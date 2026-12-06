@@ -4,7 +4,8 @@
 //!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
 //! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
-//! remote's path, an alternates entry, and the compare of git's `--show-toplevel` with the clone folder. So does the
+//! remote's path, an alternates entry, the real path of the object store a relative alternates line is taken from,
+//! and the compare of git's `--show-toplevel` with the clone folder. So does the
 //! stat that gives each folder on the path of an alternates entry its device and inode (the compare of an alternates
 //! entry with the candidates is by identity, not by spelling). The verb
 //! never runs a shell or calls an rm program: a clone is removed through the engine's no-follow delete path
@@ -430,8 +431,9 @@ impl Alternates {
         own.is_some_and(|k| self.ids.contains(&k)) || self.sources.iter().any(|s| s.starts_with(&c.path))
     }
 
-    /// Fill `ids` from `sources`. A folder of a path that does not exist (or is not a folder) is skipped; any other
-    /// stat failure leaves the identity unknown, so every clone is kept (`unreadable`).
+    /// Fill `ids` from `sources`. A path that does not exist, or that runs through a file, is skipped. A file at the
+    /// end of a path is entered too: its identity is no folder's, so it can only keep a clone, never free one. Any
+    /// other stat failure leaves the identity unknown, so every clone is kept (`unreadable`).
     fn identify(&mut self) {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for s in &self.sources {
@@ -759,10 +761,15 @@ fn size_only(c: &Cand, cap: usize) -> u64 {
     inner_walk(&c.path, cap, true).0.saturating_add(inner_walk(&c.path.join(".git"), GIT_DIR_SIZE_CAP, false).0)
 }
 
-/// Does a path component name a live ticket: equal to a live id, or starting with `<id>.`?
+/// Does a path component name a live ticket: equal to a live id, or starting with `<id>.`? Compared without regard
+/// to ASCII case: the default macOS file system is case-insensitive, so a folder spelled `LIVE-TK` is the folder
+/// `live-tk`, and a clone named that way for a live ticket is kept (on doubt's side).
 fn names_live(name: &OsStr, live: &[String]) -> bool {
     let b = name.as_bytes();
-    live.iter().any(|id| b == id.as_bytes() || (b.starts_with(id.as_bytes()) && b.get(id.len()) == Some(&b'.')))
+    live.iter().any(|id| {
+        let id = id.as_bytes();
+        b.len() >= id.len() && b[..id.len()].eq_ignore_ascii_case(id) && (b.len() == id.len() || b[id.len()] == b'.')
+    })
 }
 
 /// The live-name rule: a component of the candidate's own path below the job tmp, or the name of any entry (file,
@@ -902,9 +909,12 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
 }
 
 /// The object stores the `info/alternates` file of the object store `objects` names, absolute and canonical when they
-/// exist (a relative line is taken from `objects`, as git takes it). A missing file names none. A file that exists
-/// but cannot be read, is not a regular file or is over the cap is an error: the caller then keeps every candidate,
-/// since any of them could be the source.
+/// exist. An absolute line names its store as spelled. A relative line is taken from the REAL folder of `objects`, as
+/// git takes it (git resolves the real folder of the object store first): a store reached through a link (`objects`
+/// itself a link, or a link on the way to it) is the base, and from the spelled path the same line would name another
+/// folder, or none. A real folder that cannot be resolved, a file that exists but cannot be read, is not a regular
+/// file or is over the cap is an error: the caller then keeps every candidate, since any of them could be the source.
+/// A missing file names none.
 fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
     let p = objects.join("info/alternates");
     let mut f = match OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&p) {
@@ -922,10 +932,21 @@ fn read_store_alternates(objects: &Path) -> Result<Vec<PathBuf>, ()> {
     }
     let text = String::from_utf8_lossy(&buf).into_owned();
     let mut out = Vec::new();
+    // the real folder of `objects`, found at the first relative line
+    let mut real: Option<PathBuf> = None;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let raw = Path::new(line);
+        let full = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            if real.is_none() {
+                real = Some(objects.canonicalize().map_err(|_| ())?);
+            }
+            // as git takes it: from the REAL folder of the object store, never from a link's spelling
+            real.as_ref().unwrap().join(raw)
+        };
         let mut norm = PathBuf::new();
-        for part in (if raw.is_absolute() { raw.to_path_buf() } else { objects.join(raw) }).components() {
+        for part in full.components() {
             match part {
                 Component::Prefix(p) => norm.push(p.as_os_str()),
                 Component::RootDir => norm.push("/"),
