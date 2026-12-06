@@ -1,9 +1,9 @@
 //! Process-level tests for `harness scratch clean` (docs/scratch.md is the contract). Every arm makes its own temp
 //! roots, canonicalised (so `/var` and `/private/var` are one folder on macOS). A clone comes from a local bare repo
 //! through its remote-tracking ref, and its remote is then set to an https URL, so `local-remote` does not fire
-//! except in the arm named for it; no network is used. `--ts-ms` is an hour ahead of the wall clock in every arm
-//! but the busy ones, so a clone git has just written is not `busy`. No environment value is read in this file: the
-//! config sources are set on the child only.
+//! except in the arms that set a local remote; no network is used. `--ts-ms` is an hour ahead of the wall clock in
+//! every arm but the busy ones, so a clone git has just written is not `busy`. No environment value other than the
+//! temp folder (`std::env::temp_dir()`) is read at run time: the config sources are set on the child only.
 #![cfg(unix)]
 use harness::scratch::{clean_with_step_before_each_delete, parse_clean, Limits, LIMITS};
 use std::fs;
@@ -306,7 +306,7 @@ struct Fix {
 const CLEAN_CONFIG: &str = "repos:\n\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\n\nshadow:\n  p1a_cap: 5\n  p4a_cap: 10\n  d2a_cap: 20\n  p7_cap: 10\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\n\nlanes:\n  count: 4\n\nfriction:\n  inbox: /synthetic-inbox.jsonl\n\nfactory:\n  design_tier: T3\n";
 
 /// The command of one run of the binary on `job_tmp`, with `config` as its `--config`; `ts_ms` is the run's
-/// `--ts-ms`. No git location variable and no `HARNESS_CONFIG` reaches the child.
+/// `--ts-ms`. `GIT_DIR`, `GIT_WORK_TREE` and `HARNESS_CONFIG` do not reach the child.
 fn run_cmd(config: &Path, lanes: &Path, lanes_config: &Path, job_tmp: &Path, ts_ms: u64, extra: &[&str]) -> Command {
     let mut v: Vec<String> = vec!["scratch".into(), "clean".into(), "--config".into(), s(config), "--lanes-dir".into(), s(lanes), "--lanes-config".into(), s(lanes_config), "--job-tmp".into(), s(job_tmp), "--ts-ms".into(), ts_ms.to_string()];
     v.extend(extra.iter().map(|x| x.to_string()));
@@ -504,12 +504,13 @@ fn sc_no_remote_a_clone_with_no_remote_is_kept_whatever_its_refs_say() {
     let a = clone_dir(&f.bare, &f.job_tmp.join("a"));
     g(&a, &["remote", "remove", "origin"]);
     commit(&a, "local");
-    // no remote, and a leftover remote-tracking ref that reaches its only commit: the pushed check alone lets
-    // this clone go (the control below), so the no-remote keep is the one check that stands before its delete
+    // no remote, and a leftover remote-tracking ref that reaches its only commit: a plain `--remotes` check would
+    // let this clone go (the control below). The no-remote keep names the reason; with it removed, `a` and `b`
+    // print `keep unpushed` (the program's own `rev-list --all --not` with no remote names no tracking ref).
     let b = clone_dir(&f.bare, &f.job_tmp.join("b"));
     g(&b, &["remote", "remove", "origin"]);
     g(&b, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    assert_eq!(g(&b, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: by its refs nothing is unpushed");
+    assert_eq!(g(&b, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"]), "", "the control: a plain `--remotes` check finds nothing unpushed");
     let c = f.clean("c");
     let o = f.apply(&[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
@@ -741,6 +742,101 @@ fn sc_borrowers_a_repo_below_depth_2_keeps_the_clone_whose_objects_it_borrows() 
 }
 
 #[test]
+fn sc_borrowers_a_borrower_kept_inside_a_bare_repo_or_a_git_folder_keeps_its_source() {
+    let f = fix();
+    // a bare repo at depth 3 (not a candidate) holding a bare borrower of `src1`
+    let src1 = f.clean("src1");
+    let store = f.job_tmp.join("x/y/store.git");
+    bare_clone(&f.bare, &store);
+    let inner = store.join("inner.git");
+    borrow(&src1, &inner, true);
+    // a clone `host` whose own `.git` folder holds a bare borrower of `src2` (not the `modules` folder)
+    let src2 = f.clean("src2");
+    let host = f.clean("host");
+    let inner2 = host.join(".git/inner2.git");
+    borrow(&src2, &inner2, true);
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "src1", "keep alternates-source");
+    item(&o, "src2", "keep alternates-source");
+    item(&o, "host", "deleted");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 2, 2, 0);
+    assert!(src1.join(".git").is_dir() && src2.join(".git").is_dir(), "the sources the borrowers name are still on disk");
+    assert!(!ok.exists() && !host.exists(), "a clone nothing borrows from goes");
+    reads_objects(&inner);
+}
+
+#[test]
+fn sc_borrowers_a_submodule_repo_that_borrows_keeps_its_source() {
+    // the submodule's own repo lives in `host/.git/modules/sub` and names `src` in its alternates
+    let f = fix();
+    let src = f.clean("src");
+    let allow = ["protocol.file.allow", "always"].join("=");
+    let host = f.mk("host", |d| {
+        g(d, &["-c", &allow, "submodule", "add", "-q", "--reference", &s(&src), &s(&f.bare), "sub"]);
+        commit(d, "sub");
+    });
+    let alt = fs::read_to_string(host.join(".git/modules/sub/objects/info/alternates")).unwrap();
+    assert!(alt.contains("src/.git/objects"), "the submodule repo names the object store of src");
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "host", "keep has-submodules");
+    item(&o, "src", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 2, 0);
+    assert!(host.is_dir() && src.join(".git").is_dir() && !ok.exists());
+}
+
+#[test]
+fn sc_store_cap_more_than_1000_stores_in_chained_alternates_keeps_every_clone() {
+    let f = fix();
+    let dep = f.clean("dep");
+    let ok = f.clean("ok");
+    let alt = dep.join(".git/objects/info/alternates");
+    let stores = |n: usize| (0..n).map(|i| format!("/no-such-store/{i}/objects\n")).collect::<String>();
+    // 1001 distinct stores: the scan gives up, so every clone stays (`dep` names them itself)
+    fs::write(&alt, stores(1001)).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "dep", "keep unreadable");
+    item(&o, "ok", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(dep.is_dir() && ok.is_dir());
+    // twin: 1000 stores are within the cap, so the scan is complete and `ok` goes
+    fs::write(&alt, stores(1000)).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "dep", "keep alternates-source");
+    item(&o, "ok", "deleted");
+    assert!(dep.is_dir() && !ok.exists());
+}
+
+#[test]
+fn sc_scan_unreadable_a_folder_the_scan_cannot_read_keeps_every_clone() {
+    if root_runner() {
+        eprintln!("skipped: the effective uid is 0 and file modes are ignored");
+        return;
+    }
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    // a plain folder at depth 2 that is not a repo: the candidate walk skips it, the repo scan cannot read it
+    let locked = f.job_tmp.join("u/locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _m = Mode(locked.clone(), 0o700);
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir(), "a folder that cannot be read may hold a borrower: every clone stays");
+}
+
+#[test]
 fn sc_scan_cap_a_repo_scan_that_reaches_its_cap_keeps_every_clone() {
     // in-process: no knob reaches the binary. A dry run, so neither a delete nor the thread guard is reached.
     let f = fix();
@@ -757,7 +853,8 @@ fn sc_scan_cap_a_repo_scan_that_reaches_its_cap_keeps_every_clone() {
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     item_in(&r.lines, "a", "would-delete");
     item_in(&r.lines, "b", "would-delete");
-    // the job tmp walk visits two entries, the scan reads fifteen folders: over a cap of ten it is incomplete
+    // the job tmp walk visits two entries, the scan reads more than ten folders (both clones with their `.git`
+    // folders and the twelve folders of `a`): over a cap of ten it is incomplete
     let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000 }, &|_| {});
     assert_eq!(r.code, 0, "an incomplete scan keeps the clones and the run goes on: {:?}", r.stderr.as_deref());
     assert!(r.stderr.is_none(), "{:?}", r.stderr);
@@ -908,9 +1005,11 @@ fn sc_moved_worktree_core_worktree_naming_the_clone_itself_is_kept_by_the_config
 }
 
 #[test]
-fn sc_moved_worktree_a_top_level_that_is_not_the_clone_folder_is_kept_by_the_top_level_check_alone() {
+fn sc_moved_worktree_a_top_level_that_is_not_the_clone_folder_is_kept_moved_worktree_by_the_top_level_check() {
     // no `core.worktree` anywhere: the clone's `.git` folder is empty, so git skips it and finds the repo that the
-    // job tmp itself is. Git's top level is the job tmp: only the top level check keeps this clone.
+    // job tmp itself is. Git's top level is the job tmp: the top level check is the first check that keeps this
+    // clone. Without it the dirty check would keep it too (git lists the clone's files as untracked in the job tmp
+    // repo), so the arm goes red through the reason text `moved-worktree`, not through the clone being deleted.
     let f = fix();
     git_init(&f.job_tmp);
     let a = f.job_tmp.join("a");
@@ -1053,9 +1152,9 @@ fn sc_parked_a_parked_ticket_keeps_its_clone_live_lane() {
     assert!(a.is_dir() && b.is_dir() && !c.exists());
 }
 
-/// The seam arms run in-process and assert only what the in-process run can reach: exit 0, the keep line and the
-/// clone on disk (libtest runs each test on a spawned thread, so the single-thread guard before a delete refuses an
-/// in-process delete on macOS; every positive delete is proven by a binary arm).
+/// The seam arms run in-process and assert only what the in-process run can reach: exit 0 or 3, the keep line or the
+/// stop line, and the clone on disk (libtest runs each test on a spawned thread, so the single-thread guard before a
+/// delete refuses an in-process delete on macOS; every positive delete is proven by a binary arm).
 #[test]
 fn sc_claim_midrun_a_lane_claimed_between_the_verdict_and_the_delete_keeps_the_clone() {
     let f = fix();
@@ -1215,10 +1314,25 @@ fn sc_thread_a_git_call_that_runs_past_the_timeout_keeps_its_clone_and_the_run_g
 
 #[test]
 fn sc_unreadable_a_read_that_fails_keeps_the_clone() {
+    // a `.git/worktrees` that is a regular file: read_dir on it fails with a reason other than not-found, on any
+    // runner. The repo scan does not enter a file, so only the has-worktrees check reads it: with a failed read taken
+    // as an empty folder, `a` would be deleted.
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    fs::write(a.join(".git/worktrees"), b"not a folder\n").unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert!(a.is_dir() && !b.exists());
     if root_runner() {
-        eprintln!("skipped: the effective uid is 0 and file modes are ignored");
+        eprintln!("skipped the mode arm: the effective uid is 0 and file modes are ignored");
         return;
     }
+    // a `.git/worktrees` folder of mode 000: the has-worktrees check cannot read it, and the repo scan enters every
+    // folder, so it cannot either: it keeps the other clone too, with the same reason
     let f = fix();
     let a = f.clean("a");
     let b = f.clean("b");
@@ -1228,9 +1342,9 @@ fn sc_unreadable_a_read_that_fails_keeps_the_clone() {
     let o = f.apply(&[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
     item(&o, "a", "keep unreadable");
-    item(&o, "b", "deleted");
-    total(&o, "apply", 1, 1, 0);
-    assert!(a.is_dir() && !b.exists());
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir());
 }
 
 #[test]
@@ -1328,7 +1442,7 @@ fn sc_tmp_cap_over_the_job_tmp_walk_cap_stops_the_run_before_any_line() {
 // ---- the job tmp shape, links, names, sizes
 
 #[test]
-fn sc_outside_every_other_job_tmp_shape_is_refused_and_nothing_is_deleted() {
+fn sc_outside_eight_wrong_job_tmp_shapes_are_refused_and_nothing_is_deleted() {
     let f = fix();
     let c = f.clean("c");
     let sibling = clone_pushed(&f.bare, &f.jobs.join("job-1/other"));
@@ -1405,7 +1519,7 @@ fn sc_hardlink_a_hard_link_outside_the_roots_survives_the_delete_of_its_clone() 
 }
 
 #[test]
-fn sc_dry_a_dry_run_leaves_the_job_tmp_byte_equal_and_lists_in_byte_order() {
+fn sc_dry_a_dry_run_leaves_the_job_tmp_unchanged_in_size_and_mtime_and_lists_in_byte_order() {
     let f = fix();
     // made in the order b, a, C: the item lines come in byte order (C stands in for the check's B, since b and B
     // are one folder on the default case-insensitive macOS file system)
@@ -1425,8 +1539,8 @@ fn sc_dry_a_dry_run_leaves_the_job_tmp_byte_equal_and_lists_in_byte_order() {
     assert!(ls[1].starts_with("item scratch clone a bytes=") && ls[1].ends_with(" would-delete"), "{ls:?}");
     assert!(ls[2].starts_with("item scratch clone b bytes=") && ls[2].ends_with(" would-delete"), "{ls:?}");
     total(&o, "dry-run", 3, 0, 0);
-    // the walk does not descend into a candidate or touch a non-git folder
-    assert_eq!(snap(&f.jobs), before, "a snapshot of the job tmp is byte-equal before and after");
+    // the run changes no entry under the jobs root (path, kind, size, mtime, link target)
+    assert_eq!(snap(&f.jobs), before, "a snapshot of the jobs root (path, kind, size, mtime, link target) is the same before and after");
     assert!(a.is_dir() && b.is_dir() && big.is_dir() && plain.join("deep/f.txt").is_file());
     assert!(!f.rec.exists(), "a dry run writes no record");
 }
@@ -1476,8 +1590,9 @@ fn sc_only_busy_a_clone_named_by_only_is_not_judged_busy() {
 #[test]
 fn sc_local_remote_only_a_local_path_remote_inside_the_roots_keeps_the_clone() {
     let f = fix();
-    // a bare repo outside every temp root: in a uniquely named folder under the build's own temp folder (a bare repo
-    // beside the fixture would be a sibling temp folder, kept on a runner whose temp folder is the same one)
+    // a bare repo outside every temp root when the build's target folder is (the default): in a uniquely named
+    // folder under the build's own temp folder (a bare repo beside the fixture would be a sibling temp folder, kept
+    // on a runner whose temp folder is the same one). With a target folder under a temp root, `a` would be kept.
     let far_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hsc-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
     let _gone = Gone(far_dir.clone());
     let far = far_dir.join("rem.git");
@@ -1519,7 +1634,8 @@ fn sc_local_remote_only_a_local_path_remote_inside_the_roots_keeps_the_clone() {
 #[test]
 fn sc_pushurl_a_push_url_inside_the_roots_keeps_the_clone_like_a_fetch_url() {
     let f = fix();
-    // a bare repo outside every root, in a uniquely named folder under the build's own temp folder
+    // a bare repo outside every root (and every temp root, when the build's target folder is outside them, the
+    // default), in a uniquely named folder under the build's own temp folder
     let far_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hsc-remote-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
     let _gone = Gone(far_dir.clone());
     let in_jobs = f.jobs.join("job-1/rem.git");
@@ -1553,8 +1669,9 @@ fn sc_pushurl_a_push_url_inside_the_roots_keeps_the_clone_like_a_fetch_url() {
 fn sc_roots_the_quarantine_dir_tmp_and_a_file_url_are_judged_like_the_other_roots() {
     let f = fix();
     // the quarantine dir set in the config: a remote inside it keeps the clone. The folder lies outside every temp
-    // root (under the build's own temp folder, as in sc-local-remote), so the quarantine dir is the only root that can
-    // keep the clone: a temp root around it would keep the clone with the quarantine root dropped (round 3, B2).
+    // root when the build's target folder does (under the build's own temp folder, as in sc-local-remote, the
+    // default), so the quarantine dir is the only root that can keep the clone: a temp root around it would keep the
+    // clone with the quarantine root dropped (round 3, B2).
     let q = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("hsc-quarantine-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
     let _gone_q = Gone(q.clone());
     fs::create_dir_all(&q).unwrap();
@@ -1650,7 +1767,7 @@ fn harness(args: &[String]) -> Output {
 }
 
 #[test]
-fn sc_refuse_each_refusal_is_exit_2_one_line_and_deletes_nothing() {
+fn sc_refuse_the_option_config_root_lanes_and_record_refusals_are_exit_2_one_line_and_delete_nothing() {
     let f = fix();
     let a = f.clean("a");
     let ts = (now_ms() + 3_600_000).to_string();
@@ -1728,6 +1845,13 @@ fn sc_refuse_each_refusal_is_exit_2_one_line_and_deletes_nothing() {
         c.drain(10..12);
         c.extend(strs(&["--ts-ms", value, "--apply", "--record", &rec]));
         cases.push((label, c, "scratch: --ts-ms must be a non-negative integer\n".to_string()));
+    }
+    // digits only, but over u64: twenty nines
+    {
+        let mut c = b.clone();
+        c.drain(10..12);
+        c.extend(strs(&["--ts-ms", "99999999999999999999", "--apply", "--record", &rec]));
+        cases.push(("a --ts-ms over u64", c, "scratch: --ts-ms is out of range\n".to_string()));
     }
     // --apply and --record go together, either one alone is refused
     cases.push(("--apply without --record", { let mut c = b.clone(); c.push("--apply".into()); c }, "scratch: --apply needs --record (the run appends its lines to that file)\n".to_string()));
@@ -1836,7 +1960,7 @@ fn sc_record_full_a_failed_append_stops_the_run_at_once() {
 }
 
 #[test]
-fn sc_record_a_null_record_is_accepted_and_keeps_nothing() {
+fn sc_record_a_null_record_is_accepted() {
     let f = fix();
     let a = f.clean("a");
     let o = f.cmd(now_ms() + 3_600_000, &["--record", "/dev/null"]).arg("--apply").output().unwrap();

@@ -59,8 +59,9 @@ pub const DESIGN_TIER_KEY: &str = "factory.design_tier";
 
 /// The OPTIONAL section (ticket 3703): builder state a signer brief must not name. `<entry-name>: <text>`.
 const BUILDER_STATE: &str = "builder_state";
-/// The second OPTIONAL section (ticket scratch-clean-clones): `harness scratch clean` reads it; every other verb
-/// parses a file with or without it exactly as before. Each key is optional, at most once.
+/// The second OPTIONAL section (ticket scratch-clean-clones): a file without it loads exactly as before. Every verb
+/// that loads the config checks the section's keys; only `harness scratch clean` uses their values. Each key is
+/// optional, at most once.
 const CLEANUP: &str = "cleanup";
 const SECTIONS: [&str; 8] = ["repos", "budgets", "shadow", "lanes", "friction", "factory", BUILDER_STATE, CLEANUP];
 /// Sections 0..REQUIRED_SECTIONS must be present; the rest are optional.

@@ -837,7 +837,7 @@ fn chdir_verified(comp: &std::ffi::OsStr) -> Result<Step, Stop> {
 /// stat-then-open walk followed a child swapped for a link between the stat and the `read_dir`, deleting every
 /// file in the link's target OUTSIDE the roots, 3 of 3 trials). A symlink entry is unlinked as the link only
 /// (the `node_modules` rule); an absent path deletes nothing (the clean no-op re-run).
-/// `pub(crate)`: `scratch.rs` deletes a scratch clone through this same path and no other (the crate's one delete).
+/// `pub(crate)`: `scratch.rs` deletes a scratch clone through this same no-follow path (the one `quarantine` uses for listed entries).
 pub(crate) fn walk_and_delete(anchor: &Path, intermediates: &[std::ffi::OsString], final_name: &std::ffi::OsStr) -> Result<(), Stop> {
     if let Step::Absent = chdir_verified(anchor.as_os_str())? {
         return Ok(()); // the root vanished since validation: nothing there, the clean no-op

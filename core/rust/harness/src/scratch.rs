@@ -2,15 +2,17 @@
 //! scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else.
 //! Dry run unless `--apply`.
 //!
-//! The walks do not follow a link (the canonicalise steps do, by design: the roots, a local remote's path, an
-//! alternates entry, and the compare of git's `--show-toplevel` with the clone folder), and the verb never runs a
-//! shell or calls an rm program: a clone is
-//! removed through the engine's own no-follow delete (`quarantine::walk_and_delete`, the crate's one delete path),
-//! which enters each folder above the clone by a chdir checked against its no-follow stat and removes the clone with
-//! the standard library's recursive delete (a link inside it is unlinked as the link). The short gap between the
-//! dev/ino check and the delete's own steps is the one every path-based delete has (`docs/scratch.md`, known limits).
+//! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
+//! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
+//! remote's path, an alternates entry, and the compare of git's `--show-toplevel` with the clone folder. The verb
+//! never runs a shell or calls an rm program: a clone is removed through the engine's no-follow delete path
+//! (`quarantine::walk_and_delete`, the path `quarantine` uses for listed entries), which enters the job tmp by its
+//! canonical path and each folder below it by a chdir checked against its no-follow stat, and removes the clone with
+//! the standard library's recursive delete (a link inside it is unlinked as the link). The short gaps between the
+//! dev/ino check and the delete's own steps are named in `docs/scratch.md`, known limits.
 //! Every git call is a
-//! child process in a cleared environment, its output in a temp file outside the roots, timed out. No thread is
+//! child process in the caller's environment with every `GIT_*` variable removed, its output in a temp file outside
+//! the jobs root, timed out. No thread is
 //! started: the single-thread guard is called right before each delete and nowhere else. Live tickets are the lane
 //! records plus the parked records, read under the lanes dir lock at start and again before each delete. A run
 //! holds a non-blocking `flock` on the jobs root. No absolute path, home folder or user name is printed on either
@@ -204,7 +206,7 @@ fn cannot<T>(lines: &[String], m: &str) -> Res<T> {
     Err(halted(3, lines, m))
 }
 
-/// `harness scratch clean` with the production caps and no step.
+/// The run with the caller's caps and no step (the CLI passes `LIMITS`).
 pub fn clean(args: &CleanArgs, limits: Limits) -> Run {
     clean_with_step_before_each_delete(args, limits, &|_| {})
 }
@@ -222,9 +224,9 @@ pub fn clean_with_step_before_each_delete(args: &CleanArgs, limits: Limits, step
 }
 
 /// `harness scratch clean ...` (the arguments after `scratch`). Exit 0 done (or everything kept); 2 refused (one
-/// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted); 3 cannot proceed (busy, unreadable lanes, a
-/// walk cap, a failed delete, a record append that failed). `harness scratch` alone, or with another word, prints
-/// the usage text.
+/// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted), or the usage text for `harness scratch`
+/// alone or with another word; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp, the thread
+/// guard, a failed record append (these stop the run), or at least one failed delete (the run goes on).
 pub fn scratch_cmd(a: &[String]) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
         eprintln!("{USAGE}");
@@ -405,7 +407,8 @@ struct Ctx {
 
 /// What the run read from every candidate's `objects/info/alternates`.
 struct Alternates {
-    /// A file that exists but cannot be read (or is over the cap): every candidate is kept `unreadable`.
+    /// An alternates file that exists but cannot be read (or is over the cap), or a repo scan that is incomplete:
+    /// every candidate not already kept by an earlier check (1 to 4) is kept `unreadable`.
     unreadable: bool,
     /// The object stores the candidates name, absolute and canonical when they exist.
     sources: Vec<PathBuf>,
@@ -427,7 +430,7 @@ struct Cand {
     path: PathBuf,
     /// The job tmp, the depth-1 folder and the candidate, each with the dev/ino it had when walked.
     chain: Vec<(PathBuf, u64, u64)>,
-    /// The candidate holds a non-empty alternates file: it depends on another object store.
+    /// The candidate's alternates file names at least one store: it depends on another object store.
     depends: bool,
 }
 
@@ -518,8 +521,9 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
             Err(()) => alt.unreadable = true,
         }
     }
-    // every repo under the job tmp, at any depth, a nested one inside a kept clone included: a borrower below depth 2
-    // is not a candidate, and the clone it borrows from must stay. An incomplete scan keeps every clone.
+    // every repo under the job tmp, at any depth, a nested one inside a kept clone, a bare repo or a `.git` folder
+    // included: a borrower below depth 2 is not a candidate, and the clone it borrows from must stay. An incomplete
+    // scan keeps every clone.
     match scan_alternates(&job_tmp, limits.job_tmp_visited) {
         Ok(list) => alt.sources.extend(list),
         Err(()) => alt.unreadable = true,
@@ -548,7 +552,7 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
                 outcome = Outcome::Keep("changed");
             } else {
                 // the thread guard runs right before THIS delete, after the lane re-read (the delete changes the
-                // process working directory); a run that deletes nothing never calls it
+                // process working directory); a run that tries no delete never calls it
                 if refuse_unless_single_thread().is_err() {
                     return cannot(&lines, "a delete needs a process with one thread (the delete changes the process working folder); nothing more was deleted");
                 }
@@ -582,8 +586,9 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
 }
 
 /// One line of the run: collected (stdout is written when the run ends, with the lines collected so far if it stops),
-/// and under `--apply` appended to the record right away, so the append comes before anything is printed. Any failed
-/// append stops the run at once: exit 3, earlier deletes stand, later items are not handled.
+/// and under `--apply` appended to the record right away: a line is printed only after its append was tried. A failed
+/// append stops the run at once (exit 3, earlier deletes stand, later items are not handled); the line whose append
+/// failed is printed but is not in the record.
 fn emit(lines: &mut Vec<String>, record: &mut Option<File>, line: &str) -> Res<()> {
     lines.push(line.to_string());
     if let Some(f) = record {
@@ -595,8 +600,9 @@ fn emit(lines: &mut Vec<String>, record: &mut Option<File>, line: &str) -> Res<(
     Ok(())
 }
 
-/// Delete one candidate through the engine's one delete path: reached from the canonical job tmp one component at a
-/// time, each entered by a chdir verified against its no-follow stat. The working directory is restored.
+/// Delete one candidate through the engine's no-follow delete path: the canonical job tmp is entered by its path, each
+/// folder below it by a chdir verified against its no-follow stat. The working directory is restored when that is
+/// possible (a failed restore is ignored).
 fn delete_cand(job_tmp: &Path, c: &Cand) -> Result<(), ()> {
     let saved = std::env::current_dir().map_err(|_| ())?;
     let (last, mids) = c.comps.split_last().ok_or(())?;
@@ -607,9 +613,9 @@ fn delete_cand(job_tmp: &Path, c: &Cand) -> Result<(), ()> {
 
 // ---------------------------------------------------------------- the walk
 
-/// Walk the job tmp: no-follow, same device, depth 1 and 2, never into a candidate. An entry that cannot be examined
-/// is not a candidate and is never touched (it stays). Over the visited cap: exit 3, nothing deleted. The candidates
-/// come back in byte order of their rel path.
+/// Walk the job tmp: no-follow, same device, depth 1 and 2, never into a candidate. An entry whose stat fails is
+/// skipped (it is not a candidate and stays); an error reading the job tmp listing itself stops the run (exit 3), and
+/// so does the visited cap (nothing deleted). The candidates come back in byte order of their rel path.
 fn walk_job_tmp(lines: &[String], job_tmp: &Path, cap: usize) -> Res<Vec<Cand>> {
     let over = || halted(3, lines, "over the job tmp walk cap; nothing was deleted");
     let unreadable = || halted(3, lines, "the job tmp cannot be read; nothing was deleted");
@@ -662,8 +668,9 @@ fn walk_job_tmp(lines: &[String], job_tmp: &Path, cap: usize) -> Res<Vec<Cand>> 
 }
 
 /// The walk's nested-repo pass of one candidate: below its top, no-follow, same device, not into its own `.git`.
-/// Returns the allocated bytes visited and, when the candidate is kept by this pass, the reason: another `.git`
-/// anywhere below the top, a folder on another device, or a read that failed other than not-found, or the cap.
+/// Returns the allocated bytes visited (a part of the size when the pass stops early) and, when the candidate is kept
+/// by this pass, the reason: another `.git` anywhere below the top, a folder on another device, any read that fails
+/// (a not-found stat of an entry inside the walk is skipped), or the cap.
 fn inner_walk(c: &Cand, cap: usize) -> (u64, Option<&'static str>) {
     let bad = |r: &'static str| (0u64, Some(r));
     let Ok(top) = fs::symlink_metadata(&c.path) else { return bad(UNREADABLE) };
@@ -740,9 +747,9 @@ fn names_live(name: &OsStr, live: &[String]) -> bool {
     live.iter().any(|id| b == id.as_bytes() || (b.starts_with(id.as_bytes()) && b.get(id.len()) == Some(&b'.')))
 }
 
-/// The live-name rule: a component of the candidate's own path below the job tmp, or of the path of any folder
-/// inside it down to `LIVE_DEPTH` levels below its top (its own `.git` not entered), names a live ticket. With no
-/// live ticket nothing is walked. `Err`: a read that failed other than not-found, or the cap.
+/// The live-name rule: a component of the candidate's own path below the job tmp, or the name of any entry (file,
+/// link or folder) inside it down to `LIVE_DEPTH` levels below its top (its own `.git` not entered), names a live
+/// ticket. With no live ticket nothing is walked. `Err`: any read or stat that failed (not-found included), or the cap.
 fn live_hit(c: &Cand, live: &[String], cap: usize) -> Result<bool, ()> {
     if live.is_empty() {
         return Ok(false);
@@ -804,16 +811,16 @@ fn is_bare_gitdir(dir: &Path) -> bool {
     fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| m.is_file()) && fs::symlink_metadata(dir.join("objects")).is_ok_and(|m| m.is_dir())
 }
 
-/// The most object stores one scan follows through chained alternates (git itself stops at depth 5).
+/// The most object stores one scan follows through chained alternates (a cap of this verb's own).
 const MAX_STORES: usize = 1000;
 
 /// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
 /// stores those name in turn (chained alternates), absolute and canonical when they exist. The walk is no-follow and
-/// stays on the device of the job tmp; it enters a work tree and a plain folder, never a `.git` or a bare repo (their
-/// `.git/modules` is entered, for the submodule repos). Its cap counts folders read, `job_tmp_visited` of the run's
-/// limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read, a folder on another device, an
-/// alternates file that cannot be read, too many stores): the caller keeps every clone, since a repo the scan did not
-/// see could be a borrower of any of them.
+/// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
+/// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. Its cap counts folders
+/// read, `job_tmp_visited` of the run's limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read,
+/// a folder on another device, an alternates file that cannot be read, too many stores): the caller keeps every
+/// clone, since a repo the scan did not see could be a borrower of any of them.
 fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
     let dev = fs::symlink_metadata(job_tmp).map_err(|_| ())?.dev();
     let mut folders = 0usize;
@@ -838,16 +845,15 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
             let p = dir.join(&name);
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.dev() != dev => return Err(()),
+                Ok(m) if !m.is_dir() => continue, // swapped for a link or a file since the directory read: never entered
                 Ok(_) => {}
                 Err(e) if not_found(&e) => continue,
                 Err(_) => return Err(()),
             }
             if name.as_bytes() == b".git" || is_bare_gitdir(&p) {
                 queue.extend(read_store_alternates(&p.join("objects"))?);
-                stack.push(p.join("modules")); // a missing one is skipped when it is popped
-            } else {
-                stack.push(p);
             }
+            stack.push(p); // entered too: a repo kept inside a bare repo or a `.git` folder is read like any other
         }
     }
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -914,7 +920,7 @@ struct GitOut {
 
 /// Run git in the candidate, read-only, as a child process: every `GIT_*` variable removed from its environment,
 /// `GIT_CONFIG_NOSYSTEM=1` and `GIT_CONFIG_GLOBAL=/dev/null` set, the optional locks off, the fsmonitor and the hooks
-/// off. Its output goes to a temp file outside the roots (no pipe: no reader thread), read back after it exits. The
+/// off. Its output goes to a temp file outside the jobs root (no pipe: no reader thread), read back after it exits. The
 /// child is polled and killed at `GIT_TIMEOUT`. `Err`: git could not be run, was killed, or wrote over the cap. A
 /// non-zero exit is the caller's to judge.
 fn git(c: &Cand, x: &Ctx, args: &[&str]) -> Result<GitOut, ()> {
@@ -1065,8 +1071,8 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
         return (Keep(reason), bytes);
     }
     if x.alt.unreadable {
-        // an alternates entry that exists but cannot be read: every candidate is kept, since any of them could be
-        // the source it names; the reason is the failure of this read
+        // an alternates entry that cannot be read, or a repo scan that is incomplete: every candidate that checks 1
+        // to 4 did not already keep is kept, since any of them could be the source; the reason is that failure
         return (Keep(UNREADABLE), bytes);
     }
     if x.alt.named(c) || c.depends {

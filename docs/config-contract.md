@@ -55,7 +55,7 @@ factory.design_tier
 
 `builder_state` (OPTIONAL section, ticket 3703; the version stays v4, like ticket 192) has no fixed keys either: each line is `  <entry-name>: <text>`. The entry name must be a token (lowercase letters, digits, `-`, `_`, `.`) of at most 64 bytes; it is the `matched_entry` of a `launch_refused` row. The text is a plain value (the grammar below), non-empty, with no control character. A duplicate entry name is refused. A missing section loads as zero entries; the library exposes it as `builder_state()` (file order). A signer launch (`docs/launcher.md`, step 3b) with zero entries is refused, so the section is needed wherever signers launch. Refusals name the line, section and key, never the text.
 
-`cleanup` (OPTIONAL section, ticket scratch-clean-clones; the version stays v4) holds the settings of `harness scratch clean` (`docs/scratch.md`). Every key is optional and may appear at most once; a file without the section loads exactly as before, and every verb other than `scratch clean` ignores the section:
+`cleanup` (OPTIONAL section, ticket scratch-clean-clones; the version stays v4) holds the settings of `harness scratch clean` (`docs/scratch.md`). Every key is optional and may appear at most once; a file without the section loads exactly as before, and every verb that loads the config validates the section (a bad `cleanup` key refuses the load) while only `scratch clean` reads its values:
 
 | key | value | range |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ factory.design_tier
 | `alarm_free_gb` | positive whole number | 1 to 10000 |
 | `alarm_job_tmp_gb` | positive whole number | 1 to 10000 |
 
-`harness scratch clean` itself refuses (exit 2) when `cleanup.jobs_root` or `cleanup.busy_minutes` is missing; the other four keys belong to the quarantine and alarm parts of the cleanup. An unknown key, a repeated key, a repeated section, a quoted value, a relative path and a number outside its range are each refused naming the section, the key and the line, never the value. The library exposes the section as `cleanup()`. An engine older than the verb refuses the unknown section, so the section is added to a private file only after the engine is rebuilt from a master that holds the verb; the public example carries it as comment lines only.
+`harness scratch clean` itself refuses (exit 2) when `cleanup.jobs_root` or `cleanup.busy_minutes` is missing; the other four keys belong to the quarantine and alarm parts of the cleanup. An unknown key, a repeated key, a quoted value, a relative path and a number outside its range are each refused naming the section, the key and the line, never the value; a repeated section is refused naming the section and the line. The library exposes the section as `cleanup()`. An engine older than the verb refuses the unknown section, so the section is added to a private file only after the engine is rebuilt from a master that holds the verb; the public example carries it as comment lines only.
 
 - `budgets`: per ticket size S, M, L (`s_`, `m_`, `l_`), a wall-time limit in seconds and a token limit. Flat keys.
 - `shadow`: per capability, a ticket or dispatch cap (`p1a_cap`, `p4a_cap`, `d2a_cap`, `p7_cap`) and a token budget (`..._token_budget`).
