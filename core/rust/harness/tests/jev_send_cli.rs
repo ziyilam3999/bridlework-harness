@@ -236,6 +236,17 @@ fn ledger_bytes(s: &S) -> Vec<u8> {
     fs::read(&s.ledger).unwrap_or_default()
 }
 
+/// The bytes of the ledger file, or None when the file does not exist.
+fn ledger_state(s: &S) -> Option<Vec<u8>> {
+    fs::read(&s.ledger).ok()
+}
+
+/// Makes `s.ledger` an empty file: the program makes a missing ledger at its probe, so a refusal after that step
+/// starts from a file that exists.
+fn empty_ledger(s: &S) {
+    fs::write(&s.ledger, "").unwrap();
+}
+
 fn ledger_lines(s: &S) -> Vec<String> {
     String::from_utf8(ledger_bytes(s)).unwrap().lines().map(|l| l.to_string()).collect()
 }
@@ -257,9 +268,10 @@ fn recorded_argv(s: &S) -> Vec<String> {
 }
 
 /// One run that must refuse before any request: the exit code, one stderr line that starts with the program's
-/// name, no new connection at the server and no change in the file `s.ledger`. It returns the stderr line.
+/// name, no new connection at the server and no change in `s.ledger` (its bytes, and whether the file exists). It
+/// returns the stderr line.
 fn assert_refusal(s: &S, srv: &Server, name: &str, args: &[String], env: &[(&str, &str)], key: Option<&Path>, code: i32) -> String {
-    let before = ledger_bytes(s);
+    let before = ledger_state(s);
     let (seen, taken) = (srv.requests().len(), srv.connections());
     let r = run(s, args, env, key);
     assert_eq!(r.code, code, "{name}: {args:?}: {}", r.stderr);
@@ -268,7 +280,7 @@ fn assert_refusal(s: &S, srv: &Server, name: &str, args: &[String], env: &[(&str
     assert!(lines[0].starts_with("send.sh: "), "{name}: {args:?}: {}", r.stderr);
     assert_eq!(srv.requests().len(), seen, "{name}: a request was made");
     assert_eq!(srv.connections(), taken, "{name}: a connection was made");
-    assert_eq!(ledger_bytes(s), before, "{name}: the ledger changed");
+    assert_eq!(ledger_state(s), before, "{name}: the ledger changed");
     lines[0].to_string()
 }
 
@@ -552,8 +564,8 @@ fn a_late_answer_ends_as_transport_within_12s_with_a_worst_case_row() {
     let s = scratch();
     let srv = Server::start(200, &answer_200());
     srv.set(200, &answer_200(), 15);
-    // The plain PATH, with no shim: a fresh shim file may be slow to start under load, and the 12 s are counted
-    // from the spawn of the program.
+    // The plain PATH, with no shim, so that no shim start is part of the run; the 12 s are counted from the spawn of
+    // the program.
     let r = run(&s, &standard(&s, &srv.url), &[("PATH", real_path())], Some(&s.key));
     assert!(r.secs <= Duration::from_secs(12), "the program ended after {:?}", r.secs);
     assert_eq!(r.code, 9, "{}", r.stderr);
@@ -635,9 +647,12 @@ fn a_curl_that_ends_0_without_a_http_code_is_booked_as_transport() {
 
 #[test]
 fn the_booked_cost_is_the_cost_of_a_one_value_answer_else_the_worst_case() {
-    // (answer body, cost booked). Two values in one body, a string, a negative number, a list, text that is not
-    // JSON and an empty body book the worst case; the ledger keeps one line per call and the next call is not refused.
-    let cases: [(&str, &str); 11] = [
+    // (answer body, cost booked). Two values in one body, a string, a negative number, a number in exponent form, a
+    // list, text that is not JSON and an empty body book the worst case; the ledger keeps one line per call and the
+    // next call is not refused.
+    let cases: [(&str, &str); 13] = [
+        ("{\"usage\":{\"cost\":1e+2}}", "0.0014"),
+        ("{\"usage\":{\"cost\":1E-7}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.001}} {\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.001}}\n{\"usage\":{\"cost\":0.002}}", "0.0014"),
         ("{\"usage\":{\"cost\":0.05}}", "0.05"),
@@ -686,6 +701,7 @@ fn a_booking_that_cannot_be_proved_is_exit_11() {
 #[test]
 fn a_body_with_a_phrase_of_the_list_is_refused_before_any_connection() {
     let s = scratch();
+    empty_ledger(&s);
     let with_phrase = CLEAN.replace("a plain harmless sentence", &format!("a {PHRASE} sentence"));
     fs::write(&s.payload, &with_phrase).unwrap();
     let srv = Server::start(200, &answer_200());
@@ -703,6 +719,7 @@ fn a_body_with_a_phrase_of_the_list_is_refused_before_any_connection() {
 fn the_list_flag_is_the_one_list_source_of_the_scan() {
     // The list variable of the environment holds a list without the phrase: the flag still decides.
     let s = scratch();
+    empty_ledger(&s);
     let with_phrase = CLEAN.replace("a plain harmless sentence", &format!("a {PHRASE} sentence"));
     fs::write(&s.payload, &with_phrase).unwrap();
     let srv = Server::start(200, &answer_200());
@@ -730,6 +747,7 @@ fn the_old_list_variable_does_not_reach_the_scan() {
 #[test]
 fn a_scan_that_cannot_run_refuses_before_any_connection() {
     let s = scratch();
+    empty_ledger(&s);
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
     let text_file = s.t.file("text.txt", "some text\n");
@@ -788,10 +806,16 @@ fn a_ledger_one_call_under_the_cap_and_a_total_equal_to_the_cap_reach_the_server
     assert_eq!(r.code, 0, "{}", r.stderr);
     assert_eq!(srv.requests().len(), 1);
     assert_eq!(ledger_lines(&s).len(), 200);
-    // A total equal to the cap is not over it; a cap of 0.4374, just under the total, refuses.
+    // A total equal to the cap is not over it: 0.4375 in three rows, and 0.1 + 0.2 against 0.3 (a sum of the
+    // binary floating numbers of these two is 0.30000000000000004).
     write_rows(&s, &["0.25", "0.125", "0.0625"]);
     let r = run(&s, &plus(&a, &[("--cap-usd", "0.4375")]), &[], Some(&s.key));
     assert_eq!(r.code, 0, "{}", r.stderr);
+    write_rows(&s, &["0.1", "0.2"]);
+    let r = run(&s, &plus(&a, &[("--cap-usd", "0.3")]), &[], Some(&s.key));
+    assert_eq!(r.code, 0, "0.1 + 0.2 against 0.3: {}", r.stderr);
+    // The same three rows again (the run above booked one more): a cap of 0.4374, just under their total, refuses.
+    write_rows(&s, &["0.25", "0.125", "0.0625"]);
     let line = assert_refusal(&s, &srv, "a total over the cap", &plus(&a, &[("--cap-usd", "0.4374")]), &[], Some(&s.key), 8);
     assert!(line.contains("SPEND-CAP reached"), "{line}");
 }
@@ -812,7 +836,9 @@ fn a_ledger_line_that_is_not_one_json_object_refuses_without_the_cap_text() {
     let s = scratch();
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
-    for bad in ["not json at all\n", "[1,2]\n", "\"a string\"\n", "\n", "{}\n\n"] {
+    // The last case is a good row, then a blank line: the blank line is the only bad line.
+    let blank_after_row = format!("{}\n\n", old_row(0, "0.0001"));
+    for bad in ["not json at all\n", "[1,2]\n", "\"a string\"\n", "\n", blank_after_row.as_str()] {
         fs::write(&s.ledger, bad).unwrap();
         let line = assert_refusal(&s, &srv, "a ledger line that is not one JSON object", &a, &[], Some(&s.key), 8);
         assert!(!line.contains("SPEND-CAP reached"), "{bad:?}: {line}");
@@ -895,12 +921,13 @@ fn a_bad_argument_exits_6_before_any_connection() {
     let key = Some(s.key.as_path());
     // The at sign is added at run time.
     let userinfo = format!("http://127.0.0.1:80{}example.invalid/", '\u{40}');
+    // The --out folder of the scratch, and the same with a slash at its end.
+    let out_folder = s.t.0.join("out");
+    let out_slash = format!("{}/", p(&out_folder));
     // Each case: the arguments and a text its one stderr line must hold.
     let cases: Vec<(&str, Vec<String>, &str)> = vec![
         ("no arguments", vec![], "are required"),
         ("an unknown argument", plus(&a, &[("--nope", "x")]), "unknown argument"),
-        ("a missing payload file", with_value(&a, "--payload", p(&missing)), "regular file"),
-        ("a folder as the payload", with_value(&a, "--payload", p(&folder)), "regular file"),
         ("an https endpoint", with_value(&a, "--endpoint", "https://example.invalid/"), "loopback"),
         ("a host that starts like the loopback address", with_value(&a, "--endpoint", "http://127.0.0.1.example.invalid/"), "loopback"),
         ("a user part before another host", with_value(&a, "--endpoint", &userinfo), "loopback"),
@@ -918,16 +945,29 @@ fn a_bad_argument_exits_6_before_any_connection() {
         ("an --out file in a folder that is missing", with_value(&a, "--out", p(&s.t.0.join("no-out-folder").join("answer.json"))), "--out must name"),
         ("an --out name with no folder part", with_value(&a, "--out", "answer.json"), "--out must name"),
         ("an --out name in the root folder", with_value(&a, "--out", "/answer.json"), "--out must name"),
+        ("an --out name that is a folder", with_value(&a, "--out", p(&out_folder)), "--out must name"),
+        ("an --out name that ends in a slash", with_value(&a, "--out", &out_slash), "--out must name"),
+        ("an --out folder that is two slashes", with_value(&a, "--out", "//answer.json"), "--out must name"),
+        ("a url glob of braces in the endpoint", with_value(&a, "--endpoint", &format!("{}/{{a,b,c}}", srv.url)), "loopback"),
+        ("a url glob of brackets in the endpoint", with_value(&a, "--endpoint", &format!("{}/[1-3]", srv.url)), "loopback"),
     ];
-    // An empty payload, then the cases above on a good payload, then a payload that is too long.
-    fs::write(&s.payload, "").unwrap();
-    let line = assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
-    assert!(line.contains("payload empty or over"), "{line}");
-    fs::write(&s.payload, CLEAN).unwrap();
+    // These cases refuse before the ledger step, so a ledger that does not exist yet is still missing after each run.
+    assert!(!s.ledger.exists());
     for (name, args, text) in &cases {
         let line = assert_refusal(&s, &srv, name, args, &[], key, 6);
         assert!(line.contains(text), "{name}: {line}");
     }
+    assert!(!s.ledger.exists(), "an early refusal made the ledger");
+    // The payload cases come after the ledger step, which makes a missing ledger: they start from an empty one.
+    empty_ledger(&s);
+    for (name, args) in [("a missing payload file", with_value(&a, "--payload", p(&missing))), ("a folder as the payload", with_value(&a, "--payload", p(&folder)))] {
+        let line = assert_refusal(&s, &srv, name, &args, &[], key, 6);
+        assert!(line.contains("regular file"), "{name}: {line}");
+    }
+    fs::write(&s.payload, "").unwrap();
+    let line = assert_refusal(&s, &srv, "an empty payload", &a, &[], key, 6);
+    assert!(line.contains("payload empty or over"), "{line}");
+    fs::write(&s.payload, CLEAN).unwrap();
     // A payload of 200001 bytes.
     fs::write(&s.payload, format!("{CLEAN}{}", " ".repeat(200001 - CLEAN.len()))).unwrap();
     let line = assert_refusal(&s, &srv, "a payload of 200001 bytes", &a, &[], key, 6);
@@ -955,6 +995,7 @@ fn a_ledger_in_a_missing_folder_is_8_and_an_unwritable_one_is_12() {
 fn a_key_value_with_a_quote_sign_or_a_blank_left_is_refused() {
     // Values with a lone quote sign, a quote sign inside a value or inside an outer pair, and a blank inside.
     let s = scratch();
+    empty_ledger(&s);
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
     let values = [
@@ -981,6 +1022,7 @@ fn a_key_value_with_a_quote_sign_or_a_blank_left_is_refused() {
 #[test]
 fn a_bad_key_file_is_5_and_its_text_is_not_on_stderr() {
     let s = scratch();
+    empty_ledger(&s);
     let srv = Server::start(200, &answer_200());
     let a = standard(&s, &srv.url);
     let folder = s.t.0.join("key-folder");
@@ -1075,7 +1117,7 @@ fn the_engine_prints_no_credit_for_a_402_of_the_program_and_the_pick_of_a_200() 
         row("gc-1", "2026-11-03", "", "zeta third mkgc", &[]),
     ]);
     let srv = Server::start(402, "{\"error\":\"no credits\"}");
-    // A wrapper like the operator's: it gives the endpoint and the two privacy flags, then the engine's arguments.
+    // A wrapper that gives the endpoint and the two privacy flags, then the engine's arguments.
     let wrapper = s.t.0.join("wrapper.sh");
     let text = format!("#!/bin/sh\nexec '{}' '{SEND}' --endpoint '{}' --privacy-harness '{BIN}' --privacy-list '{}' \"$@\"\n", interp().display(), srv.url, p(&s.list));
     executable(&wrapper, &text);
@@ -1191,7 +1233,8 @@ macro_rules! cases {
     ($($f:ident),* $(,)?) => { vec![$((stringify!($f), $f as fn())),*] };
 }
 
-/// The tests that start the program: they run with `/bin/sh`, and again under dash when dash is found.
+/// The tests that start the program through the shell of their thread (`interp`): they run with `/bin/sh`, and again
+/// under dash when dash is found.
 fn dash_cases() -> Vec<(&'static str, fn())> {
     cases![
         an_200_answer_is_written_and_booked_and_the_key_is_on_no_command_line,
@@ -1231,7 +1274,7 @@ const NOT_IN_DASH: [&str; 6] = [
     "the_head_comment_names_the_flags_the_outside_tools_and_the_exit_codes",
     "the_program_holds_loopback_urls_and_the_default_endpoint_line_only",
     "no_special_builtin_carries_a_redirection_in_the_program",
-    "the_program_tests_pass_again_when_dash_is_the_shell",
+    "the_program_tests_pass_again_under_dash_when_dash_is_found",
     "each_test_of_the_file_runs_under_dash_or_is_named_as_not_doing_so",
 ];
 
@@ -1254,9 +1297,10 @@ fn each_test_of_the_file_runs_under_dash_or_is_named_as_not_doing_so() {
 }
 
 #[test]
-fn the_program_tests_pass_again_when_dash_is_the_shell() {
+fn the_program_tests_pass_again_under_dash_when_dash_is_found() {
     // dash ends a script when the redirection of a special builtin fails. The tests of `dash_cases` run here with
     // dash as the shell of their thread, so a program that relied on the shell going on after such a failure fails.
+    // When dash is not found this test runs none of them and says so on stderr.
     let Some(dash) = dash_path() else {
         eprintln!("dash was not found through /bin/sh: the dash run is skipped");
         return;

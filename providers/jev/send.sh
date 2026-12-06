@@ -1,7 +1,7 @@
 #!/bin/sh
 # providers/jev/send.sh -- the bridlework-owned send program of the Jev arm of `harness friction suggest`.
-# One start makes at most one request, after these checks in this order: arguments, spend cap, ledger probe,
-# payload, privacy scan of the body, key.
+# One start runs one curl on one url (the endpoint may hold none of [ ] { }, so curl expands no glob), after these
+# checks in this order: arguments, spend cap, ledger probe, payload, privacy scan of the body, key.
 # Outside tools, found on PATH: curl, jq, date, od, wc.
 # The scan also runs the program named by --privacy-harness. The request needs a curl that reads headers from
 # stdin (7.55 or later).
@@ -13,14 +13,16 @@
 #                              missing; exit 8 when it cannot be made or read, is a dangling link or another kind
 #                              of file, or holds a line that is not one JSON object with a cost of 0 or more
 #   --out <file>               where the answer body is written when the server answers, whatever the HTTP status;
-#                              a path <folder>/<name> whose folder exists and is not / (else exit 6)
-#   --endpoint <url>           loopback only: http://127.0.0.1:<port>[/...] or http://localhost:<port>[/...]
-#                              with a port of 1 to 5 digits, not all zeros (else exit 6)
+#                              a path <folder>/<name>: the folder exists and is not made of / only, the name is
+#                              not empty and is not a folder (else exit 6)
+#   --endpoint <url>           loopback only: http://127.0.0.1:<port>[/<path>] or http://localhost:<port>[/<path>]
+#                              with a port of 1 to 5 digits, not all zeros, and no [ ] { } in the url (else exit 6)
 #   --privacy-harness <file>   absolute path of the program that runs `privacy scan --text` (the engine binary)
 #   --privacy-list <file>      absolute path of the privacy list that scan reads
-#   --cap-usd <number>         a ledger whose costs add to more than this refuses; at most 0.50 (default 0.10)
+#   --cap-usd <number>         a ledger whose costs add to more than this refuses; at most 0.50 (default 0.10);
+#                              costs and cap are rounded to 1e-12 USD and added as whole numbers
 #   --cap-calls <n>            a ledger with n rows or more refuses; n is 1 or more (default 200)
-# Without --endpoint the default endpoint of the Jev trial is used.
+# Without --endpoint the built-in default endpoint (DEFAULT_ENDPOINT below) is used.
 # The key comes from the file named by OPENROUTER_KEY_FILE: the last line `OPENROUTER_API_KEY=<value>` (a leading
 # `export ` and one pair of quotes around the value are allowed), read as text. It goes to the request in the
 # Authorization header, through stdin of curl, and is written to no command line, no stderr line and no ledger row.
@@ -79,13 +81,20 @@ jq -e -n --arg usd "$CAP_USD" --arg calls "$CAP_CALLS" --argjson ceiling "$HARD_
 
 [ -n "$PAYLOAD" ] && [ -n "$LEDGER" ] && [ -n "$OUT" ] || die 6 "--payload, --spend-ledger and --out are required"
 case "$SURFACE" in prose|file) ;; *) die 6 "--surface must be prose or file" ;; esac
-[ -d "${OUT%/*}" ] || die 6 "--out must name a file in a folder that exists"
+# The folder is the text before the last /, or the whole value when it holds no /; a folder of / signs only, an empty
+# name (the value ends in /) and a name that is a folder are refused.
+BAD_OUT="--out must name a file in a folder that exists"
+[ -d "${OUT%/*}" ] || die 6 "$BAD_OUT"
+case "${OUT%/*}" in *[!/]*) ;; *) die 6 "$BAD_OUT" ;; esac
+case "$OUT" in */) die 6 "$BAD_OUT" ;; esac
+[ ! -d "$OUT" ] || die 6 "$BAD_OUT"
 
 if [ -z "$ENDPOINT" ]; then
   ENDPOINT="$DEFAULT_ENDPOINT"
 else
-  # A loopback address with a port of 1 to 5 digits, and no user part or other host name after it.
+  # A loopback address with a port of 1 to 5 digits, no user part or other host name after it, and no glob sign.
   BAD_ENDPOINT="--endpoint must be a loopback http url with a port"
+  case "$ENDPOINT" in *"["*|*"]"*|*"{"*|*"}"*) die 6 "$BAD_ENDPOINT" ;; esac
   case "$ENDPOINT" in
     http://127.0.0.1:*) REST="${ENDPOINT#http://127.0.0.1:}" ;;
     http://localhost:*) REST="${ENDPOINT#http://localhost:}" ;;
@@ -111,11 +120,13 @@ fi
 # A ledger row is one JSON object whose cost is a number of 0 or more. Any other line, a missing cost too, is a
 # refusal: a row that cannot be counted is not counted as 0.
 CAP="$(jq -R -r -s --argjson calls "$CAP_CALLS" --argjson usd "$CAP_USD" '
-  def spent: map(.cost) | add // 0;
+  def units: . * 1000000000000 | round;
+  def spent: map(.cost | units) | add // 0;
+  def shown: spent / 1000000000000;
   (if . == "" then [] else split("\n") | if .[-1] == "" then .[:-1] else . end | map(try fromjson catch null) end) as $rows
   | if any($rows[]; type != "object" or (.cost | type) != "number" or .cost < 0) then "bad-line"
-    elif ($rows | length) >= $calls then "reached calls=\($rows | length) total_usd=\($rows | spent)"
-    elif ($rows | spent) > $usd then "reached calls=\($rows | length) total_usd=\($rows | spent)"
+    elif ($rows | length) >= $calls then "reached calls=\($rows | length) total_usd=\($rows | shown)"
+    elif ($rows | spent) > ($usd | units) then "reached calls=\($rows | length) total_usd=\($rows | shown)"
     else "ok" end' "$LEDGER" 2>/dev/null)" || CAP=""
 [ -n "$CAP" ] || die 8 "spend ledger unreadable (fail closed)"
 case "$CAP" in
@@ -208,14 +219,15 @@ book() {
 
 TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 CRC=0
-# The request limit is 10 s less the whole seconds the program has run, but not under 2 s and not over 10 s.
+# The request limit is 10 s less the change in the clock's whole-second count since the start, but not under 2 s
+# and not over 10 s.
 NOW_SECONDS="$(date +%s 2>/dev/null)" || NOW_SECONDS="$START_SECONDS"
 LIMIT=$((REQUEST_SECONDS - (NOW_SECONDS - START_SECONDS)))
 [ "$LIMIT" -ge 2 ] || LIMIT=2
 [ "$LIMIT" -le "$REQUEST_SECONDS" ] || LIMIT="$REQUEST_SECONDS"
-# -q first: curl reads no curlrc. --noproxy '*': no proxy of the environment is used. The key goes to curl on stdin
-# (-H @-), so it is on no command line.
-META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -sS -m "$LIMIT" --noproxy '*' -o "$OUT" \
+# -q first: curl reads no curlrc. -g: no url glob. --noproxy '*': no proxy of the environment is used. The key goes
+# to curl on stdin (-H @-), so it is on no command line.
+META="$(printf 'Authorization: Bearer %s\n' "$KEY" | curl -q -g -sS -m "$LIMIT" --noproxy '*' -o "$OUT" \
   -w '%{http_code} %{time_total}' -X POST -H @- -H 'Content-Type: application/json' \
   --data-binary "@$PAYLOAD" "$ENDPOINT" 2>/dev/null)" || CRC=$?
 if [ "$CRC" -ne 0 ]; then
@@ -238,8 +250,8 @@ case "$HTTP" in
   *) book 0 "$WORST_CASE_COST" 0; die 9 "curl gave no HTTP code" ;;
 esac
 # The booked cost is the usage.cost of an answer that is exactly one JSON value, when that cost is a number of 0 or
-# more in plain digit form; any other answer books the worst case.
-COST="$(jq -r -s 'if length == 1 then (.[0].usage.cost | if (type == "number") and (. >= 0) then tostring else empty end | select(test("^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$"))) else empty end' "$OUT" 2>/dev/null)" || COST=""
+# more, written as digits with an optional fraction; any other answer (an exponent form too) books the worst case.
+COST="$(jq -r -s 'if length == 1 then (.[0].usage.cost | if (type == "number") and (. >= 0) then tostring else empty end | select(test("^[0-9]+(\\.[0-9]+)?$"))) else empty end' "$OUT" 2>/dev/null)" || COST=""
 [ -n "$COST" ] || COST="$WORST_CASE_COST"
 LAT="$(jq -n -r --arg s "$SECS" '(($s | tonumber? // 0) * 1000 | floor)' 2>/dev/null)" || LAT=""
 case "$LAT" in ''|*[!0-9]*) LAT=0 ;; esac
