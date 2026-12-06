@@ -542,8 +542,9 @@ fn lock(dir: &Path) -> Result<fs::File, String> {
     Ok(f)
 }
 
-/// The live and parked records, read under the lock.
-fn state_locked(dir: &Path, cap: u32) -> Result<(Vec<Record>, Vec<Record>), String> {
+/// The live and parked records, read under the lock. `pub(crate)` for `scratch clean` (`scratch.rs`), which reads the
+/// live ticket names the same way; the lock is held only while reading, never through a delete.
+pub(crate) fn state_locked(dir: &Path, cap: u32) -> Result<(Vec<Record>, Vec<Record>), String> {
     if !check_dir(dir, false)? {
         return Ok((Vec::new(), Vec::new()));
     }

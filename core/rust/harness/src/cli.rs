@@ -784,6 +784,15 @@ pub fn run(mut args: Vec<String>) -> i32 {
             return 2;
         }
     }
+    #[cfg(unix)]
+    if !args.is_empty() && args[0] == "scratch" {
+        return crate::scratch::scratch_cmd(&args[1..]);
+    }
+    #[cfg(not(unix))]
+    if !args.is_empty() && args[0] == "scratch" {
+        eprintln!("harness: error: scratch is not available on this platform");
+        return 2;
+    }
     if !args.is_empty() && args[0] == "plugin" {
         return crate::plugin::plugin_cmd(&args[1..]);
     }
@@ -846,7 +855,7 @@ pub fn run(mut args: Vec<String>) -> i32 {
         return crate::build_check::build_check_cmd(&args[1..], testmode);
     }
     if args.len() < 3 || args[0] != "privacy" || (args[1] != "scan" && args[1] != "explain") {
-        eprintln!("usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ... | goal add|list|show|close|reword|check|mark|unmark|status ... | build check --repo-dir <dir> --ref <ref> | review recall <cases-file> --results <dir> | review spot-check|spot-check-replay ... | plan fresh --index <absolute-file> | plan check|status ...");
+        eprintln!("usage: harness --version | privacy classes | privacy scan|explain <mode> | friction add|lint|patterns|close-check | status <ticket-file> ... | process start|stop|check|step <ticket> ... | evidence show|check|quote <ticket> ... | workspace create <ticket-file> ... | workspace check <ticket> ... | controls approval-message|write ... | permission approval-message|write ... | session check-name|record-start ... | lesson lint <path> ... | lesson lookup <lessons-dir> --ticket <ticket-file> --scope-file <file> | lane claim|release|list|admission-check ... | friction open|sweep|rank|suggest|triage|bind|page|controls-check|set-status ... | owed add|list|close ... | goal add|list|show|close|reword|check|mark|unmark|status ... | build check --repo-dir <dir> --ref <ref> | scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--apply --record <abs file>] [--ts-ms <n>] | review recall <cases-file> --results <dir> | review spot-check|spot-check-replay ... | plan fresh --index <absolute-file> | plan check|status ...");
         return 2;
     }
     let explain_mode = args[1] == "explain";
