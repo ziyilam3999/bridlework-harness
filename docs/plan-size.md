@@ -113,6 +113,10 @@ is refused, also one that points at a plain file; a folder is refused. A file th
 newline gets one first, so each record is a whole line. The lower check runs before the append, so a refused
 override leaves the log byte-equal to what it was.
 
+The append runs before stdout is written, so the record of an accepted override is there before its answer is
+printed. When stdout then cannot be written, the verb exits 2 (`harness: error: stdout cannot be written`) and
+the log line stays: the override was accepted.
+
 ## Order of steps
 
 The first failing step gives one stderr line and stops.
@@ -120,31 +124,35 @@ The first failing step gives one stderr line and stops.
 1. Flag shape (exit 2, the usage line).
 2. The ticket file: missing, not a plain file, over 1 MiB, not a valid ticket, or an id that is not a plain
    token (exit 2).
-3. Setup (exit 2, `harness: error: <what>`, no path printed): the repo dir is missing or not a folder, it is
-   not a git repo, it is a folder inside the work tree, git cannot run or a call fails, `--from` or `--to`
-   is not a commit of the repo.
+3. Setup (exit 2, `harness: error: <what>`, no path printed): the repo dir is missing or not a folder, git
+   could not read the repo dir (it is not a git repo, or its config does not parse), it is a folder inside the
+   work tree, git cannot run or a call fails, `--from` or `--to` is not a commit of the repo.
 4. `--from` equal to --to: `--from equals --to`.
 5. The tree compare: a changed path that is not UTF-8 or holds a control character (it could not be printed
    as one line), or no changed path at all.
 6. An override that lowers (exit 1).
 7. The log append of an accepted override: `--log` is a symlink, is not a plain file or cannot be written
    (exit 2, nothing on stdout).
-8. Done: stdout, exit 0.
+8. Stdout, exit 0. A stdout that cannot be written is exit 2, `stdout cannot be written`; a log line of
+   step 7 stays. The test closes the reading end of the stdout pipe before the verb starts.
 
 ## How git is read
 
 The changed paths come from a raw tree compare of the two commits with renames off, read from the object
 store, the way `harness ticket risk` reads its diff: no inherited `GIT_` name, no stdin, no replace refs, no
-lazy fetch. The work tree, the index and the config of the repo are not read, so a dirty work tree, an
-untracked file, a `diff.renames=true` setting or a replace ref changes nothing. The repo and the ticket
-file are not written.
+lazy fetch. A dirty work tree, an untracked file or a changed index changes nothing: the tests run each rule
+case on such a repo and get the same bytes. Git reads the config of the repo: a `diff.renames=true` setting, a
+`diff.ignoreSubmodules=all` setting and a replace ref change nothing (tested), and a config that does not parse
+makes git fail, so the verb exits 2 with `git could not read the repo dir`. The repo and the ticket file are
+not written.
 
 ## Exit codes
 
 - `0`: the size is printed.
 - `1`: an override that lowers is refused (one stderr line, stdout empty, no log line).
 - `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`): one stderr line, stdout
-  empty, no log line.
+  empty, no log line, with one exception: an accepted override is logged before stdout is written, so a
+  stdout that cannot be written exits 2 and leaves its log line.
 
 ## Not covered
 
@@ -158,7 +166,9 @@ file are not written.
 - A rule for a diff over two repos (a bw ticket holds one repo).
 - The risk half of the same plan row is `harness ticket risk` (`docs/risk.md`); the acceptance-criteria
   edit lock of the row is not built here.
-- `.md` paths are not test files, also under a `tests` folder, and a test file under `docs` is not counted.
+- `.md` paths are not test files, also under a `tests` folder. A test file under `docs` is counted as a new
+  test file (an added `docs/tests/x.rs` prints `test=yes`, and a diff of that one path is `M`); it is not a
+  code file.
 - A test file or a Rust module is counted when its path is added. A modified test file adds nothing, and an
   inline test inside a code file is not seen.
 - The path patterns are read by name and folder only: the content of a file is not read.

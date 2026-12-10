@@ -1,5 +1,7 @@
 //! Process-level tests for `harness plan size`. The real binary runs as a child against scratch git repos
-//! built with local git only (no network). Each case compares the whole stdout. No test waits on a clock.
+//! built with local git only (no network). Each rule case compares the whole stdout. A refusal case
+//! compares its stderr line (some by a needle), most also the exit code and an empty stdout; a few cases
+//! compare one part of the output (a summary line, a log file, a line count). No test waits on a clock.
 #![cfg(unix)]
 use std::fs;
 use std::io::Write;
@@ -106,6 +108,15 @@ fn repo() -> Repo {
     Repo { t, dir }
 }
 
+impl Repo {
+    /// A second clone of the repo at another path (each clone gets its own folder).
+    fn cloned(&self) -> PathBuf {
+        let c = self.t.0.join(format!("clone-{}", SEQ.fetch_add(1, Ordering::SeqCst)));
+        g(&self.dir, &["clone", "-q", self.dir.to_str().unwrap(), c.to_str().unwrap()]);
+        c
+    }
+}
+
 /// A base commit of two code files; the cases change something on top of it.
 fn base(r: &Repo) -> String {
     commit_all(&r.dir, &[("src/a.rs", "fn a() {}\n"), ("keep.txt", "k\n")])
@@ -165,6 +176,42 @@ fn ok(o: Out) -> String {
     o.stdout
 }
 
+/// Makes the work tree of the repo at `dir` one the verb must not read: a tracked file rewritten (dirty), a
+/// file that is not staged (untracked) and a file that is staged only (a changed index).
+fn dirty(dir: &Path) {
+    let listed = g(dir, &["ls-files"]);
+    let tracked = listed.lines().find(|p| dir.join(p).is_file()).expect("a tracked file").to_string();
+    fs::write(dir.join(tracked), "dirty\n").unwrap();
+    fs::write(dir.join("zz-untracked.txt"), "not staged\n").unwrap();
+    fs::write(dir.join("zz-staged.txt"), "staged only\n").unwrap();
+    g(dir, &["add", "zz-staged.txt"]);
+}
+
+/// One rule case, and with it the same-inputs checks: the verb runs on the pair in the repo, a second time,
+/// in a second clone of the repo at another path, and in that clone with a dirty work tree, an untracked
+/// file and a changed index. The four stdouts are byte-equal; the first is returned, to be compared whole.
+fn rule(r: &Repo, t: &Path, from: &str, to: &str) -> String {
+    let first = ok(run(r, t, from, to, &[]));
+    assert_eq!(ok(run(r, t, from, to, &[])), first, "a second run gives byte-equal stdout");
+    let clone = r.cloned();
+    let there = || ok(run_raw(&args_in(&clone, t, from, to, &[])));
+    assert_eq!(there(), first, "a second clone of the repo, at another path, gives byte-equal stdout");
+    dirty(&clone);
+    assert_eq!(there(), first, "a dirty work tree, an untracked file and a changed index give byte-equal stdout");
+    first
+}
+
+/// A run whose stdout cannot be written: a pipe whose reading end is closed before the child starts, so the
+/// write of the result fails.
+fn run_shut(args: &[String]) -> Out {
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let mut c = Command::new(BIN);
+    c.args(["plan", "size"]).args(args).stdin(Stdio::null()).stdout(Stdio::from(write));
+    let o = c.output().unwrap();
+    Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
+}
+
 fn yn(b: bool) -> &'static str {
     if b {
         "yes"
@@ -214,7 +261,7 @@ fn full<'a>(size: &'a str, by: &'a str, reason: &'a str, l: &'a str) -> [&'a str
     ["--override", size, "--by", by, "--reason", reason, "--log", l]
 }
 
-/// Every file under `dir` with its bytes, in name order, following no link (`.git` included).
+/// Each file under `dir` with its bytes, in name order, following no link (`.git` included).
 fn tree_bytes(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
     let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
     names.sort();
@@ -240,25 +287,27 @@ fn size_one_changed_code_file_is_s() {
     let b = base(&r);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("src/a.rs", "fn b() {}\n")]);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), line("src/a.rs", "M", false, false) + &summary(&b, &h, sum("S", "S", 1)));
+    assert_eq!(rule(&r, &t, &b, &h), line("src/a.rs", "M", false, false) + &summary(&b, &h, sum("S", "S", 1)));
     // A mode-only change is one modified path.
     let mut perm = fs::metadata(r.dir.join("src/a.rs")).unwrap().permissions();
     perm.set_mode(0o755);
     fs::set_permissions(r.dir.join("src/a.rs"), perm).unwrap();
     let x = commit_all(&r.dir, &[] as &[(&str, &[u8])]);
-    assert_eq!(ok(run(&r, &t, &h, &x, &[])), line("src/a.rs", "M", false, false) + &summary(&h, &x, sum("S", "S", 1)));
-    // A deleted path is one changed path.
-    g(&r.dir, &["rm", "-q", "keep.txt"]);
+    assert_eq!(rule(&r, &t, &h, &x), line("src/a.rs", "M", false, false) + &summary(&h, &x, sum("S", "S", 1)));
+    // A deleted code file is one changed path.
+    g(&r.dir, &["rm", "-q", "src/a.rs"]);
     let d = commit(&r.dir);
-    assert_eq!(ok(run(&r, &t, &x, &d, &[])), line("keep.txt", "D", false, false) + &summary(&x, &d, sum("S", "S", 1)));
-    // A changed submodule entry is one changed path (git does not check that the commit exists).
+    assert_eq!(rule(&r, &t, &x, &d), line("src/a.rs", "D", false, false) + &summary(&x, &d, sum("S", "S", 1)));
+    // A changed submodule entry is one changed path (git does not check that the commit exists), also with
+    // a submodule setting in the config of the repo.
+    g(&r.dir, &["config", "diff.ignoreSubmodules", "all"]);
     let point = |sha: &str| {
         g(&r.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{sha},vendor/sub")]);
         commit(&r.dir)
     };
     let p = point(&b);
     let q = point(&h);
-    assert_eq!(ok(run(&r, &t, &p, &q, &[])), line("vendor/sub", "M", false, false) + &summary(&p, &q, sum("S", "S", 1)));
+    assert_eq!(rule(&r, &t, &p, &q), line("vendor/sub", "M", false, false) + &summary(&p, &q, sum("S", "S", 1)));
 }
 
 /// M: a docs path is not a code file, so one docs path is M; a `.md` path is not a test file.
@@ -268,13 +317,16 @@ fn size_one_docs_path_is_m() {
     let b = base(&r);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("src/a.rs", "fn a() {}\n"), ("keep.txt", "k\n"), ("docs/x.md", "# x\n")]);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), line("docs/x.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
+    assert_eq!(rule(&r, &t, &b, &h), line("docs/x.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
     let h2 = commit_all(&r.dir, &[("docs/x.md", "# x\n"), ("README.md", "one\n")]);
-    assert_eq!(ok(run(&r, &t, &h, &h2, &[])), line("README.md", "A", false, false) + &summary(&h, &h2, sum("M", "S", 1)));
+    assert_eq!(rule(&r, &t, &h, &h2), line("README.md", "A", false, false) + &summary(&h, &h2, sum("M", "S", 1)));
     let h3 = commit_all(&r.dir, &[("README.md", "two\n")]);
-    assert_eq!(ok(run(&r, &t, &h2, &h3, &[])), line("README.md", "M", false, false) + &summary(&h2, &h3, sum("M", "S", 1)));
+    assert_eq!(rule(&r, &t, &h2, &h3), line("README.md", "M", false, false) + &summary(&h2, &h3, sum("M", "S", 1)));
     let h4 = commit_all(&r.dir, &[("docs/tests/x.md", "# t\n")]);
-    assert_eq!(ok(run(&r, &t, &h3, &h4, &[])), line("docs/tests/x.md", "A", false, false) + &summary(&h3, &h4, sum("M", "S", 1)), "a test folder under docs holds no test file");
+    assert_eq!(rule(&r, &t, &h3, &h4), line("docs/tests/x.md", "A", false, false) + &summary(&h3, &h4, sum("M", "S", 1)), "a test folder under docs holds no test file");
+    // A test file under docs is counted as a new test file; it is not a code file.
+    let h5 = commit_all(&r.dir, &[("docs/tests/x.rs", "fn t() {}\n")]);
+    assert_eq!(rule(&r, &t, &h4, &h5), line("docs/tests/x.rs", "A", true, false) + &summary(&h4, &h5, Sum { tests: 1, ..sum("M", "S", 1) }));
 }
 
 /// M: one added path is M when it is a new test file or a new Rust module; each pattern is seen, and a
@@ -303,14 +355,14 @@ fn size_one_added_test_or_module_is_m() {
         let h = commit_all(&r.dir, &[(path, "x\n")]);
         let computed = if test || module { "M" } else { "S" };
         let want = Sum { tests: usize::from(test), modules: usize::from(module), ..sum(computed, "S", 1) };
-        assert_eq!(ok(run(&r, &t, &b, &h, &[])), line(path, "A", test, module) + &summary(&b, &h, want), "{path}: {what}");
+        assert_eq!(rule(&r, &t, &b, &h), line(path, "A", test, module) + &summary(&b, &h, want), "{path}: {what}");
     }
     // A `.md` path in a tests folder is not a test file, and is not a code file either: M.
     let r = repo();
     let b = base(&r);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("tests/a_cli.md", "# t\n")]);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), line("tests/a_cli.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
+    assert_eq!(rule(&r, &t, &b, &h), line("tests/a_cli.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
 }
 
 /// M: two to five changed paths, also when both are code files with no new test file.
@@ -320,16 +372,16 @@ fn size_two_to_five_paths_are_m() {
     let b = commit_all(&r.dir, &[("src/a.rs", "fn a() {}\n"), ("tests/a.rs", "fn t() {}\n"), ("keep.txt", "k\n")]);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("src/a.rs", "fn b() {}\n"), ("tests/a.rs", "fn u() {}\n")]);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), line("src/a.rs", "M", false, false) + &line("tests/a.rs", "M", false, false) + &summary(&b, &h, sum("M", "S", 2)), "a modified test file is not a new test");
+    assert_eq!(rule(&r, &t, &b, &h), line("src/a.rs", "M", false, false) + &line("tests/a.rs", "M", false, false) + &summary(&b, &h, sum("M", "S", 2)), "a modified test file is not a new test");
     let h2 = commit_all(&r.dir, &[("src/a.rs", "fn c() {}\n"), ("src/b.rs", "b\n"), ("src/c.rs", "c\n"), ("src/d.rs", "d\n"), ("docs/x.md", "# x\n"), ("tests/a.rs", "fn t() {}\n")]);
     let want = [line("docs/x.md", "A", false, false), line("src/a.rs", "M", false, false), line("src/b.rs", "A", false, true), line("src/c.rs", "A", false, true), line("src/d.rs", "A", false, true)].concat();
-    assert_eq!(ok(run(&r, &t, &b, &h2, &[])), want + &summary(&b, &h2, Sum { modules: 3, ..sum("M", "S", 5) }), "5 paths is still M");
+    assert_eq!(rule(&r, &t, &b, &h2), want + &summary(&b, &h2, Sum { modules: 3, ..sum("M", "S", 5) }), "5 paths is still M");
     // A rename is the old path and the new path: 2 files.
     let n = repo();
     let nb = base(&n);
     g(&n.dir, &["mv", "src/a.rs", "src/z.rs"]);
     let nh = commit(&n.dir);
-    assert_eq!(ok(run(&n, &t, &nb, &nh, &[])), line("src/a.rs", "D", false, false) + &line("src/z.rs", "A", false, true) + &summary(&nb, &nh, Sum { modules: 1, ..sum("M", "S", 2) }));
+    assert_eq!(rule(&n, &t, &nb, &nh), line("src/a.rs", "D", false, false) + &line("src/z.rs", "A", false, true) + &summary(&nb, &nh, Sum { modules: 1, ..sum("M", "S", 2) }));
 }
 
 /// L: over five changed paths, also when five of the six are deletions; the summary ends ` split=owed`.
@@ -340,17 +392,19 @@ fn size_over_five_paths_is_l_with_split_owed() {
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &SIX);
     let want = [line("src/a.rs", "M", false, false), line("src/b.rs", "M", false, false), line("src/c.rs", "M", false, false), line("src/d.rs", "M", false, false), line("src/e.rs", "M", false, false), line("src/f.rs", "A", false, true)].concat();
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want + &summary(&b, &h, Sum { modules: 1, ..sum("L", "S", 6) }));
+    assert_eq!(rule(&r, &t, &b, &h), want + &summary(&b, &h, Sum { modules: 1, ..sum("L", "S", 6) }));
     fs::write(r.dir.join("keep.txt"), "k2\n").unwrap();
     g(&r.dir, &["add", "keep.txt"]);
     g(&r.dir, &["rm", "-q", "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs", "src/e.rs"]);
     let d = commit(&r.dir);
     let want = [line("keep.txt", "M", false, false), line("src/a.rs", "D", false, false), line("src/b.rs", "D", false, false), line("src/c.rs", "D", false, false), line("src/d.rs", "D", false, false), line("src/e.rs", "D", false, false)].concat();
-    assert_eq!(ok(run(&r, &t, &h, &d, &[])), want + &summary(&h, &d, sum("L", "S", 6)), "deletions count as changed paths");
+    assert_eq!(rule(&r, &t, &h, &d), want + &summary(&h, &d, sum("L", "S", 6)), "deletions count as changed paths");
 }
 
-/// The same inputs give the same bytes: a second run, the same pair in a second clone, and a dirty work
-/// tree, an untracked file and a changed index change nothing. The repo and the ticket file are not written.
+/// The same inputs give the same bytes: two runs, the same pair in a second clone, a dirty work tree, an
+/// untracked file and a changed index change nothing (each rule case goes through `rule`). Here the three
+/// work tree states come one at a time, each shown by `git status` before the run on it, and the repo and the
+/// ticket file are not written.
 #[test]
 fn size_same_inputs_give_the_same_bytes_and_nothing_is_written() {
     let r = repo();
@@ -358,30 +412,31 @@ fn size_same_inputs_give_the_same_bytes_and_nothing_is_written() {
     let h = commit_all(&r.dir, &[("src/a.rs", "fn b() {}\n"), ("tests/a_cli.rs", "t\n")]);
     let t = ticket(&r, "S");
     let want = line("src/a.rs", "M", false, false) + &line("tests/a_cli.rs", "A", true, false) + &summary(&b, &h, Sum { tests: 1, ..sum("M", "S", 2) });
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want, "a second run gives byte-equal stdout");
-    // The same pair in a second clone of the repo, at another path.
-    let clone = r.t.0.join("clone");
-    g(&r.dir, &["clone", "-q", r.dir.to_str().unwrap(), clone.to_str().unwrap()]);
-    assert_eq!(ok(run_raw(&args_in(&clone, &t, &b, &h, &[]))), want, "a second clone gives byte-equal stdout");
-    // The work tree, the index and untracked files are not read.
+    assert_eq!(rule(&r, &t, &b, &h), want);
+    // One state at a time in the repo, each shown by `git status` before the run on it.
+    let status = || String::from_utf8(gitcmd(&r.dir, &["-c", "status.showUntrackedFiles=normal", "status", "--porcelain"]).output().unwrap().stdout).unwrap();
+    assert_eq!(status(), "", "the repo starts clean");
     fs::write(r.dir.join("src/a.rs"), "dirty\n").unwrap();
-    fs::write(r.dir.join("zz.txt"), "untracked\n").unwrap();
-    g(&r.dir, &["add", "zz.txt"]);
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want, "a dirty work tree and a changed index give byte-equal stdout");
-    // The repo (`.git` included) and the ticket file hold the same bytes before and after a run. `git
-    // status` may rewrite the index itself, so it runs before the first snapshot and after the second.
-    let status = || String::from_utf8(gitcmd(&r.dir, &["status", "--porcelain"]).output().unwrap().stdout).unwrap();
+    assert!(status().contains(" M src/a.rs\n"), "a dirty tracked file");
+    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want, "a dirty work tree gives byte-equal stdout");
+    fs::write(r.dir.join("zz-untracked.txt"), "not staged\n").unwrap();
+    let shown = status();
+    assert!(shown.contains("?? zz-untracked.txt\n"), "an untracked file, not staged: {shown:?}");
+    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want, "an untracked file gives byte-equal stdout");
+    fs::write(r.dir.join("zz-staged.txt"), "staged only\n").unwrap();
+    g(&r.dir, &["add", "zz-staged.txt"]);
+    let shown = status();
+    assert!(shown.contains("A  zz-staged.txt\n"), "a staged new file: {shown:?}");
+    // The repo (`.git` included) and the ticket file hold the same bytes before and after the last run.
+    // `git status` may rewrite the index itself, so it runs before the first snapshot and after the second.
     let snapshot = |p: &Path| {
         let mut out = Vec::new();
         tree_bytes(p, p, &mut out);
         out
     };
-    let (before_status, before_repo, before_ticket) = (status(), snapshot(&r.dir), fs::read(&t).unwrap());
-    assert_ne!(before_status, "", "the work tree is dirty");
-    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want);
-    let after_status = status();
-    assert_eq!((after_status, snapshot(&r.dir), fs::read(&t).unwrap()), (before_status, before_repo, before_ticket), "the repo and the ticket file are not written");
+    let (before_repo, before_ticket) = (snapshot(&r.dir), fs::read(&t).unwrap());
+    assert_eq!(ok(run(&r, &t, &b, &h, &[])), want, "a changed index gives byte-equal stdout");
+    assert_eq!((status(), snapshot(&r.dir), fs::read(&t).unwrap()), (shown, before_repo, before_ticket), "the repo and the ticket file are not written");
 }
 
 /// The ticket's `size` raises the computed size and does not lower it.
@@ -392,9 +447,9 @@ fn size_ticket_size_raises_and_does_not_lower() {
     let h = commit_all(&r.dir, &[("src/a.rs", "fn b() {}\n")]);
     let one = line("src/a.rs", "M", false, false);
     let raised = Sum { size: "M", why: "declared", ..sum("S", "M", 1) };
-    assert_eq!(ok(run(&r, &ticket(&r, "M"), &b, &h, &[])), one.clone() + &summary(&b, &h, raised), "a ticket of size M on a one-file diff");
-    assert_eq!(ok(run(&r, &ticket(&r, "L"), &b, &h, &[])), one.clone() + &summary(&b, &h, Sum { size: "L", declared: "L", ..raised }), "a ticket of size L on a one-file diff");
-    assert_eq!(ok(run(&r, &ticket(&r, "S"), &b, &h, &[])), one + &summary(&b, &h, sum("S", "S", 1)), "equal sizes name computed");
+    assert_eq!(rule(&r, &ticket(&r, "M"), &b, &h), one.clone() + &summary(&b, &h, raised), "a ticket of size M on a one-file diff");
+    assert_eq!(rule(&r, &ticket(&r, "L"), &b, &h), one.clone() + &summary(&b, &h, Sum { size: "L", declared: "L", ..raised }), "a ticket of size L on a one-file diff");
+    assert_eq!(rule(&r, &ticket(&r, "S"), &b, &h), one + &summary(&b, &h, sum("S", "S", 1)), "equal sizes name computed");
     // A computed L stays L for a ticket of size S; it prints split=owed.
     let x = commit_all(&r.dir, &SIX);
     let want = "size=L computed=L declared=S ticket=t-1 files=6 new_tests=0 new_modules=5 why=computed split=owed";
@@ -433,6 +488,16 @@ fn size_override_that_raises_is_logged_and_one_that_lowers_is_refused() {
     fs::write(&open, "old").unwrap();
     assert_eq!(ok(run(&r, &t, &b, &h, &raising(&open))), one.clone() + &summary(&b, &h, Sum { size: "M", why: "override", ..sum("S", "S", 1) }));
     assert_eq!(fs::read_to_string(&open).unwrap(), format!("old\n{}", log_line(&b, &h, "S", "M", "jev", "raised", "r")));
+    // The log line is written before stdout. With a stdout that cannot be written the verb exits 2 with
+    // `stdout cannot be written`, and the line of the accepted override stays in the log. The same run
+    // with no override exits 2 the same way.
+    let shut = r.t.0.join("shut.log");
+    let o = run_shut(&args_in(&r.dir, &t, &b, &h, &raising(&shut)));
+    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "stderr: {}", o.stderr);
+    assert_eq!(o.stderr, "harness: error: stdout cannot be written\n");
+    assert_eq!(fs::read_to_string(&shut).unwrap(), log_line(&b, &h, "S", "M", "jev", "raised", "r"), "the log line stays");
+    let o = run_shut(&args_in(&r.dir, &t, &b, &h, &[]));
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", "harness: error: stdout cannot be written\n"), "no override");
 
     // A computed L is not lowered: by each author, with a log that exists and with one that is missing.
     let r6 = repo();
@@ -579,6 +644,12 @@ fn size_refuses_bad_flags_and_inputs() {
     let not_json = r.t.0.join("not-json.json");
     fs::write(&not_json, "{not json").unwrap();
     std::os::unix::fs::symlink(&plain, r.t.0.join("link.json")).unwrap();
+    // A git repo whose config does not parse. It passes before the config is broken.
+    let bad = repo();
+    let (bb, bh) = (base(&bad), commit_all(&bad.dir, &[("src/a.rs", "fn b() {}\n")]));
+    assert_eq!(ok(run(&bad, &t, &bb, &bh, &[])).lines().count(), 2, "the repo passes before its config is broken");
+    let mut cfg = fs::OpenOptions::new().append(true).open(bad.dir.join(".git/config")).unwrap();
+    cfg.write_all(b"\n[broken").unwrap();
     let tree = g(&r.dir, &["rev-parse", &format!("{h}^{{tree}}")]);
     let p = |x: &Path| x.to_str().unwrap().to_string();
     // (name, index of the argument in the full call, its new value, a needle of the stderr line)
@@ -589,7 +660,8 @@ fn size_refuses_bad_flags_and_inputs() {
         ("ticket size XL", 0, p(&xl), "`size`"),
         ("ticket is a symlink to a folder", 0, p(&r.t.0.join("link.json")), "not a plain file"),
         ("repo dir missing", 2, p(&r.t.0.join("no-such-dir")), "missing or not a folder"),
-        ("repo dir is not a git repo", 2, p(&plain), "not a git repo"),
+        ("repo dir is not a git repo", 2, p(&plain), "git could not read the repo dir"),
+        ("repo config does not parse", 2, p(&bad.dir), "git could not read the repo dir"),
         ("repo dir inside the work tree", 2, p(&r.dir.join("src")), "not the top of the repo"),
         ("--from is a tree sha", 4, tree.clone(), "--from is not a commit of the repo"),
         ("--to is a tree sha", 6, tree, "--to is not a commit of the repo"),
@@ -606,6 +678,11 @@ fn size_refuses_bad_flags_and_inputs() {
         assert_eq!(o.stderr.lines().count(), 1, "{name}: one stderr line, got: {}", o.stderr);
         assert!(o.stderr.starts_with("harness: error: ") && o.stderr.contains(needle), "{name}: {}", o.stderr);
         assert!(!log.exists(), "{name}: writes no log");
+    }
+    // The two refusals of the repo dir name what failed, each on its own repo and commit pair.
+    for (name, d, from, to) in [("not a git repo", &plain, &b, &h), ("config does not parse", &bad.dir, &bb, &bh)] {
+        let o = run_raw(&args_in(d, &t, from, to, &[]));
+        assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", "harness: error: git could not read the repo dir\n"), "{name}");
     }
     // Twin: a symlink to a valid ticket file is read as its target and passes.
     let good = r.t.0.join("good-link.json");
@@ -672,6 +749,8 @@ fn size_usage_line_and_docs() {
         "size=<S|M|L> computed=<S|M|L> declared=<S|M|L> ticket=<id> from=<sha> to=<sha> files=<n> new_tests=<n> new_modules=<n> why=<computed|declared|override>",
         "size-override ticket=<id> from=<sha> to=<sha> computed=<c> override=<o> by=<who> effect=<raised|same> reason=<text>",
         "harness: size refused: override-lowers computed=L override=M",
+        "harness: error: stdout cannot be written",
+        "git could not read the repo dir",
         "split=owed",
         "p1b-ticket-split.md",
         "Not covered",

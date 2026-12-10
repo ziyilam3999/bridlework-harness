@@ -978,7 +978,7 @@ fn path_kind(path: &str, added: bool) -> PathKind {
     PathKind { code, test, module }
 }
 
-/// The size of a diff before the ticket's size and any override. `one_code`: every changed path is a code file.
+/// The size of a diff before the ticket's size and any override. `one_code`: each changed path is a code file.
 #[cfg(unix)]
 fn size_computed(files: usize, one_code: bool, new_tests: usize, new_modules: usize) -> Size {
     if files > SIZE_L_OVER {
@@ -1002,8 +1002,10 @@ fn size_final(computed: Size, declared: Size, over: Option<Size>) -> (Size, &'st
 /// `harness plan size <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override <S|M|L>
 /// --by <jev|model|human> --reason <text> --log <absolute-file>]` (docs/plan-size.md holds the rule). Exit 0 the size
 /// printed; 1 an override that lowers is refused (one stderr line); 2 usage or setup (one stderr line). Git runs
-/// read only as `ticket risk` runs it, so the work tree, the index and the config of the repo are not read.
-/// The only write is the append to --log of an accepted override.
+/// read only as `ticket risk` runs it: a dirty work tree, an untracked file and a changed index change nothing. Git
+/// reads the config of the repo: a `diff.renames` setting and a replace ref change nothing, and a config that does
+/// not parse fails the first call (exit 2). The only write is the append to --log of an accepted override, and it
+/// comes before stdout: a stdout that cannot be written leaves that line in the log.
 #[cfg(unix)]
 fn size_cmd(a: &[String]) -> i32 {
     use crate::risk::{append_log, git, git_ok, read_ticket};
@@ -1024,9 +1026,10 @@ fn size_cmd(a: &[String]) -> i32 {
     if !std::fs::metadata(repo).map(|m| m.is_dir()).unwrap_or(false) {
         return fail("the repo dir is missing or not a folder");
     }
+    // Not a git repo, or a repo whose config does not parse: git fails here in both cases.
     match git(repo, &["rev-parse", "--git-dir"]) {
         None => return fail("git cannot run"),
-        Some(o) if !o.status.success() => return fail("the repo dir is not a git repo"),
+        Some(o) if !o.status.success() => return fail("git could not read the repo dir"),
         Some(_) => {}
     }
     // A folder inside the work tree is refused: the changed paths are named from the top.
@@ -1046,6 +1049,9 @@ fn size_cmd(a: &[String]) -> i32 {
     if args.from == args.to {
         return fail("--from equals --to");
     }
+    // `--ignore-submodules=none` is defensive, as in `ticket risk`: it asks for submodule entries whatever a
+    // `diff.ignoreSubmodules` setting of the repo config or a `submodule.<name>.ignore` setting of `.gitmodules`
+    // says (the test sets the first).
     let Some(raw) = git_ok(repo, &["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", &args.from, &args.to]) else {
         return fail("a git call failed");
     };
@@ -1074,6 +1080,7 @@ fn size_cmd(a: &[String]) -> i32 {
         return 1;
     }
     let (final_size, why) = size_final(computed, declared, over);
+    // The log line is written before stdout: the record of an accepted override is there before its answer.
     if let Some(o) = &args.over {
         let effect = if o.size > computed { "raised" } else { "same" };
         let line = format!(
@@ -1196,6 +1203,8 @@ mod size_tests {
         // Only an added path is a new test or a new module; a modified one is a plain changed path.
         assert_eq!(path_kind("tests/a_cli.rs", false), kind(true, false, false));
         assert_eq!(path_kind("src/a.rs", false), kind(true, false, false));
+        // A test file under docs is a new test file and not a code file.
+        assert_eq!(path_kind("docs/tests/x.rs", true), kind(false, true, false));
     }
 
     #[test]
