@@ -4,8 +4,8 @@
 //!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
 //! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
-//! remote's path, an alternates line's store (the line is read as git reads it and its joined path is resolved through
-//! the file system, so a link is followed before a `..` after it applies), the real path of the object store a
+//! remote's path, an alternates line's store (read as git reads the line; canonicalised where that succeeds, so a
+//! link is followed before a `..` after it applies; Linux: `resolve_store`), the real path of the object store a
 //! relative alternates line is taken from, and the compare of git's `--show-toplevel` with the clone folder. So does
 //! the stat that gives each folder on the path of an alternates entry its device and inode (the compare of an
 //! alternates entry with the candidates is by identity; a store that is gone is matched as spelled too). The verb
@@ -418,8 +418,8 @@ struct Alternates {
     /// 4) is kept `unreadable`. The same holds when a candidate's `.git` is a file (a linked worktree): there is no
     /// `objects` folder below that file to read, so that read fails like an unreadable file.
     unreadable: bool,
-    /// The object stores the alternates files name, absolute and canonical when the store is there, and as git spells
-    /// the joined path when the store is gone.
+    /// The object stores the alternates files name: absolute and canonical when the joined path canonicalises, else
+    /// as spelled (a store that is gone; on Linux `<file>/..` too, `resolve_store`).
     sources: Vec<PathBuf>,
     /// The device and inode of every folder on the path of every store (the store's own folder included), found with
     /// a stat that follows links: a store spelled through another path of the same folder (a macOS firmlink such as
@@ -855,7 +855,7 @@ fn is_bare_gitdir(dir: &Path) -> Result<bool, ()> {
 const MAX_STORES: usize = 1000;
 
 /// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
-/// stores those name in turn (chained alternates), absolute and canonical when they exist. The walk is no-follow and
+/// stores those name in turn (chained alternates), each as `resolve_store` gives it. The walk is no-follow and
 /// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
 /// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. A folder is entered only
 /// after a no-follow stat says it is a folder; one swapped for a link after that stat and before its read is read
@@ -913,8 +913,9 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
     Ok(seen)
 }
 
-/// The object stores the `info/alternates` file of the object store `objects` names, each resolved the way git
-/// resolves it (the reading of git 2.54.0, pinned by the arms of `scratch_clean_cli.rs` and the unit tests below).
+/// The object stores the `info/alternates` file of the object store `objects` names: each line read as git reads it
+/// (the reading of git 2.54.0, pinned by the arms of `scratch_clean_cli.rs` and the unit tests below), its path as
+/// `resolve_store` gives it.
 ///
 /// A line ends at a newline. An empty line and a line that starts with `#` name nothing. Nothing else is trimmed: a
 /// space, a tab or a carriage return is a byte of the path, and a `:` is an ordinary byte. A line is bytes, never
@@ -923,16 +924,17 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
 /// A line that starts with `"` is C-quoted and is un-quoted by git's rules (`unquote_c`). The line must be that one
 /// quoted string: a quoted line with an escape outside those rules, with no closing quote, or with text after the
 /// closing quote is not resolved with certainty, and neither is a path whose canonicalisation fails for another
-/// reason than a missing component (a folder that cannot be examined, a link loop) or the real folder of `objects`
-/// when it cannot be found. Each of those is an error: the caller keeps every candidate, since any of them could be
-/// the store the line names.
+/// reason than a missing component or a path through a file (`NotADirectory`): a folder that cannot be examined, a
+/// link loop. Nor the real folder of `objects` when it cannot be found. Each of those is an error: the caller keeps
+/// every candidate, since any of them could be the store the line names.
 ///
 /// An un-quoted or plain line names its store as spelled when it is absolute; a relative one is taken from the REAL
 /// folder of `objects` (git resolves the real folder of the object store first). The joined path is then resolved
 /// through the file system and never by folding `..` into the text: a link is followed first and a `..` after it
-/// applies to the link's target, as it does for git. A store that is there comes back as its real path. A store whose
-/// path holds a component that is not there is gone and names nothing git reads: it comes back as spelled, and the
-/// caller matches the folders of that path that exist by identity.
+/// applies to the link's target, as it does for git. A store whose path canonicalises comes back as its real path. A
+/// store whose path holds a component that is not there is gone and names nothing git reads: it comes back as
+/// spelled, and the caller matches the folders of that path that exist by identity. On Linux `<file>/..` is taken
+/// that way as well, though git reads that store: `resolve_store` says what follows.
 ///
 /// A file that exists but cannot be read, is not a regular file or is over the cap is an error too. A missing file
 /// names none.
@@ -991,9 +993,10 @@ fn alternates_line(line: &[u8]) -> Result<Vec<u8>, ()> {
 /// git's C-quote rules for one string (`quote.c`, `unquote_c_style`): the string starts with `"`. `\"` and `\\` are
 /// the quote and the backslash; `\a`, `\b`, `\f`, `\n`, `\r`, `\t` and `\v` are those control characters; `\NNN` is
 /// the byte written as exactly three octal digits, the first no larger than 3. A backslash before any other byte is
-/// no escape. The string ends at the first quote that no backslash precedes. The un-quoted bytes come back with what
-/// follows that closing quote; `None` when the line does not start with a quote, has no closing quote or holds no
-/// escape.
+/// no escape. Read from the left, a backslash takes the byte after it, so after `\\` (one backslash) a quote closes
+/// the string: it ends at the first quote that no backslash takes. The un-quoted bytes come back with what follows
+/// that closing quote; `None` when the line does not start with a quote, has no closing quote, or holds a backslash
+/// before a byte that is not one of these escapes.
 fn unquote_c(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     if line.first() != Some(&b'"') {
         return None;
@@ -1023,10 +1026,13 @@ fn unquote_c(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     }
 }
 
-/// Where an alternates line's store lies: the joined path resolved through the file system, as git resolves it. A path
-/// that resolves is the store's real path. A path with a component that is not there, or that runs into a file, names
-/// a store that is gone: it comes back as spelled, for the caller's identity match of the folders that exist on it.
-/// Any other failure (a folder that cannot be examined, a link loop) is an error: the store is then unknown.
+/// Where an alternates line's store lies: the joined path canonicalised. A path that canonicalises is the store's
+/// real path. A path with a component that is not there, or that runs into a file, names a store that is gone: it
+/// comes back as spelled, for the caller's identity match of the folders that exist on it. Any other failure (a
+/// folder that cannot be examined, a link loop) is an error: the store is then unknown.
+/// Linux, `<file>/..`: the canonicalise fails with `NotADirectory` (git, and macOS, give the folder of the file), so
+/// the path is taken for a gone store and comes back as spelled. The chained read of that spelling fails there, the
+/// scan is incomplete, and the clones are kept `unreadable`: over-keeping, no loss.
 fn resolve_store(full: &Path) -> Result<PathBuf, ()> {
     match full.canonicalize() {
         Ok(real) => Ok(real),

@@ -660,6 +660,32 @@ fn sc_worktree_a_linked_worktree_and_its_main_clone_are_both_kept_and_every_othe
 }
 
 #[test]
+fn sc_worktree_depth3_a_linked_worktree_below_depth_2_is_not_listed_and_keeps_nothing_unreadable() {
+    // at depth 1 or 2 a linked worktree is a candidate whose alternates read fails, which keeps the other clones
+    // `unreadable` (the arm above). At depth 3 it is not a candidate, and the scan enters folders only (its `.git`
+    // is a file), so no read fails for it: the clone beside it is judged as usual
+    let f = fix();
+    let m = f.clean("m");
+    let wt = f.job_tmp.join("q/r/wt");
+    g(&m, &["worktree", "add", "-q", "-b", "side", &s(&wt)]);
+    assert!(wt.join(".git").is_file(), "the worktree holds a `.git` file");
+    let ok = f.clean("ok");
+    let o = f.dry(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "m", "keep has-worktrees");
+    item(&o, "ok", "would-delete");
+    total(&o, "dry-run", 1, 1, 0);
+    assert_eq!(lines(&o).len(), 3, "no item line for the worktree or the folders above it: {:?}", lines(&o));
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "m", "keep has-worktrees");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 1, 1, 0);
+    assert!(m.is_dir() && wt.join(".git").is_file(), "the main clone and the worktree below depth 2 stay");
+    assert!(!ok.exists(), "the clone beside the worktree is judged as usual");
+}
+
+#[test]
 fn sc_submodule_a_clone_with_a_submodule_is_kept() {
     let f = fix();
     let allow = ["protocol.file.allow", "always"].join("=");
@@ -1051,7 +1077,8 @@ fn sc_alt_gone_a_gone_store_keeps_the_clone_on_its_path_and_a_path_that_cannot_b
     assert!(a.is_dir() && b.is_dir(), "a store that may be there but cannot be examined keeps every clone");
 }
 
-// ---- how an alternates line is read (word check round 8): as git reads it, and resolved as git resolves it
+// ---- how an alternates line is read (word check round 8): as git reads it, and resolved through the file system
+// (a link first, then a `..` after it)
 
 #[test]
 fn sc_alt_quoted_a_line_in_quotes_is_unquoted_and_names_its_store() {
