@@ -47,6 +47,9 @@ pub const MAX_JOB_TMP_VISITED: usize = 100_000;
 /// Fixed cap on entries visited inside one candidate by the nested-repo walk. Reaching it keeps THAT candidate
 /// (`keep unreadable`) and the run goes on with the next candidate.
 pub const MAX_INNER_VISITED: usize = 100_000;
+/// Fixed cap on entries one walk of a repo folder visits when it looks for symbolic links. Reaching it keeps every
+/// clone of the run `unreadable`.
+pub const MAX_LINK_VISITED: usize = 1_000_000;
 /// Every git child is killed after this long: its clone is kept `git-failed`.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most git output one call reads. Over it: `git-failed`.
@@ -66,10 +69,11 @@ const UNREADABLE: &str = "unreadable";
 pub struct Limits {
     pub job_tmp_visited: usize,
     pub inner_visited: usize,
+    pub link_visited: usize,
 }
 
 /// The production caps, the CLI constants above. Part 2 (`--quarantine`) adds its own.
-pub const LIMITS: Limits = Limits { job_tmp_visited: MAX_JOB_TMP_VISITED, inner_visited: MAX_INNER_VISITED };
+pub const LIMITS: Limits = Limits { job_tmp_visited: MAX_JOB_TMP_VISITED, inner_visited: MAX_INNER_VISITED, link_visited: MAX_LINK_VISITED };
 
 /// A refusal or a stop: the exit code and the stderr line AFTER the `scratch: ` prefix. The line never carries a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,7 +554,7 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     let mut cands = walk_job_tmp(&lines, &job_tmp, limits.job_tmp_visited)?;
     let mut alt = Alternates { unreadable: false, sources: Vec::new(), ids: HashSet::new() };
     for c in &mut cands {
-        match read_alternates(c) {
+        match read_alternates(c, limits.link_visited) {
             Ok(list) => {
                 c.depends = !list.is_empty();
                 alt.sources.extend(list);
@@ -561,7 +565,7 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     // every repo under the job tmp, at any depth, a nested one inside a kept clone, a bare repo or a `.git` folder
     // included: a borrower below depth 2 is not a candidate, and the clone it borrows from must stay. An incomplete
     // scan keeps every clone.
-    match scan_alternates(&job_tmp, limits.job_tmp_visited) {
+    match scan_alternates(&job_tmp, limits.job_tmp_visited, limits.link_visited) {
         Ok(list) => alt.sources.extend(list),
         Err(()) => alt.unreadable = true,
     }
@@ -831,47 +835,22 @@ fn busy(gitdir: &Path, minutes: u64, now: u64) -> Result<bool, ()> {
 }
 
 /// What the candidate's repo names as a store it shares: the stores its `objects/info/alternates` names (see
-/// `read_store_alternates`), then the stores its `commondir` file and its linked `objects`, `refs` and `packed-refs`
-/// name (see `read_shared`).
-fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
+/// `read_store_alternates`), then the stores its `commondir` file and the symbolic links in its repo folder name (see
+/// `read_shared`).
+fn read_alternates(c: &Cand, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
     let gitdir = c.path.join(".git");
     let mut out = read_store_alternates(&gitdir.join("objects"))?;
-    let sh = read_shared(&gitdir)?;
-    out.extend(sh.objects);
-    out.extend(sh.direct);
+    out.extend(read_shared(&gitdir, link_cap)?);
     Ok(out)
 }
 
-/// The stores a repo folder shares by a way other than an alternates line.
-struct Shared {
-    /// Linked `objects` folders: each one is an object store that may name alternates in turn.
-    objects: Vec<PathBuf>,
-    /// Folders and files named by a `commondir` file or a linked `refs` or `packed-refs`.
-    direct: Vec<PathBuf>,
-}
-
-/// The stores the repo folder `gitdir` shares with another repo apart from an alternates line, as git reads them:
-/// a `commondir` file (the common folder, absolute or taken from `gitdir`), and a symbolic link at `objects`, `refs`
-/// or `packed-refs` (the layout of git-new-workdir). Each store comes back as `resolve_store` gives it. A file that
-/// cannot be read, a link that cannot be resolved: `Err`, and the caller keeps every clone.
-fn read_shared(gitdir: &Path) -> Result<Shared, ()> {
-    let mut sh = Shared { objects: Vec::new(), direct: Vec::new() };
-    for name in ["objects", "refs", "packed-refs"] {
-        let p = gitdir.join(name);
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let store = link_store(&p)?;
-                if name == "objects" {
-                    sh.objects.push(store);
-                } else {
-                    sh.direct.push(store);
-                }
-            }
-            Ok(_) => {}
-            Err(e) if not_found(&e) => {}
-            Err(_) => return Err(()),
-        }
-    }
+/// The stores the repo folder `gitdir` shares with another repo apart from an alternates line: what its `commondir`
+/// file names (absolute, or taken from `gitdir`) and what the symbolic links in it lead to (`link_walk`). A linked
+/// `objects` needs no read of its own: `objects/info/alternates` is read through it. A file that cannot be read, a link
+/// that cannot be resolved, the walk bound: `Err`, and the caller keeps every clone.
+fn read_shared(gitdir: &Path, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
+    let mut sh: Vec<PathBuf> = Vec::new();
+    link_walk(gitdir, link_cap, &mut sh)?;
     let p = gitdir.join("commondir");
     match OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&p) {
         Ok(mut f) => {
@@ -883,12 +862,16 @@ fn read_shared(gitdir: &Path) -> Result<Shared, ()> {
             if buf.len() > ALTERNATES_CAP {
                 return Err(());
             }
-            while buf.last().is_some_and(|b| b.is_ascii_whitespace()) {
-                buf.pop(); // git trims the end of the line
+            // as git trims it: one line feed, and a carriage return before it; a space stays
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
             }
             let raw = Path::new(OsStr::from_bytes(&buf));
             let full = if raw.is_absolute() { raw.to_path_buf() } else { gitdir.join(raw) };
-            sh.direct.push(resolve_store(&full)?);
+            sh.push(resolve_store(&full)?);
         }
         Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {}
         Err(_) => return Err(()),
@@ -896,17 +879,60 @@ fn read_shared(gitdir: &Path) -> Result<Shared, ()> {
     Ok(sh)
 }
 
-/// The real path a symbolic link at `p` leads to; a link whose target is gone comes back as its target as spelled
-/// (taken from the link's folder when relative), for the identity match of the folders on it that exist.
-fn link_store(p: &Path) -> Result<PathBuf, ()> {
-    match p.canonicalize() {
-        Ok(real) => Ok(real),
-        Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {
-            let t = fs::read_link(p).map_err(|_| ())?;
-            Ok(if t.is_absolute() { t } else { p.parent().ok_or(())?.join(t) })
-        }
-        Err(_) => Err(()),
+/// The symbolic links of the repo folder `root` (a no-follow walk that enters no link): one that leads outside `root`
+/// names a store, the real path it leads to. One that leads inside `root` names nothing. `root` itself a link names its
+/// target. A link that cannot be resolved (a dangling one that does not stay inside `root`, a loop, any other
+/// failure), or more than `cap` entries visited: `Err`.
+fn link_walk(root: &Path, cap: usize, sh: &mut Vec<PathBuf>) -> Result<(), ()> {
+    let top = fs::symlink_metadata(root).map_err(|_| ())?;
+    let real_root = root.canonicalize().map_err(|_| ())?;
+    if top.file_type().is_symlink() {
+        sh.push(real_root.clone());
     }
+    let mut visited = 0usize;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if not_found(&e) && dir != root => continue, // gone since its parent was read
+            Err(_) => return Err(()),
+        };
+        for ent in rd {
+            visited += 1;
+            if visited > cap {
+                return Err(());
+            }
+            let p = dir.join(ent.map_err(|_| ())?.file_name());
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if not_found(&e) => continue,
+                Err(_) => return Err(()),
+            };
+            if meta.file_type().is_symlink() {
+                let real = match p.canonicalize() {
+                    Ok(real) => real,
+                    Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {
+                        // a dangling link names a store only when it leads outside `root`, or by a `..`: one that
+                        // stays inside (the `HEAD` link of an unborn branch) names nothing; the rest is unknown
+                        let t = fs::read_link(&p).map_err(|_| ())?;
+                        let spelled = if t.is_absolute() { t } else { p.parent().ok_or(())?.canonicalize().map_err(|_| ())?.join(t) };
+                        if spelled.components().any(|c| c == Component::ParentDir) || !spelled.starts_with(&real_root) {
+                            return Err(());
+                        }
+                        continue;
+                    }
+                    Err(_) => return Err(()),
+                };
+                if real.starts_with(&real_root) {
+                    continue;
+                }
+                sh.push(real);
+            } else if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Does `dir` hold an entry named `name`, of any type (a link too)? Not found is no; any other stat failure is an error.
@@ -930,7 +956,7 @@ const MAX_STORES: usize = 1000;
 
 /// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
 /// stores those name in turn (chained alternates), each as `resolve_store` gives it; with them the stores a repo
-/// names by a `commondir` file or a link at `objects`, `refs` or `packed-refs` (`read_shared`). The walk is no-follow and
+/// names by a `commondir` file or by a symbolic link inside its repo folder (`read_shared`). The walk is no-follow and
 /// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
 /// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. A folder is entered only
 /// after a no-follow stat says it is a folder; one swapped for a link after that stat and before its read is read
@@ -939,7 +965,7 @@ const MAX_STORES: usize = 1000;
 /// read, `job_tmp_visited` of the run's limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read,
 /// a folder on another device, an alternates file that cannot be read, too many stores): the caller keeps every
 /// clone, since a repo the scan did not see could be a borrower of any of them.
-fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
+fn scan_alternates(job_tmp: &Path, cap: usize, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
     let dev = fs::symlink_metadata(job_tmp).map_err(|_| ())?.dev();
     let mut folders = 0usize;
     let mut queue: Vec<PathBuf> = Vec::new();
@@ -971,9 +997,7 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
             }
             if name.as_bytes().eq_ignore_ascii_case(b".git") || is_bare_gitdir(&p)? {
                 queue.extend(read_store_alternates(&p.join("objects"))?);
-                let sh = read_shared(&p)?;
-                queue.extend(sh.objects);
-                direct.extend(sh.direct);
+                direct.extend(read_shared(&p, link_cap)?);
             }
             stack.push(p); // entered too: a repo kept inside a bare repo or a `.git` folder is read like any other
         }
@@ -1405,13 +1429,36 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{alternates_line, read_store_alternates, unquote_c};
+    use super::{alternates_line, read_shared, read_store_alternates, unquote_c};
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
 
     fn v(b: &[u8]) -> Vec<u8> {
         b.to_vec()
+    }
+
+    /// What `read_shared` makes of a repo folder holding only a `commondir` file with `text` in it.
+    fn commondir_of(text: &[u8], n: u32) -> Vec<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("harness-scratch-unit-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("commondir"), text).unwrap();
+        let out = read_shared(&dir, 100);
+        let _ = std::fs::remove_dir_all(&dir);
+        out.unwrap()
+    }
+
+    /// git trims a line feed and a carriage return before it from a `commondir` file, and nothing else: a space at
+    /// the end is a byte of the path (git then refuses the repo). The path here is gone, so it comes back as spelled.
+    #[test]
+    fn a_commondir_line_is_trimmed_of_its_line_end_only() {
+        let want = |p: &[u8]| vec![PathBuf::from(OsString::from_vec(v(p)))];
+        assert_eq!(commondir_of(b"/no-such-common\n", 1), want(b"/no-such-common"));
+        assert_eq!(commondir_of(b"/no-such-common\r\n", 2), want(b"/no-such-common"));
+        assert_eq!(commondir_of(b"/no-such-common", 3), want(b"/no-such-common"));
+        assert_eq!(commondir_of(b"/no-such-common \n", 4), want(b"/no-such-common "));
+        assert_eq!(commondir_of(b"/no-such-common\r", 5), want(b"/no-such-common\r"));
     }
 
     /// A line is bytes: a byte that is not UTF-8, a space, a colon or a carriage return is a byte of the path, and no

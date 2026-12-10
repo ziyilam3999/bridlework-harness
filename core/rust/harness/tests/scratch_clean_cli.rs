@@ -848,6 +848,139 @@ fn sc_store_commondir_one_that_cannot_be_read_keeps_every_clone() {
     assert!(a.is_dir() && b.is_dir());
 }
 
+#[test]
+fn sc_store_link_a_link_below_the_top_of_the_repo_folder_keeps_the_repo_it_names() {
+    // a link at any depth of the repo folder names a store: the pack folder, one fan-out folder, a ref file, and
+    // the `.git` entry itself
+    for what in ["pack", "fan-out", "ref", "git-entry"] {
+        println!("case {what}");
+        let f = fix();
+        let o = f.clean("o");
+        let w = if what == "git-entry" {
+            let w = f.job_tmp.join("w");
+            fs::create_dir_all(&w).unwrap();
+            relink(&w.join(".git"), &o.join(".git"));
+            w
+        } else {
+            f.clean("w")
+        };
+        match what {
+            "pack" => {
+                relink(&w.join(".git/objects/pack"), &o.join(".git/objects/pack"));
+                commit_detached(&w);
+                g(&w, &["repack", "-q", "-d"]);
+            }
+            "fan-out" => {
+                let blob = f.t.0.join("blob.txt");
+                fs::write(&blob, b"loose\n").unwrap();
+                let fan = g(&o, &["hash-object", "-w", &s(&blob)])[..2].to_string();
+                relink(&w.join(".git/objects").join(&fan), &o.join(".git/objects").join(&fan));
+            }
+            "ref" => relink(&w.join(".git/refs/heads/main"), &o.join(".git/refs/heads/main")),
+            _ => {}
+        }
+        let r = f.apply(&[]);
+        assert_eq!(code(&r), 0, "{what}: {}", err(&r));
+        item(&r, "o", "keep alternates-source");
+        item(&r, "w", if what == "git-entry" { "keep linked-worktree" } else { "keep alternates-source" });
+        total(&r, "apply", 0, 2, 0);
+        assert!(o.join(".git").is_dir() && w.join(".git").exists(), "{what}: both stay on disk");
+        if what == "pack" {
+            g(&w, &["cat-file", "-t", "HEAD"]);
+        }
+    }
+}
+
+#[test]
+fn sc_store_link_a_link_that_leads_inside_its_own_repo_folder_keeps_nothing_extra() {
+    let f = fix();
+    let w = f.clean("w");
+    relink(&w.join(".git/hooks-link"), Path::new("hooks"));
+    relink(&w.join(".git/objects/pack-link"), Path::new("pack"));
+    relink(&w.join(".git/info-abs"), &w.join(".git/info"));
+    // a dangling link that stays inside (as the `HEAD` link of an unborn branch does) names nothing either
+    relink(&w.join(".git/unborn"), Path::new("refs/heads/none"));
+    let ok = f.clean("ok");
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "w", "deleted");
+    item(&o, "ok", "deleted");
+    total(&o, "apply", 2, 0, 0);
+    assert!(!w.exists() && !ok.exists());
+}
+
+#[test]
+fn sc_store_link_a_link_that_cannot_be_resolved_keeps_every_clone() {
+    // a dangling link that leads outside the repo folder, one that leaves it by a `..`, and a link that loops: the
+    // store each names is unknown
+    for (name, target) in [("dangling", "/no-such-target-of-the-arm"), ("dangling-dots", "../../no-such-target"), ("loop", "loop")] {
+        println!("case {name}");
+        let f = fix();
+        let a = f.clean("a");
+        let b = f.clean("b");
+        relink(&a.join(".git").join(if name == "loop" { "loop" } else { "gone" }), Path::new(target));        let o = f.apply(&[]);
+        assert_eq!(code(&o), 0, "{name}: {}", err(&o));
+        item(&o, "a", "keep unreadable");
+        item(&o, "b", "keep unreadable");
+        total(&o, "apply", 0, 2, 0);
+        assert!(a.is_dir() && b.is_dir(), "{name}: every clone stays");
+    }
+}
+
+#[test]
+fn sc_store_link_the_walk_bound_keeps_every_clone() {
+    // in-process: no knob reaches the binary. A dry run, so neither a delete nor the thread guard is reached.
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10_000, link_visited: 10_000 }, &|_| {});
+    assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
+    item_in(&r.lines, "a", "would-delete");
+    item_in(&r.lines, "b", "would-delete");
+    // the walk of a repo folder visits more than ten entries: past the bound no link is known, so every clone stays
+    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10_000, link_visited: 10 }, &|_| {});
+    assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
+    assert!(r.stderr.is_none(), "{:?}", r.stderr);
+    item_in(&r.lines, "a", "keep unreadable");
+    item_in(&r.lines, "b", "keep unreadable");
+    total_in(&r.lines, "dry-run", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir());
+}
+
+#[test]
+fn sc_store_scan_a_repo_below_depth_2_that_shares_a_store_keeps_the_repo_it_names() {
+    // the scan reads a repo that is not a candidate too: a link below the top, a `commondir` file, and a bare folder
+    // known by `HEAD` and `commondir` only
+    for what in ["link", "commondir", "bare-commondir"] {
+        println!("case {what}");
+        let f = fix();
+        let o = f.clean("o");
+        match what {
+            "link" => {
+                let d = clone_pushed(&f.bare, &f.job_tmp.join("q/r/d"));
+                relink(&d.join(".git/objects/pack"), &o.join(".git/objects/pack"));
+            }
+            "commondir" => {
+                let d = clone_pushed(&f.bare, &f.job_tmp.join("q/r/d"));
+                fs::write(d.join(".git/commondir"), format!("{}\n", s(&o.join(".git")))).unwrap();
+            }
+            _ => {
+                let d = f.job_tmp.join("u/v/d.git");
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+                fs::write(d.join("commondir"), format!("{}\n", s(&o.join(".git")))).unwrap();
+            }
+        }
+        let ok = f.clean("ok");
+        let r = f.apply(&[]);
+        assert_eq!(code(&r), 0, "{what}: {}", err(&r));
+        item(&r, "o", "keep alternates-source");
+        item(&r, "ok", "deleted");
+        total(&r, "apply", 1, 1, 0);
+        assert!(o.join(".git").is_dir() && !ok.exists(), "{what}: the repo the other names stays, the clone nothing names goes");
+    }
+}
+
 /// A `--shared` (or `--shared --bare`) clone of `src` made at `dest`, parents created.
 fn borrow(src: &Path, dest: &Path, bare: bool) {
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -1391,13 +1524,13 @@ fn sc_scan_cap_a_repo_scan_that_reaches_its_cap_keeps_every_clone() {
         commit(d, "folders");
     });
     // the control: with room to look, both clones go
-    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10_000 }, &|_| {});
+    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10_000, link_visited: 10_000 }, &|_| {});
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     item_in(&r.lines, "a", "would-delete");
     item_in(&r.lines, "b", "would-delete");
     // the job tmp walk visits two entries, the scan reads more than ten folders (both clones with their `.git`
     // folders and the twelve folders of `a`): over a cap of ten it is incomplete
-    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000 }, &|_| {});
+    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000, link_visited: 10_000 }, &|_| {});
     assert_eq!(r.code, 0, "an incomplete scan keeps the clones and the run goes on: {:?}", r.stderr.as_deref());
     assert!(r.stderr.is_none(), "{:?}", r.stderr);
     item_in(&r.lines, "a", "keep unreadable");
@@ -1954,7 +2087,7 @@ fn sc_inner_cap_reaching_the_inner_walk_cap_keeps_only_that_candidate() {
         fs::write(d.join("f.txt"), b"x\n").unwrap();
         commit(d, "file");
     });
-    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10 }, &|_| {});
+    let r = f.inproc(false, Limits { job_tmp_visited: 10_000, inner_visited: 10, link_visited: 10_000 }, &|_| {});
     assert_eq!(r.code, 0, "the inner cap keeps one candidate and the run goes on: {:?}", r.stderr.as_deref());
     assert!(r.stderr.is_none(), "{:?}", r.stderr);
     let concrete = [
@@ -1995,7 +2128,7 @@ fn sc_tmp_cap_over_the_job_tmp_walk_cap_stops_the_run_before_any_line() {
     for i in 0..10 {
         fs::write(f.job_tmp.join(format!("loose-{i}")), b"x\n").unwrap();
     }
-    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000 }, &|_| {});
+    let r = f.inproc(false, Limits { job_tmp_visited: 10, inner_visited: 10_000, link_visited: 10_000 }, &|_| {});
     assert_eq!(r.code, 3, "one entry over the cap stops the run: {:?}", r.lines);
     assert_eq!(r.stderr.as_deref(), Some("scratch: over the job tmp walk cap; nothing was deleted"));
     assert!(r.lines.is_empty(), "no item line and no total line: {:?}", r.lines);
