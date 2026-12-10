@@ -262,8 +262,11 @@ enum Verdict {
 
 /// Creates the lock and nothing else. `<lock>.part` is made with `create_new` (`O_CREAT|O_EXCL`), so a
 /// `.part` of any kind is refused and left as it was; it is written and synced, then hard-linked to
-/// `<lock>`, which fails when anything has that name (no replace), and removed. On any failure after the
-/// `.part` of this run was made it is removed, and no `<lock>` is made.
+/// `<lock>`, which fails when anything has that name (no replace), and removed. When the write, the sync
+/// or the link fails, this run makes no `<lock>`, and the `.part` is removed on a call whose result is
+/// not checked. One exception, where the lock is made and the `.part` stays: the link is made and the
+/// `.part` cannot then be removed. The verb then exits 2 and says so: `the lock file is written but its
+/// part file cannot be removed`.
 fn write_lock(lock: &Path, id: &str, hash: &str) -> Result<(), Verdict> {
     let mut part = lock.as_os_str().to_os_string();
     part.push(".part");

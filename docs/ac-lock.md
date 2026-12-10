@@ -96,8 +96,14 @@ a fifo swapped in after the lookup fails the open. A file named by a hard link i
 `--write` is create-only and leaves no partial lock. It writes `<lock>.part` with `create_new`
 (`O_CREAT|O_EXCL`), so a `.part` of any kind (a file, a folder, a symbolic link, a dangling link, a fifo)
 is refused and left as it was; the part is written and synced, then hard-linked to `<lock>`, which fails
-when anything has that name (no replace), and the part is removed. The folder of `<lock>` must exist: the
-verb makes no folder. No AC text is printed or written.
+when anything has that name (no replace), and the part is removed. When the write, the sync or the link
+fails, this run makes no lock, and the part is removed on a call whose result is not checked. One
+exception, where the lock is made and the part stays: the link is made and the part cannot then be
+removed. The verb then exits 2 with stdout empty and one stderr line,
+`harness: error: the lock file is written but its part file cannot be removed`. That lock is whole (the
+two names are hard links to one synced file): `--check` reads it, and a second `--write` on that name is
+refused with `lock-exists`. The folder of `<lock>` must exist: the verb makes no folder. No AC text is
+printed or written.
 
 ## Output
 
@@ -169,8 +175,9 @@ The first failing step stops the verb and prints on stderr.
 - `1`: refused. One stderr line, stdout empty.
 - `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`), with stdout empty: a
   ticket the strict reader refuses (its text after the prefix; this verb prints every control character,
-  U+2028 and U+2029 in it as a space, so it is one line), or the lock file cannot be checked or written
-  because its folder is missing or is not a folder. Each is one stderr line.
+  U+2028 and U+2029 in it as a space, so it is one line), the lock file cannot be checked or written
+  because its folder is missing or is not a folder, or the lock file is written but its part file cannot
+  be removed (see `--write`: the lock is made and the part stays). Each is one stderr line.
 
 A caller must treat every non-zero exit as a refusal, exit 2 included.
 
