@@ -7,7 +7,8 @@
 //! Exit codes: 0 written, unchanged or changed-approved (one stdout line); 1 refused; 2 usage or setup
 //! error. A caller treats every non-zero exit as a refusal. The verb's own refusal and setup lines are one
 //! stderr line with no path. A ticket the strict reader refuses gets the reader's error text after the
-//! prefix, unchanged. That text can hold ticket content, so also a line break or a path.
+//! prefix, on one line: each control character and each of U+2028 and U+2029 in that text is printed as
+//! a space. That text can hold ticket content, so also a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -27,8 +28,16 @@ fn usage() -> i32 {
     2
 }
 
+/// `text` on one line, with a space in place of every control character (a line feed, a carriage return,
+/// a tab and the other C0 bytes, the delete byte and the C1 bytes) and of U+2028 and U+2029. So a
+/// message that holds text read from a ticket prints as one stderr line, whatever the ticket holds.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
+}
+
+/// Every exit 2 line but the usage line goes through here, so each is one stderr line on every path.
 fn fail(m: &str) -> i32 {
-    eprintln!("harness: error: {m}");
+    eprintln!("harness: error: {}", one_line(m));
     2
 }
 
@@ -303,7 +312,7 @@ fn judge(lock: &Path, pcp: Option<&Path>, id: &str, now: &str) -> Result<String,
     if !typed_approval(p.approved_by) {
         return Err(Verdict::Refused("pcp-approval"));
     }
-    if p.old != locked || !typed_approval(p.approved_by) && false {
+    if p.old != locked {
         return Err(Verdict::Refused("pcp-old"));
     }
     if p.new != now {

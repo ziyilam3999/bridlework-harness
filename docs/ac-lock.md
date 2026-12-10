@@ -166,8 +166,9 @@ The first failing step stops the verb and prints on stderr.
 - `0`: written, unchanged or changed-approved. One stdout line.
 - `1`: refused. One stderr line, stdout empty.
 - `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`), with stdout empty: a
-  ticket the strict reader refuses (as `plan-gate` reports it), or the lock file cannot be checked or
-  written because its folder is missing or is not a folder.
+  ticket the strict reader refuses (its text after the prefix, as `plan-gate` reports it), or the lock
+  file cannot be checked or written because its folder is missing or is not a folder. Each is one stderr
+  line: every control character, U+2028 and U+2029 in the text of a refused ticket is printed as a space.
 
 A caller must treat every non-zero exit as a refusal, exit 2 included.
 

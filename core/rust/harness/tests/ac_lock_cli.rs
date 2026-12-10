@@ -939,6 +939,78 @@ fn ac_lock_ticket_id_and_ticket_errors() {
     passed("the good ticket after the refused ones", check(&c), "ac-lock: unchanged ticket=ac-t1");
 }
 
+/// An exit 2 with exactly this stderr line, so one line, and nothing on stdout.
+fn error_line(name: &str, o: Out, line: &str) {
+    assert_eq!(o.code, 2, "{name}: stdout {:?} stderr {:?}", o.stdout, o.stderr);
+    assert_eq!(o.stdout, "", "{name}: nothing on stdout");
+    assert_eq!(o.stderr, format!("{line}\n"), "{name}: one stderr line");
+}
+
+/// Round 2, note 2: the exit 2 line of a ticket the strict reader refuses is one line, whatever the ticket
+/// holds. The reader echoes a key into two of its texts: `unknown key `<key>`` for a key the contract does
+/// not name, and `` `<key>`: expected ':' `` for a key that is not followed by a colon. A JSON escape puts
+/// a line break or any other control character into a key. Each is printed as a space, on both paths and
+/// in both modes. The expected line is written out per case here, not built with the verb's rule. Mutant:
+/// print the reader's text unchanged, and this test turns red.
+#[test]
+fn ac_lock_refused_ticket_error_is_one_stderr_line() {
+    // (the name, the key as the JSON spells it, the key as the one line prints it)
+    let kinds: [(&str, &str, &str); 26] = [
+        ("a line feed", "line\\nbreak", "line break"),
+        ("a carriage return", "line\\rbreak", "line break"),
+        ("a carriage return, then a line feed", "line\\r\\nbreak", "line  break"),
+        ("a line feed, then a carriage return", "line\\n\\rbreak", "line  break"),
+        ("a line feed twice", "line\\n\\nbreak", "line  break"),
+        ("a tab", "line\\tbreak", "line break"),
+        ("a line feed, then a tab", "line\\n\\tbreak", "line  break"),
+        ("a null byte", "line\\u0000break", "line break"),
+        ("a backspace", "line\\u0008break", "line break"),
+        ("a vertical tab", "line\\u000bbreak", "line break"),
+        ("a form feed", "line\\u000cbreak", "line break"),
+        ("an escape byte", "line\\u001bbreak", "line break"),
+        ("the last C0 byte", "line\\u001fbreak", "line break"),
+        ("a delete byte", "line\\u007fbreak", "line break"),
+        ("the first C1 byte", "line\\u0080break", "line break"),
+        ("the next-line byte U+0085", "line\\u0085break", "line break"),
+        ("the last C1 byte", "line\\u009fbreak", "line break"),
+        ("the line separator U+2028", "line\\u2028break", "line break"),
+        ("the paragraph separator U+2029", "line\\u2029break", "line break"),
+        ("U+0085 as raw bytes", "line\u{85}break", "line break"),
+        ("U+2028 as raw bytes", "line\u{2028}break", "line break"),
+        ("U+2029 as raw bytes", "line\u{2029}break", "line break"),
+        ("only a line feed", "\\n", " "),
+        ("a line feed at the start", "\\nline", " line"),
+        ("a line feed at the end", "line\\n", "line "),
+        ("a line feed before the second line of a lock", "ticket=ac-t1\\nac_sha256=dead", "ticket=ac-t1 ac_sha256=dead"),
+    ];
+    let t = Tmp::new();
+    let (lock, fresh, pcp) = (t.0.join("logs/ac-t1.ac-lock"), t.0.join("logs/fresh.ac-lock"), t.0.join("logs/ac-t1.pcp"));
+    put(&t.0, "logs/ac-t1.ac-lock", lock_bytes("ac-t1", H_ONE_TWO));
+    let base = ticket_text("ac-t1", &ONE_TWO);
+    let head = "{\"id\": ";
+    assert!(base.starts_with(head), "the bw-shaped ticket starts with its id key");
+    // (the path, what follows the key in the ticket, the reader's text around `<key>`)
+    let shapes: [(&str, &str, &str); 2] = [("an unknown key", ": 1", "unknown key `<key>`"), ("a key that is not followed by a colon", " 1", "`<key>`: expected ':'")];
+    for (name, json, shown) in kinds {
+        for (how, tail, text) in shapes {
+            let file = put(&t.0, "in/refused.json", base.replacen(head, &format!("{{\"{json}\"{tail}, \"id\": "), 1));
+            let want = format!("harness: error: the ticket file is refused: {}", text.replacen("<key>", shown, 1));
+            error_line(&format!("{name}, {how}, --write"), write_at(&file, &fresh), &want);
+            error_line(&format!("{name}, {how}, --check"), check_at(&file, &lock, Some(&pcp)), &want);
+        }
+    }
+    assert!(!fresh.exists() && !part_of(&fresh).exists(), "no lock or .part is made for a refused ticket");
+
+    // Planted twins: a key with no control character prints as it is, blanks and a non-ASCII letter
+    // included; the good ticket still passes.
+    for (json, shown) in [("extra", "extra"), ("a b", "a b"), ("caf\\u00e9 x", "caf\u{e9} x")] {
+        let file = put(&t.0, "in/refused.json", base.replacen(head, &format!("{{\"{json}\": 1, \"id\": "), 1));
+        error_line("a key with no control character", write_at(&file, &fresh), &format!("harness: error: the ticket file is refused: unknown key `{shown}`"));
+    }
+    let good = put(&t.0, "in/ticket.json", &base);
+    passed("the good ticket after the refused ones", check_at(&good, &lock, None), "ac-lock: unchanged ticket=ac-t1");
+}
+
 /// Criterion 12: each flag-shape fault prints the usage line and exits 2 with stdout empty; nothing is
 /// made. `harness ticket` with no sub-verb ends its usage line with the verb.
 #[test]
