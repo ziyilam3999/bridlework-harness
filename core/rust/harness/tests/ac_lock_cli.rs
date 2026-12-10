@@ -3,10 +3,10 @@
 //! stderr. A refusal checks the exit code, an empty stdout and an exact stderr line. A usage error checks
 //! the exit code, an empty stdout and the exact usage line. The other exit 2 cases check the exit code, an
 //! empty stdout and a stderr of one line that starts with `harness: error: `; round 5 writes each setup
-//! line of the module out exactly. Three tests run no binary: the test hash and the two on the doc. Every
-//! ticket fixture is shaped like a bw-written ticket. No test waits on a clock for its answer: the
-//! deadline in `finish` only turns a hang into a failure. The arms that need a user that file modes stop
-//! are skipped by name under root.
+//! line of the module out exactly. Four tests run no binary: the test hash, the two on the doc and the
+//! one on the source of the module (round 6). Every ticket fixture is shaped like a bw-written ticket.
+//! No test waits on a clock for its answer: the deadline in `finish` only turns a hang into a failure.
+//! The arms that need a user that file modes stop are skipped by name under root.
 #![cfg(unix)]
 use std::fs;
 use std::io::Read;
@@ -1386,9 +1386,10 @@ fn ac_lock_setup_errors_of_the_lock_and_its_folder_are_exact() {
     assert_eq!((fs::read(&lock).unwrap(), part_of(&lock).exists()), (lock_bytes("ac-t1", H_ONE_TWO), false), "the lock is whole and no .part remains");
 }
 
-/// Round 5, B3: a stdout that is closed before the verb starts is no error. The verb exits 0 and prints
-/// nothing; the exit code alone says written, unchanged or changed-approved. At `--write` the lock is
-/// made whole: the line it cannot print lands in no file.
+/// Round 5, B3: a stdout that is closed before the verb starts is no error. Round 6, B1: it changes no
+/// exit code. Only a pass prints no line, and exit 0 stays: written, unchanged and changed-approved. A
+/// refusal still exits 1 with its stderr line, and a usage error and a setup error still exit 2 with
+/// theirs. At `--write` the lock is made whole: the line it cannot print lands in no file.
 #[test]
 fn ac_lock_a_closed_stdout_is_no_error() {
     let c = case(&ONE_TWO);
@@ -1397,11 +1398,29 @@ fn ac_lock_a_closed_stdout_is_no_error() {
     // Planted twin: a refusal prints nothing on stdout, so it still exits 1 and says it on stderr.
     let o = run_closed(&[t, "--check", l], true, false);
     assert_eq!((o.code, o.stderr.as_str()), (1, "harness: ac-lock refused: no-lock\n"), "a refusal with stdout closed still says it on stderr");
+    // Round 6, B1: a usage error and a setup error keep exit 2, an empty stdout and their stderr line.
+    let usage = run_closed(&[t, "--write"], true, false);
+    assert_eq!((usage.code, usage.stdout.as_str()), (2, ""), "a usage error with stdout closed");
+    assert_eq!(usage.stderr, format!("{USAGE}\n"), "a usage error with stdout closed: the usage line");
+    let missing = c.t.0.join("in/no-such-ticket.json");
+    error_line("a setup error with stdout closed", run_closed(&[missing.to_str().unwrap(), "--check", l], true, false), "harness: error: the ticket file is missing or not a plain file");
     let o = run_closed(&[t, "--write", l], true, false);
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "--write with stdout closed");
     assert_eq!((fs::read(&c.lock).unwrap(), part_of(&c.lock).exists()), (good, false), "the lock is made whole, with no stdout line in it, and no .part remains");
     let o = run_closed(&[t, "--check", l], true, false);
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "--check with stdout closed");
+    // Round 6, B1: a changed AC is still refused with its line, and the third pass is exit 0 with no
+    // line too.
+    set_ac(&c, &one_two_three());
+    refused(
+        "the ac-changed refusal with stdout closed",
+        run_closed(&[t, "--check", l], true, false),
+        &format!("ac-changed ticket=ac-t1 locked={H_ONE_TWO} now={H_ONE_TWO_THREE}"),
+    );
+    put(&c.t.0, "logs/ac-t1.pcp", pcp_bytes(H_ONE_TWO, H_ONE_TWO_THREE));
+    let o = run_closed(&[t, "--check", l, "--pcp", c.pcp.to_str().unwrap()], true, false);
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "changed-approved with stdout closed");
+    assert_eq!((fs::read(&c.lock).unwrap(), fs::read(&c.pcp).unwrap()), (lock_bytes("ac-t1", H_ONE_TWO), pcp_bytes(H_ONE_TWO, H_ONE_TWO_THREE)), "the pass writes nothing");
 }
 
 /// Round 5: a stderr that is closed before the verb starts is no error either. The refusal line, the
@@ -1478,7 +1497,10 @@ fn ac_lock_an_argument_that_is_not_utf8_is_refused_by_the_binary() {
 /// below, and each of the nine is a numbered line of the doc's list. So a tenth setup line in the module,
 /// or one dropped from the doc, turns this red. The doc also says what the round asked for: which exit 2
 /// paths leave the lock made and the two exit 2 lines that are not the verb's (B1), that the part is
-/// removed once (B2), and what a closed standard stream does (B3).
+/// removed once (B2), and what a closed standard stream does (B3). Round 6 adds its two text findings.
+/// The doc holds the words that replaced each false sentence, and neither the doc nor the module holds
+/// that sentence again: a closed stdout changes no exit code, and only a pass prints no line (B1); a
+/// fifo swapped in after the lookup does not fail the open (B2).
 #[test]
 fn ac_lock_doc_exit_2_list_is_the_module_list() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -1546,7 +1568,64 @@ fn ac_lock_doc_exit_2_list_is_the_module_list() {
         assert!(doc.contains(needle), "the doc holds {needle}");
     }
     // B3: a closed standard stream, and one that cannot be written.
-    for needle in ["## Standard streams", "closed before the verb starts", "exits 0 and prints nothing", "each exit code stays", "exit 101"] {
+    for needle in ["## Standard streams", "closed before the verb starts", "each exit code stays", "exit 101"] {
         assert!(doc.contains(needle), "the doc holds {needle}");
     }
+    // Round 6, B1: a closed stdout changes no exit code. Only a pass (exit 0) prints no line; a refusal,
+    // a usage error and a setup error keep their exit code and their stderr line.
+    for needle in [
+        "the exit code is unchanged, and a pass (exit 0) prints no line",
+        "error still exits 2 with its line",
+        "nothing tells unchanged from changed-approved",
+        "prints no line and keeps its exit 0",
+    ] {
+        assert!(doc.contains(needle), "the doc holds {needle}");
+    }
+    // The sentence B1 replaces, that the verb exits 0 with stdout closed, is in neither text again.
+    for (name, text) in [("the doc", &doc), ("the module", &src)] {
+        for old in ["exits 0 and prints nothing", "exits 0 with no line", "gives exit 0 with no line"] {
+            assert!(!text.contains(old), "{name} holds a sentence of round 5 again: {old}");
+        }
+    }
+    // Round 6, B2: a fifo swapped in after the lookup does not fail the open and is not waited on.
+    for needle in [
+        "A fifo swapped in after the lookup does not fail the open",
+        "returns at once",
+        "With no writer the read gives no bytes",
+        "With a writer that has written nothing the read fails",
+        "are read and judged like those of a file",
+    ] {
+        assert!(doc.contains(needle), "the doc holds {needle}");
+    }
+    // The sentence B2 replaces said that a link and a fifo fail the open alike.
+    assert!(!doc.contains("a fifo swapped in after the lookup fails"), "the doc says again that a swapped-in fifo fails the open");
+    assert!(!src.contains("so a link or a fifo swapped"), "the module says again that a swapped-in fifo fails the open");
+}
+
+/// Round 6, N1: the part is removed once. The end where a second removal matters, the link made and the
+/// removal failed, no run of the binary can plant without a race: a second removal that worked would
+/// delete the part the verb just said stays, and no output would tell. So the source is read. The code
+/// lines of `ac_lock.rs` name `remove_file` once, and on a line inside `write_lock`. The unit test of the
+/// module judges what `settled` answers for the results it is given; the doc test holds the sentence of
+/// the doc. Mutant: put the second remove back after `settled`, in `write_lock` or in a helper of its
+/// own, and this test turns red.
+#[test]
+fn ac_lock_the_part_is_removed_once() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let src = fs::read_to_string(root.join("core/rust/harness/src/ac_lock.rs")).expect("ac_lock.rs is committed");
+    let lines: Vec<&str> = src.lines().collect();
+    // The 1-based lines of the code that name `remove_file`, each use counted. A comment line may name it.
+    let mut uses: Vec<usize> = Vec::new();
+    for (n, l) in lines.iter().enumerate() {
+        if l.trim_start().starts_with("//") {
+            continue;
+        }
+        for _ in 0..l.matches("remove_file").count() {
+            uses.push(n + 1);
+        }
+    }
+    assert_eq!(uses.len(), 1, "ac_lock.rs names remove_file on the lines {uses:?}, once expected");
+    let at = |head: &str| lines.iter().position(|l| l.starts_with(head)).unwrap_or_else(|| panic!("{head} is in the module"));
+    let (from, to) = (at("fn write_lock("), at("fn settled("));
+    assert!(from < uses[0] && uses[0] <= to, "the one removal, on line {}, is inside write_lock", uses[0]);
 }

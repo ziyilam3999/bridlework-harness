@@ -92,8 +92,12 @@ folder and a fifo are not regular. So are two more cases: the lookup fails with 
 not-found (a parent folder this user cannot search, a parent that is a plain file), or the regular file
 cannot be opened or read (a file without read permission for this user). A lookup that finds nothing is
 the `no-lock` or `no-pcp` of the Refusal list. A symbolic link in the path to the file is followed. The
-file is opened with `O_NOFOLLOW` and `O_NONBLOCK`, so a link or a fifo swapped in after the lookup fails
-the open. A file named by a hard link is regular and is accepted.
+file is opened with `O_NOFOLLOW` and `O_NONBLOCK`. A symbolic link swapped in after the lookup fails
+the open. A fifo swapped in after the lookup does not fail the open and is not waited on: the open
+returns at once. With no writer the read gives no bytes, which the shape check refuses (`lock-shape` or
+`pcp-shape`). With a writer that has written nothing the read fails with EAGAIN (`lock-not-regular`
+or `pcp-not-regular`). Bytes that a writer puts in the fifo are read and judged like those of a file
+(Not covered). A file named by a hard link is regular and is accepted.
 
 ## `--write`
 
@@ -131,15 +135,18 @@ ac-lock: changed-approved ticket=<id> pcp=<approved_by> now=<hex>
 never reads the pcp file: `--pcp` may hold a valid record, a record for another hash, a damaged record,
 a folder or nothing at all, and the answer is still the unchanged line.
 
-A closed stdout changes the first sentence: the verb then exits 0 and prints nothing (Standard streams).
+With stdout closed the exit code is unchanged, and a pass (exit 0) prints no line. A refusal or an
+error still prints its stderr line (Standard streams).
 
 ## Standard streams
 
 A stream that is closed before the verb starts (`>&-` for stdout, `2>&-` for stderr) is no error: the
 standard library takes a write to it as done.
 
-- stdout closed: the verb exits 0 and prints nothing. The exit code alone says written, unchanged or
-  changed-approved. At `--write` the lock is made whole: the stdout line lands in no file.
+- stdout closed: the exit code is unchanged, and a pass (exit 0) prints no line. A refusal still
+  exits 1 with its stderr line, and a usage error or a setup error still exits 2 with its line.
+  After exit 0 nothing tells unchanged from changed-approved. At `--write` the lock is made whole:
+  the stdout line lands in no file.
 - stderr closed: the refusal line, the usage line and an error line are lost, and each exit code stays.
 
 A stream that exists but cannot be written to (a pipe whose reader is gone, a full disk) is another
@@ -264,11 +271,12 @@ exit 2 with `harness: error: ticket ac-lock is not available on this platform`.
 - The content of a Plan Change Proposal beyond its shape and the two hashes: the reason is not recorded
   here.
 - A folder is never made: the folder of the lock must exist.
-- A swap of the lock or pcp file for a regular file between the lookup and the open: not caught; the
-  bytes read are judged.
-- A standard stream that is closed or cannot be written is not reported to the caller as such: a closed
-  stdout gives exit 0 with no line, and a stderr line that cannot be written ends the process with the
-  exit 101 of a panic (Standard streams). Only the exit code is left then.
+- A swap of the lock or pcp file between the lookup and the open: for a regular file, or for a fifo
+  that a writer feeds with a whole record (Reading the two files). Not caught; the bytes read are
+  judged.
+- A standard stream that is closed or cannot be written is not reported to the caller as such: a pass
+  with stdout closed prints no line and keeps its exit 0, and a stderr line that cannot be written
+  ends the process with the exit 101 of a panic (Standard streams). Only the exit code is left then.
 - `--check` does not rewrite the lock after an approved change, so an approved ticket stays approved as
   long as the pcp file stays beside the lock.
 - Intake, the gate, the lane claim and the ticket contract: none of them change. `harness ticket gate`

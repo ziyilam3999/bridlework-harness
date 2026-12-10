@@ -6,11 +6,11 @@
 //! `--check` writes nothing. An unchanged list answers at once and never reads the pcp file.
 //! Exit codes: 0 written, unchanged or changed-approved (one stdout line); 1 refused; 2 usage or setup
 //! error. A caller treats every non-zero exit as a refusal. A standard stream that is closed before the
-//! verb starts changes only what is printed: the verb exits 0 with no line when stdout is closed, and
-//! keeps its exit code when stderr is closed (`docs/ac-lock.md`, Standard streams). The verb's own
-//! refusal and setup lines are one stderr line with no path. A ticket the strict reader refuses gets the
-//! reader's error text after the prefix, on one line: each control character and each of U+2028 and
-//! U+2029 in that text is printed as a space. That text can hold ticket content, so also a path.
+//! verb starts changes only what is printed, never the exit code: with stdout closed a pass (exit 0)
+//! prints no line, and with stderr closed its lines are lost (`docs/ac-lock.md`, Standard streams). The
+//! verb's own refusal and setup lines are one stderr line with no path. A ticket the strict reader refuses
+//! gets the reader's error text after the prefix, on one line: each control character and each of U+2028
+//! and U+2029 in that text is printed as a space. That text can hold ticket content, so also a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -156,25 +156,31 @@ fn ac_hash(list: &[String]) -> String {
 /// link, a folder, a fifo), the lookup fails with an error other than not-found, or the regular file
 /// cannot be opened or read. The lookup does not follow a symbolic link on the record's own name: a link
 /// of that name is not regular, also when it points at a regular file. A symbolic link in the path to the
-/// record is followed. The file is opened with `O_NOFOLLOW` and `O_NONBLOCK`, so a link or a fifo swapped
-/// in after the lookup fails the open instead of being followed or waited on. A hard link is a regular
-/// file.
+/// record is followed. The file is opened with `O_NOFOLLOW` and `O_NONBLOCK`. A link swapped in after the
+/// lookup fails the open and is not followed. A fifo swapped in after the lookup does not fail the open
+/// and is not waited on, so what the read gives is judged: with no writer it gives no bytes, which
+/// `locked` and `proposal` refuse; with a writer that has written nothing it fails with EAGAIN, which
+/// is `not_regular`; what a writer puts in the fifo is read like the bytes of a file. A hard link is a
+/// regular file.
 fn read_record(path: &Path, missing: &'static str, not_regular: &'static str) -> Result<Vec<u8>, &'static str> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing),
         _ => return Err(not_regular),
     }
+    open_read(path).map_err(|_| not_regular)
+}
+
+/// Opens the path for reading without following a link on its own name and without waiting on a fifo, and
+/// reads it no further than one byte over the cap. The error, if any, is the caller's to name.
+fn open_read(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let read = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(crate::open_flags::OPEN_NOFOLLOW_NONBLOCK)
         .open(path)
         .and_then(|f| f.take(MAX_RECORD_BYTES as u64 + 1).read_to_end(&mut bytes));
-    if read.is_err() {
-        return Err(not_regular);
-    }
-    Ok(bytes)
+    read.map(|_| bytes)
 }
 
 /// The `key=value` lines of a record. Err: over the byte cap, not UTF-8, a carriage return anywhere, no
@@ -394,5 +400,89 @@ mod tests {
         for (name, out, want) in cases {
             assert_eq!(said(out), want, "{name}");
         }
+    }
+
+    /// Round 6, B2: what the open and the read give on a fifo, so that the comment of `read_record` and
+    /// the doc say what the code does. No run of the binary can plant a fifo behind the lookup, which
+    /// refuses a fifo on the name at once, so the step after it (`open_read`) is run here. The open is
+    /// not waited on. With no writer the read gives no bytes, which neither record shape accepts; with a
+    /// writer that has written nothing the read fails, with EAGAIN; what a writer puts in the fifo is
+    /// read and judged like the bytes of a file. A link fails the open. Each call runs in a thread of its
+    /// own against a deadline, so an open that waited turns this red, not into a hang. Mutant, each seen
+    /// red: open without `O_NONBLOCK` and the no-writer call passes its deadline; a failed read swallowed
+    /// and the idle-writer call answers `Ok`; a read cut short and the fed fifo comes back cut; open
+    /// without `O_NOFOLLOW` and the link is read.
+    #[test]
+    fn a_fifo_behind_the_lookup_is_not_waited_on() {
+        use super::{locked, open_read, proposal, read_record};
+        use crate::open_flags::{O_NONBLOCK, OPEN_NOFOLLOW_NONBLOCK};
+        use std::io::{ErrorKind, Write};
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::path::{Path, PathBuf};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        /// `open_read` on the path, from a thread of its own: its answer, or `None` when none came in
+        /// time. The deadline only turns a hang into a failure.
+        fn read(path: &Path) -> Option<std::io::Result<Vec<u8>>> {
+            let (tx, rx) = mpsc::channel();
+            let path = path.to_path_buf();
+            std::thread::spawn(move || {
+                let _ = tx.send(open_read(&path));
+            });
+            rx.recv_timeout(Duration::from_secs(60)).ok()
+        }
+
+        /// The answer of `open_read`, or the test fails naming the hang.
+        fn answered(name: &str, path: &Path) -> std::io::Result<Vec<u8>> {
+            read(path).unwrap_or_else(|| panic!("{name}: the open and the read did not answer in 60 s"))
+        }
+
+        /// Removes the folder also when an assertion fails.
+        struct Clean(PathBuf);
+
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ac-lock-unit-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _clean = Clean(dir.clone());
+        let fifo = dir.join("record");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success(), "mkfifo made the fifo");
+        assert_eq!(read_record(&fifo, "missing", "not regular"), Err("not regular"), "the lookup refuses a fifo on the name");
+
+        // No writer: the open returns at once and the read gives no bytes, which no record shape accepts.
+        let none = answered("no writer", &fifo);
+        assert!(none.unwrap().is_empty(), "no writer: the read gives no bytes");
+        assert!(locked(&[]).is_err(), "no bytes are no lock");
+        assert!(proposal(&[]).is_err(), "no bytes are no pcp");
+
+        // A writer that has the fifo open and has written nothing: the read fails.
+        let holder = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&fifo).unwrap();
+        let mut writer = std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(&fifo).unwrap();
+        let idle = answered("a writer that wrote nothing", &fifo);
+        assert_eq!(idle.unwrap_err().kind(), ErrorKind::WouldBlock, "a writer that wrote nothing: the read gets EAGAIN");
+
+        // What the writer puts in the fifo is read and judged like the bytes of a file. The first reader
+        // stays open: it keeps what the writer wrote after the writer closes.
+        let hex = "0123456789abcdef".repeat(4);
+        let record = format!("ticket=ac-t1\nac_sha256={hex}\n");
+        writer.write_all(record.as_bytes()).unwrap();
+        drop(writer);
+        let fed = answered("a fed fifo", &fifo).unwrap();
+        drop(holder);
+        assert_eq!(fed, record.as_bytes(), "a fed fifo: the bytes the writer put in");
+        assert_eq!(locked(&fed), Ok(("ac-t1", hex.as_str())), "a fed fifo: judged like the bytes of a file");
+
+        // A link fails the open. Planted twin: the regular file behind it is read whole.
+        let file = dir.join("record.file");
+        std::fs::write(&file, record.as_bytes()).unwrap();
+        let link = dir.join("record.link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(answered("a link", &link).is_err(), "a link fails the open");
+        assert_eq!(answered("a regular file", &file).unwrap(), record.as_bytes(), "a regular file is read whole");
     }
 }
