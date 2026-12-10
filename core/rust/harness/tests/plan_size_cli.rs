@@ -317,16 +317,24 @@ fn size_one_docs_path_is_m() {
     let b = base(&r);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("src/a.rs", "fn a() {}\n"), ("keep.txt", "k\n"), ("docs/x.md", "# x\n")]);
-    assert_eq!(rule(&r, &t, &b, &h), line("docs/x.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
+    // Each case is compared and its failure kept, so one run names every case that is red.
+    let mut failed: Vec<String> = Vec::new();
+    let mut check = |what: &str, got: String, want: String| {
+        if got != want {
+            failed.push(format!("{what}\n got: {got:?}\nwant: {want:?}"));
+        }
+    };
+    check("docs/x.md added", rule(&r, &t, &b, &h), line("docs/x.md", "A", false, false) + &summary(&b, &h, sum("M", "S", 1)));
     let h2 = commit_all(&r.dir, &[("docs/x.md", "# x\n"), ("README.md", "one\n")]);
-    assert_eq!(rule(&r, &t, &h, &h2), line("README.md", "A", false, false) + &summary(&h, &h2, sum("M", "S", 1)));
+    check("README.md added", rule(&r, &t, &h, &h2), line("README.md", "A", false, false) + &summary(&h, &h2, sum("M", "S", 1)));
     let h3 = commit_all(&r.dir, &[("README.md", "two\n")]);
-    assert_eq!(rule(&r, &t, &h2, &h3), line("README.md", "M", false, false) + &summary(&h2, &h3, sum("M", "S", 1)));
+    check("README.md modified", rule(&r, &t, &h2, &h3), line("README.md", "M", false, false) + &summary(&h2, &h3, sum("M", "S", 1)));
     let h4 = commit_all(&r.dir, &[("docs/tests/x.md", "# t\n")]);
-    assert_eq!(rule(&r, &t, &h3, &h4), line("docs/tests/x.md", "A", false, false) + &summary(&h3, &h4, sum("M", "S", 1)), "a test folder under docs holds no test file");
+    check("a test folder under docs holds no test file", rule(&r, &t, &h3, &h4), line("docs/tests/x.md", "A", false, false) + &summary(&h3, &h4, sum("M", "S", 1)));
     // A test file under docs is counted as a new test file; it is not a code file.
     let h5 = commit_all(&r.dir, &[("docs/tests/x.rs", "fn t() {}\n")]);
-    assert_eq!(rule(&r, &t, &h4, &h5), line("docs/tests/x.rs", "A", true, false) + &summary(&h4, &h5, Sum { tests: 1, ..sum("M", "S", 1) }));
+    check("docs/tests/x.rs added", rule(&r, &t, &h4, &h5), line("docs/tests/x.rs", "A", true, false) + &summary(&h4, &h5, Sum { tests: 1, ..sum("M", "S", 1) }));
+    assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// M: one added path is M when it is a new test file or a new Rust module; each pattern is seen, and a
@@ -348,6 +356,8 @@ fn size_one_added_test_or_module_is_m() {
         ("src/c.test.ts.snap", false, false, "a second dot after the ending"),
         ("core/srcb/b.rs", false, false, "a folder that only starts with src"),
     ];
+    // Each case is compared and its failure kept, so one run names every case that is red.
+    let mut failed: Vec<String> = Vec::new();
     for (path, test, module, what) in cases {
         let r = repo();
         let b = base(&r);
@@ -355,8 +365,13 @@ fn size_one_added_test_or_module_is_m() {
         let h = commit_all(&r.dir, &[(path, "x\n")]);
         let computed = if test || module { "M" } else { "S" };
         let want = Sum { tests: usize::from(test), modules: usize::from(module), ..sum(computed, "S", 1) };
-        assert_eq!(rule(&r, &t, &b, &h), line(path, "A", test, module) + &summary(&b, &h, want), "{path}: {what}");
+        let want = line(path, "A", test, module) + &summary(&b, &h, want);
+        let got = rule(&r, &t, &b, &h);
+        if got != want {
+            failed.push(format!("{path}: {what}\n got: {got:?}\nwant: {want:?}"));
+        }
     }
+    assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
     // A `.md` path in a tests folder is not a test file, and is not a code file either: M.
     let r = repo();
     let b = base(&r);

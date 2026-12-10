@@ -14,8 +14,8 @@
 //! (`refs/remotes/origin/HEAD` resolved to its target), from local refs only: no fetch, no network. One stdout line;
 //! exit 0 current, 1 behind or diverged, 2 usage or the checkout cannot be judged (one fixed stderr line, git's own
 //! stderr is not passed through).
-//! `harness plan size` (Unix, read only; `docs/plan-size.md` is the contract) gives a diff between two commits a size S, M
-//! or L from its changed paths. The ticket's `size` and an override may raise it; an override that lowers is refused.
+//! `harness plan size` (Unix; `docs/plan-size.md` is the contract) reads the repo only; its one write is the `--log` append
+//! of an accepted override. It gives a diff between two commits a size S, M or L from its changed paths. The ticket's `size` and an override may raise it; an override that lowers is refused.
 
 use crate::plan_index::{self, Row, State};
 use crate::ticket::Ticket;
