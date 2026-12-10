@@ -2,6 +2,11 @@
 //! scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else.
 //! Dry run unless `--apply`.
 //!
+//! Part 2 (`--quarantine`, below under "the quarantine part"): old session entries of the quarantine dir are deleted
+//! whole unless a keep applies (a live linked work tree, a live lane name, something unreadable, another device), and
+//! the cargo-tagged `target` and `node_modules` folders of the quarantine dir are deleted where no whole delete covers
+//! them. The same run lock, live set, single-thread guard, record and exit rules; one total line counts both parts.
+//!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
 //! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp` (the target
 //! of a link on its way included), a local remote's path, an alternates line's store (read as git reads the line;
@@ -41,7 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use Verdict::{Delete, Keep};
 
-pub const USAGE: &str = "usage: harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--apply --record <abs file>] [--ts-ms <n>]";
+pub const USAGE: &str = "usage: harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--quarantine] [--apply --record <abs file>] [--ts-ms <n>] | harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --quarantine [--apply --record <abs file>] [--ts-ms <n>]";
 
 /// Fixed cap on entries visited by the walk of the job tmp (depth 1 and 2). Over it: exit 3, nothing deleted. It is
 /// the only walk cap that stops the run.
@@ -65,6 +70,26 @@ const LIVE_DEPTH: usize = 4;
 const GIT_DIR_SIZE_CAP: usize = 2_000_000;
 const GIT_FAILED: &str = "git-failed";
 const UNREADABLE: &str = "unreadable";
+/// Folders below the top of one old entry that the keep walk enters at most. A folder at that depth holding any
+/// entry keeps the whole entry `unreadable`.
+const MAX_ENTRY_DEPTH: usize = 24;
+/// Counted entries of one keep walk. Over it: THAT entry is kept `unreadable` and the run goes on.
+const MAX_ENTRY_VISITED: usize = 500_000;
+/// Entries one size walk visits at most (an old entry, or a build-output match). Over it the verdict is unchanged
+/// and `bytes` is a lower bound.
+const MAX_SIZE_VISITED: usize = 2_000_000;
+/// Entries the build-output walk of one top-level entry of the quarantine dir visits at most (the cap of
+/// `quarantine drop-build`). Over it: no build output of that entry is deleted (`keep over-cap`).
+const MAX_BUILD_VISITED: usize = 200_000;
+/// Build-output matches one top-level entry holds at most (the cap of `quarantine drop-build`). Over it: the same.
+const MAX_BUILD_MATCHES: usize = 1000;
+/// A build-output match lies at most this many levels below the quarantine dir (a top-level `node_modules` is 1).
+const MAX_BUILD_DEPTH: usize = 16;
+/// The most bytes of one `.git` file or `worktrees/<name>/gitdir` record that is read.
+const GITFILE_CAP: usize = 64 << 10;
+const OTHER_DEVICE: &str = "other-device";
+const LINKED_WORKTREE: &str = "linked-worktree";
+const LIVE_LANE: &str = "live-lane";
 
 /// The walk caps of one run. The CLI passes `LIMITS`; an in-process test may pass smaller ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,8 +99,38 @@ pub struct Limits {
     pub link_visited: usize,
 }
 
-/// The production caps, the CLI constants above. Part 2 (`--quarantine`) adds its own.
+/// The production caps, the CLI constants above.
 pub const LIMITS: Limits = Limits { job_tmp_visited: MAX_JOB_TMP_VISITED, inner_visited: MAX_INNER_VISITED, link_visited: MAX_LINK_VISITED };
+
+/// The walk caps of the quarantine part (`--quarantine`). The CLI passes `QUARANTINE_LIMITS`; an in-process test may
+/// pass smaller ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuarantineLimits {
+    /// Folders below the top of one old entry that the keep walk enters at most.
+    pub entry_depth: usize,
+    /// Counted entries of one keep walk.
+    pub entry_visited: usize,
+    /// Entries of one size walk (an old entry, or a build-output match).
+    pub size_visited: usize,
+    /// Entries the build-output walk of one top-level entry visits at most.
+    pub build_visited: usize,
+    /// Build-output matches one top-level entry holds at most.
+    pub build_matches: usize,
+    /// TEST ONLY: the device each device check of the quarantine part compares against. `None` (what the CLI
+    /// passes): the device of the canonical quarantine dir. `Some(n)`: that number, so an in-process test can
+    /// make each folder read as another device (`keep other-device` needs a second file system otherwise).
+    pub home_dev: Option<u64>,
+}
+
+/// The production caps of the quarantine part, the constants above.
+pub const QUARANTINE_LIMITS: QuarantineLimits = QuarantineLimits {
+    entry_depth: MAX_ENTRY_DEPTH,
+    entry_visited: MAX_ENTRY_VISITED,
+    size_visited: MAX_SIZE_VISITED,
+    build_visited: MAX_BUILD_VISITED,
+    build_matches: MAX_BUILD_MATCHES,
+    home_dev: None,
+};
 
 /// A refusal or a stop: the exit code and the stderr line AFTER the `scratch: ` prefix. The line never carries a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +143,10 @@ pub struct CleanArgs {
     pub config: PathBuf,
     pub lanes_dir: PathBuf,
     pub lanes_config: PathBuf,
-    pub job_tmp: PathBuf,
+    /// The tmp folder of one job. `None` only for the quarantine-only form (`--quarantine` without `--job-tmp`).
+    pub job_tmp: Option<PathBuf>,
+    /// `--quarantine`: the quarantine part runs too (or alone, when `job_tmp` is `None`).
+    pub quarantine: bool,
     pub only: Vec<String>,
     pub apply: bool,
     pub record: Option<PathBuf>,
@@ -122,6 +180,7 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
         (None, None, None, None, None, None);
     let mut only: Vec<String> = Vec::new();
     let mut apply = false;
+    let mut quarantine = false;
     let mut it = a.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -152,6 +211,12 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
                 }
                 apply = true;
             }
+            "--quarantine" => {
+                if quarantine {
+                    return Err(usage_err("--quarantine was given twice"));
+                }
+                quarantine = true;
+            }
             s if s.starts_with("--") => return Err(usage_err("unknown option")),
             // the word is not echoed: it may be a path
             _ => return Err(usage_err("unexpected argument")),
@@ -177,13 +242,19 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
             return Err(usage_err(&format!("{flag} must be an absolute path with no `.` or `..` component")));
         }
     }
+    // one of the two parts must be named: `--job-tmp` (the job tmp part), or `--quarantine` alone. `--only` limits
+    // the job tmp part, so it needs `--job-tmp`.
+    if job_tmp.is_none() && (!quarantine || !only.is_empty()) {
+        return Err(usage_err("--job-tmp is required"));
+    }
     // `--job-tmp` is judged by the run, against the jobs root: any wrong shape (relative and `..` included) is the
     // one refusal that names the shape it must have.
     Ok(CleanArgs {
         config: PathBuf::from(req("config", config)?),
         lanes_dir: PathBuf::from(req("lanes-dir", lanes_dir)?),
         lanes_config: PathBuf::from(req("lanes-config", lanes_config)?),
-        job_tmp: PathBuf::from(req("job-tmp", job_tmp)?),
+        job_tmp: job_tmp.map(PathBuf::from),
+        quarantine,
         only,
         apply,
         record: record.map(PathBuf::from),
@@ -229,7 +300,13 @@ pub fn clean(args: &CleanArgs, limits: Limits) -> Run {
 /// with no thread and no timing luck. The step receives the candidate's path and runs only under `--apply`, only for
 /// items whose first verdict is a delete; everything else is the production code path, the delete included.
 pub fn clean_with_step_before_each_delete(args: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Run {
-    match run(args, limits, step) {
+    clean_with_all_limits(args, limits, QUARANTINE_LIMITS, step)
+}
+
+/// The run with the caps of both parts and the test seam step (the CLI passes `LIMITS` and `QUARANTINE_LIMITS`; an
+/// in-process test passes smaller ones). The step runs before each delete of either part.
+pub fn clean_with_all_limits(args: &CleanArgs, limits: Limits, qlimits: QuarantineLimits, step: &dyn Fn(&Path)) -> Run {
+    match run(args, limits, qlimits, step) {
         Ok(r) => r,
         Err(Halt(code, m, lines)) => Run { lines, code, stderr: Some(format!("scratch: {m}")) },
     }
@@ -237,8 +314,9 @@ pub fn clean_with_step_before_each_delete(args: &CleanArgs, limits: Limits, step
 
 /// `harness scratch clean ...` (the arguments after `scratch`). Exit 0 done (or everything kept); 2 refused (one
 /// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted), or the usage text for `harness scratch`
-/// alone or with another word; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp, the thread
-/// guard, a failed record append (these stop the run), or at least one failed delete (the run goes on).
+/// alone or with another word; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp or
+/// quarantine dir, the thread guard, a failed record append (these stop the run), or at least one failed delete (the
+/// run goes on).
 pub fn scratch_cmd(a: &[String]) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
         eprintln!("{USAGE}");
@@ -495,15 +573,27 @@ enum Outcome {
 
 // ---------------------------------------------------------------- the run
 
-fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
+fn run(a: &CleanArgs, limits: Limits, ql: QuarantineLimits, step: &dyn Fn(&Path)) -> Res<Run> {
     let mut lines: Vec<String> = Vec::new();
     // ---- refusals (exit 2): every check runs before anything is read for a verdict, let alone deleted
     let cfg = Config::load(&a.config).map_err(|e| halted(2, &lines, &format!("config unreadable ({e})")))?;
     let cleanup = cfg.cleanup();
-    let (Some(jobs_root_text), Some(busy_minutes)) = (cleanup.jobs_root.as_deref(), cleanup.busy_minutes) else {
-        let missing = if cleanup.jobs_root.is_none() { "cleanup.jobs_root" } else { "cleanup.busy_minutes" };
-        return refuse(&lines, &format!("{missing} is missing from the config"));
+    // the jobs root is required in each run (the run lock is taken on it); busy_minutes only with the job tmp part;
+    // the two quarantine keys only with --quarantine
+    let Some(jobs_root_text) = cleanup.jobs_root.as_deref() else {
+        return refuse(&lines, "cleanup.jobs_root is missing from the config");
     };
+    if a.job_tmp.is_some() && cleanup.busy_minutes.is_none() {
+        return refuse(&lines, "cleanup.busy_minutes is missing from the config");
+    }
+    if a.quarantine {
+        if cleanup.quarantine_dir.is_none() {
+            return refuse(&lines, "cleanup.quarantine_dir is missing from the config");
+        }
+        if cleanup.quarantine_age_days.is_none() {
+            return refuse(&lines, "cleanup.quarantine_age_days is missing from the config");
+        }
+    }
     let jobs_root = canonical_dir(&lines, "jobs root", Path::new(jobs_root_text))?;
     if jobs_root == Path::new("/") {
         return refuse(&lines, "jobs root may not be the filesystem root");
@@ -519,13 +609,31 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     let lanes_dir = a.lanes_dir.canonicalize().map_err(|_| halted(2, &lines, "lanes dir missing"))?;
     let lanes_cfg = Config::load(&a.lanes_config).map_err(|_| halted(2, &lines, "lanes config unreadable"))?;
     let cap = lanes_cfg.lane_count().min(999_999_999) as u32;
-    let job_tmp = job_tmp_shape(&lines, &jobs_root, &a.job_tmp)?;
+    let job_tmp = match &a.job_tmp {
+        Some(given) => Some(job_tmp_shape(&lines, &jobs_root, given)?),
+        None => None,
+    };
     let mut record_roots: Vec<PathBuf> = vec![jobs_root.clone(), lanes_dir.clone()];
     let mut local_roots: Vec<PathBuf> = vec![jobs_root.clone()];
+    let mut qdir: Option<PathBuf> = None;
     if let Some(q) = cleanup.quarantine_dir.as_deref() {
         let q = canonical_dir(&lines, "quarantine dir", Path::new(q))?;
+        // judged like the jobs root, but only when --quarantine walks it; a job-tmp-only run reads the key as before
+        if a.quarantine {
+            if q == Path::new("/") {
+                return refuse(&lines, "quarantine dir may not be the filesystem root");
+            }
+            if inside_git_work_tree(&q) {
+                return refuse(&lines, "quarantine dir is inside a git work tree");
+            }
+            // whole path components of the canonical paths: neither may equal or lie inside the other
+            if q.starts_with(&jobs_root) || jobs_root.starts_with(&q) {
+                return refuse(&lines, "jobs root and quarantine dir nest");
+            }
+        }
         record_roots.push(q.clone());
-        local_roots.push(q);
+        local_roots.push(q.clone());
+        qdir = Some(q);
     }
     let out_dir = canonical_dir(&lines, "the temp folder", &std::env::temp_dir())?;
     if out_dir.starts_with(&jobs_root) {
@@ -554,77 +662,115 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
     }
     // ---- the live set, then the walk (read only, complete before the first verdict)
     let live = read_live(&lanes_dir, cap).map_err(|_| Halt(3, "lanes unreadable".to_string(), Vec::new()))?;
-    let mut cands = walk_job_tmp(&lines, &job_tmp, limits.job_tmp_visited)?;
-    let mut alt = Alternates { unreadable: false, sources: Vec::new(), ids: HashSet::new() };
-    for c in &mut cands {
-        match read_alternates(c, limits.link_visited) {
-            Ok(list) => {
-                c.depends = !list.is_empty();
-                alt.sources.extend(list);
+    // the top-level names of the quarantine dir, in byte order, read before the first verdict of either part
+    let qtops: Vec<OsString> = match (&qdir, a.quarantine) {
+        (Some(q), true) => sorted_names(q).map_err(|_| halted(3, &lines, "the quarantine dir cannot be read; nothing was deleted"))?,
+        _ => Vec::new(),
+    };
+    let mut delete = 0usize;
+    let mut kept = 0usize;
+    let mut failed = 0usize;
+    let mut freed = 0u64;
+    // ---- part 1: the job tmp, one line per candidate, in byte order of the rel path
+    if let Some(job_tmp) = &job_tmp {
+        let busy_minutes = cleanup.busy_minutes.unwrap_or(0); // refused above when the part runs without it
+        let mut cands = walk_job_tmp(&lines, job_tmp, limits.job_tmp_visited)?;
+        let mut alt = Alternates { unreadable: false, sources: Vec::new(), ids: HashSet::new() };
+        for c in &mut cands {
+            match read_alternates(c, limits.link_visited) {
+                Ok(list) => {
+                    c.depends = !list.is_empty();
+                    alt.sources.extend(list);
+                }
+                Err(()) => alt.unreadable = true,
             }
+        }
+        // every repo folder under the job tmp, at any depth (the scan enters no link and reads no `.git` file), a
+        // nested one inside a kept clone, a bare repo or a `.git` folder included: a borrower below depth 2 is not a
+        // candidate, and the clone it borrows from must stay. An incomplete scan keeps every clone that checks 1 to
+        // 4 did not already keep.
+        match scan_alternates(job_tmp, limits.job_tmp_visited, limits.link_visited) {
+            Ok(list) => alt.sources.extend(list),
             Err(()) => alt.unreadable = true,
         }
-    }
-    // every repo folder under the job tmp, at any depth (the scan enters no link and reads no `.git` file), a nested
-    // one inside a kept clone, a bare repo or a `.git` folder included: a borrower below depth 2 is not a candidate,
-    // and the clone it borrows from must stay. An incomplete scan keeps every clone that checks 1 to 4 did not
-    // already keep.
-    match scan_alternates(&job_tmp, limits.job_tmp_visited, limits.link_visited) {
-        Ok(list) => alt.sources.extend(list),
-        Err(()) => alt.unreadable = true,
-    }
-    alt.identify();
-    let x = Ctx { busy_minutes, now_ms: a.ts_ms, only: a.only.clone(), local_roots, alt, limits, out_dir };
-    // ---- one line per candidate, in byte order of the rel path
-    let (mut delete, mut kept, mut failed, mut freed) = (0usize, 0usize, 0usize, 0u64);
-    for c in &cands {
-        if !a.only.is_empty() && !a.only.iter().any(|o| o.as_bytes() == c.comps[0].as_bytes()) {
-            continue; // --only limits the run to the depth-1 entries it names
-        }
-        let name = shown(&c.rel);
-        let (verdict, bytes) = judge(c, &x, &live, true);
-        let mut outcome = match verdict {
-            Delete => Outcome::Delete,
-            Keep(r) => Outcome::Keep(r),
-        };
-        if outcome == Outcome::Delete && a.apply {
-            step(&c.path); // the TEST SEAM: after the verdict, before the pre-delete re-check
-            let live_now = read_live(&lanes_dir, cap).map_err(|_| halted(3, &lines, "lanes unreadable"))?;
-            // the pre-delete re-check, in order: the live set (and the live names), the verdict again, the dev/ino chain
-            let hit = live_hit(c, &live_now, limits.inner_visited);
-            if hit == Ok(true) {
-                outcome = Outcome::Keep("live-lane");
-            } else if hit.is_err() || judge(c, &x, &live_now, false).0 != Delete || !chain_ok(&c.chain) {
-                outcome = Outcome::Keep("changed");
-            } else {
-                // the thread guard runs right before THIS delete, after the lane re-read (the delete changes the
-                // process working directory); a run that tries no delete never calls it
-                if refuse_unless_single_thread().is_err() {
-                    return cannot(&lines, "a delete needs a process with one thread (the delete changes the process working folder); nothing more was deleted");
-                }
-                if delete_cand(&job_tmp, c).is_err() {
-                    outcome = Outcome::Failed;
+        alt.identify();
+        let x = Ctx { busy_minutes, now_ms: a.ts_ms, only: a.only.clone(), local_roots, alt, limits, out_dir };
+        for c in &cands {
+            if !a.only.is_empty() && !a.only.iter().any(|o| o.as_bytes() == c.comps[0].as_bytes()) {
+                continue; // --only limits the run to the depth-1 entries it names
+            }
+            let name = shown(&c.rel);
+            let (verdict, bytes) = judge(c, &x, &live, true);
+            let mut outcome = match verdict {
+                Delete => Outcome::Delete,
+                Keep(r) => Outcome::Keep(r),
+            };
+            if outcome == Outcome::Delete && a.apply {
+                step(&c.path); // the TEST SEAM: after the verdict, before the pre-delete re-check
+                let live_now = read_live(&lanes_dir, cap).map_err(|_| halted(3, &lines, "lanes unreadable"))?;
+                // the pre-delete re-check, in order: the live set (and the live names), the verdict again, the dev/ino chain
+                let hit = live_hit(c, &live_now, limits.inner_visited);
+                if hit == Ok(true) {
+                    outcome = Outcome::Keep(LIVE_LANE);
+                } else if hit.is_err() || judge(c, &x, &live_now, false).0 != Delete || !chain_ok(&c.chain) {
+                    outcome = Outcome::Keep("changed");
+                } else {
+                    // the thread guard runs right before THIS delete, after the lane re-read (the delete changes the
+                    // process working directory); a run that tries no delete never calls it
+                    if refuse_unless_single_thread().is_err() {
+                        return cannot(&lines, "a delete needs a process with one thread (the delete changes the process working folder); nothing more was deleted");
+                    }
+                    if delete_cand(job_tmp, &c.comps).is_err() {
+                        outcome = Outcome::Failed;
+                    }
                 }
             }
-        }
-        let word = match outcome {
-            Outcome::Failed => "failed".to_string(),
-            Outcome::Delete if !a.apply => "would-delete".to_string(),
-            Outcome::Delete => "deleted".to_string(),
-            Outcome::Keep(r) => format!("keep {r}"),
-        };
-        let line = format!("item scratch clone {name} bytes={bytes} {word}");
-        emit(&mut lines, &mut record, &line)?;
-        match outcome {
-            Outcome::Delete => {
-                delete += 1;
-                freed = freed.saturating_add(bytes);
+            let word = match outcome {
+                Outcome::Failed => "failed".to_string(),
+                Outcome::Delete if !a.apply => "would-delete".to_string(),
+                Outcome::Delete => "deleted".to_string(),
+                Outcome::Keep(r) => format!("keep {r}"),
+            };
+            let line = format!("item scratch clone {name} bytes={bytes} {word}");
+            emit(&mut lines, &mut record, &line)?;
+            match outcome {
+                Outcome::Delete => {
+                    delete += 1;
+                    freed = freed.saturating_add(bytes);
+                }
+                Outcome::Failed => failed += 1,
+                Outcome::Keep(_) => kept += 1,
             }
-            Outcome::Failed => failed += 1,
-            Outcome::Keep(_) => kept += 1,
         }
     }
-    let free = lane::free_bytes(&job_tmp).unwrap_or(0);
+    // ---- part 2: the quarantine dir, after the job tmp lines; --only does not limit it
+    if let (Some(qdir), true) = (&qdir, a.quarantine) {
+        let home = ql.home_dev.unwrap_or_else(|| fs::symlink_metadata(qdir).map_or(0, |m| m.dev()));
+        let mut q = Quarantine {
+            a,
+            qdir,
+            home,
+            age_days: cleanup.quarantine_age_days.unwrap_or(0), // refused above when missing
+            lanes_dir: &lanes_dir,
+            cap,
+            limits: ql,
+            step,
+            live: &live,
+            lines: &mut lines,
+            record: &mut record,
+        };
+        let t = quarantine_run(&mut q, &qtops)?;
+        delete += t.delete;
+        kept += t.kept;
+        failed += t.failed;
+        freed = freed.saturating_add(t.freed);
+    }
+    // the free space of the job tmp when it is given, else that of the quarantine dir
+    let free = match (&job_tmp, &qdir) {
+        (Some(j), _) => lane::free_bytes(j).unwrap_or(0),
+        (None, Some(q)) if a.quarantine => lane::free_bytes(q).unwrap_or(0),
+        _ => 0,
+    };
     let mode = if a.apply { "apply" } else { "dry-run" };
     let total = format!("total mode={mode} delete={delete} kept={kept} failed={failed} bytes={freed} free_bytes={free}");
     emit(&mut lines, &mut record, &total)?;
@@ -646,15 +792,691 @@ fn emit(lines: &mut Vec<String>, record: &mut Option<File>, line: &str) -> Res<(
     Ok(())
 }
 
-/// Delete one candidate through the engine's no-follow delete path: the canonical job tmp is entered by its path, each
+/// Delete one entry through the engine's no-follow delete path: the canonical root is entered by its path, each
 /// folder below it by a chdir verified against its no-follow stat. The working directory is restored when that is
 /// possible (a failed restore is ignored).
-fn delete_cand(job_tmp: &Path, c: &Cand) -> Result<(), ()> {
+fn delete_cand(root: &Path, comps: &[OsString]) -> Result<(), ()> {
     let saved = std::env::current_dir().map_err(|_| ())?;
-    let (last, mids) = c.comps.split_last().ok_or(())?;
-    let walked = walk_and_delete(job_tmp, mids, last);
+    let (last, mids) = comps.split_last().ok_or(())?;
+    let walked = walk_and_delete(root, mids, last);
     let _ = std::env::set_current_dir(&saved);
     walked.map_err(|_| ())
+}
+
+// ---------------------------------------------------------------- the quarantine part (--quarantine)
+
+/// What the two parts of a run count.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    delete: usize,
+    kept: usize,
+    failed: usize,
+    freed: u64,
+}
+
+impl Tally {
+    fn count(&mut self, outcome: Outcome, bytes: u64) {
+        match outcome {
+            Outcome::Delete => {
+                self.delete += 1;
+                self.freed = self.freed.saturating_add(bytes);
+            }
+            Outcome::Failed => self.failed += 1,
+            Outcome::Keep(_) => self.kept += 1,
+        }
+    }
+}
+
+/// The item word of an outcome.
+fn word_of(outcome: Outcome, apply: bool) -> String {
+    match outcome {
+        Outcome::Failed => "failed".to_string(),
+        Outcome::Delete if !apply => "would-delete".to_string(),
+        Outcome::Delete => "deleted".to_string(),
+        Outcome::Keep(r) => format!("keep {r}"),
+    }
+}
+
+/// A link's own identity (a chain of one, the link itself): it is a link still, with the dev/ino it had when the
+/// run listed it.
+fn same_link(top: &(PathBuf, u64, u64)) -> bool {
+    fs::symlink_metadata(&top.0).is_ok_and(|m| m.file_type().is_symlink() && m.dev() == top.1 && m.ino() == top.2)
+}
+
+/// The components of a chain: the name of each of its folders, below the quarantine dir.
+fn chain_ids(chain: &[(PathBuf, u64, u64)]) -> Vec<OsString> {
+    chain.iter().map(|(p, _, _)| p.file_name().unwrap_or_default().to_os_string()).collect()
+}
+
+/// The rel path of components below the quarantine dir, as bytes (`/` between them).
+fn join_rel(comps: &[OsString]) -> Vec<u8> {
+    let mut rel = Vec::new();
+    for (i, c) in comps.iter().enumerate() {
+        if i > 0 {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(c.as_bytes());
+    }
+    rel
+}
+
+/// Everything the quarantine part of one run shares.
+struct Quarantine<'a> {
+    a: &'a CleanArgs,
+    /// The canonical quarantine dir.
+    qdir: &'a Path,
+    /// The device every device check compares against (that of the quarantine dir, or the test-only `home_dev`).
+    home: u64,
+    /// `cleanup.quarantine_age_days`: an entry is old `age_days` days after the date in its name.
+    age_days: u64,
+    lanes_dir: &'a Path,
+    /// The bound of the lane record names.
+    cap: u32,
+    limits: QuarantineLimits,
+    step: &'a dyn Fn(&Path),
+    /// The live ticket names read at the start of the run.
+    live: &'a [String],
+    lines: &'a mut Vec<String>,
+    record: &'a mut Option<File>,
+}
+
+/// Milliseconds after the epoch at 00:00:00 UTC of the civil date `y`-`m`-`d` (Howard Hinnant's `days_from_civil`).
+fn date_ms(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468) * 86_400_000
+}
+
+/// The civil year of the moment `ms` after the epoch.
+fn year_of(ms: u64) -> i64 {
+    // `civil_from_days`, the year alone
+    let days = (ms / 86_400_000) as i64 + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    y + i64::from(mp < 10)
+}
+
+/// Exactly eight lowercase hex digits.
+fn is_h8(b: &[u8]) -> bool {
+    b.len() == 8 && b.iter().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+}
+
+/// The date in the name of a session entry, as milliseconds after the epoch at 00:00:00 UTC (None for a name of
+/// another shape): `session-<h8>-job(dir|tmp)-<date>`, `orch-<h8>-(job)?tmp-<date>`, `orch-sa-checks-<date>`,
+/// `old-orch-(chats|tmp|jobtmp)-(<h8>-)?<date>`, where `<h8>` is eight lowercase hex digits and `<date>` is a real
+/// calendar day (`YYYYMMDD`) of a year from 2020 to `max_year`.
+fn session_date(name: &[u8], max_year: i64) -> Option<i64> {
+    let p: Vec<&[u8]> = name.split(|b| *b == b'-').collect();
+    let eq = |i: usize, w: &[u8]| p.get(i).is_some_and(|x| *x == w);
+    let in_ = |i: usize, words: &[&[u8]]| p.get(i).is_some_and(|x| words.contains(x));
+    let four = p.len() == 4 && ((eq(0, b"session") && is_h8(p[1]) && in_(2, &[b"jobdir", b"jobtmp"])) || (eq(0, b"orch") && is_h8(p[1]) && in_(2, &[b"tmp", b"jobtmp"])) || (eq(0, b"orch") && eq(1, b"sa") && eq(2, b"checks")));
+    let five = (p.len() == 4 || p.len() == 5) && eq(0, b"old") && eq(1, b"orch") && in_(2, &[b"chats", b"tmp", b"jobtmp"]) && (p.len() == 4 || is_h8(p[3]));
+    // both shapes end in the date
+    let date: &[u8] = if four || five { p[p.len() - 1] } else { return None };
+    if date.len() != 8 || !date.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| -> i64 { date[r].iter().fold(0, |n, b| n * 10 + i64::from(b - b'0')) };
+    let (y, m, d) = (num(0..4), num(4..6), num(6..8));
+    if y < 2020 || y > max_year || !(1..=12).contains(&m) {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let last = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][(m - 1) as usize];
+    (1..=last).contains(&d).then(|| date_ms(y, m as u32, d as u32))
+}
+
+/// The entry names of `dir` in byte order. A dir that is gone holds none; any other read failure is an error.
+fn sorted_names(dir: &Path) -> Result<Vec<OsString>, ()> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if not_found(&e) => return Ok(Vec::new()),
+        Err(_) => return Err(()),
+    };
+    let mut names: Vec<OsString> = Vec::new();
+    for ent in rd {
+        names.push(ent.map_err(|_| ())?.file_name());
+    }
+    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    Ok(names)
+}
+
+/// The bytes of one small regular file, opened without following a link and without blocking (a fifo does not block
+/// the open). `Ok(None)`: there is no such file. `Err(())`: it cannot be opened or read, is no regular file (a
+/// folder, a fifo) or is over the cap.
+fn read_small(p: &Path) -> Result<Option<Vec<u8>>, ()> {
+    let mut f = match OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(p) {
+        Ok(f) => f,
+        Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if !f.metadata().map_err(|_| ())?.is_file() {
+        return Err(());
+    }
+    let mut buf = Vec::new();
+    (&mut f).take(GITFILE_CAP as u64 + 1).read_to_end(&mut buf).map_err(|_| ())?;
+    if buf.len() > GITFILE_CAP {
+        return Err(());
+    }
+    Ok(Some(buf))
+}
+
+/// The bytes of the path one line names, as git trims it: nothing at the start, and space, tab, carriage return and
+/// line feed at the end.
+fn rtrim(buf: &[u8]) -> &[u8] {
+    let end = buf.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |i| i + 1);
+    &buf[..end]
+}
+
+/// The path a `.git` file names: the `gitdir: ` line, as bytes (the rest of that line, trimmed as git trims it). An
+/// empty line and a comment line come before it; any other first line, no such line, or an empty path is None: the
+/// file cannot be read as a gitfile.
+fn gitfile_path(buf: &[u8]) -> Option<Vec<u8>> {
+    for line in buf.split(|b| *b == b'\n') {
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let path = rtrim(line.strip_prefix(b"gitdir: ")?);
+        return (!path.is_empty()).then(|| path.to_vec());
+    }
+    None
+}
+
+/// The `worktrees/<name>/gitdir` records of the git dir `gitdir` (a `.git` folder or a bare repo): the name of each
+/// work tree and the bytes of its record, in byte order of the names. Each is taken from
+/// `<git dir>/worktrees/<name>` when it is relative. No `worktrees` folder names none. A folder that cannot be read,
+/// a record that cannot be read, is no regular file or is empty is an error.
+fn worktree_records(gitdir: &Path) -> Result<Vec<(OsString, Vec<u8>)>, ()> {
+    let wt = gitdir.join("worktrees");
+    let names = sorted_names(&wt)?;
+    let mut out = Vec::new();
+    for name in names {
+        if let Some(buf) = read_small(&wt.join(&name).join("gitdir"))? {
+            let path = rtrim(&buf);
+            if path.is_empty() {
+                return Err(());
+            }
+            out.push((name, path.to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// Does the path `raw` (absolute, or taken from `base`), resolved, lie outside the entry `real_entry` and exist?
+/// The target is canonicalised (`..` and links resolved) and compared by whole path components, not by a textual
+/// prefix of the spelling. A canonicalisation that finds nothing: the target is gone (`Ok(false)`). Any other
+/// canonicalisation failure is an error.
+fn target_outside(base: &Path, raw: &[u8], real_entry: &Path) -> Result<bool, ()> {
+    let raw = Path::new(OsStr::from_bytes(raw));
+    let full = if raw.is_absolute() { raw.to_path_buf() } else { base.join(raw) };
+    match full.canonicalize() {
+        Ok(real) => Ok(!real.starts_with(real_entry)),
+        Err(e) if not_found(&e) => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
+/// A real directory that is build output: a folder named `node_modules`, or one named `target` holding the cargo
+/// cache tag.
+fn build_folder(p: &Path, name: &[u8]) -> bool {
+    name == b"node_modules" || (name == b"target" && cache_tag_ok(&p.join(CACHEDIR_TAG)))
+}
+
+/// Does any name of `names` equal `want`, without regard to ASCII case?
+fn has_ci(names: &[OsString], want: &[u8]) -> bool {
+    names.iter().any(|n| n.as_bytes().eq_ignore_ascii_case(want))
+}
+
+/// What the keep walk of one old entry found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KeepWalk {
+    /// The reason the entry is kept: `linked-worktree`, `live-lane`, `unreadable` or `other-device`; `None` when no
+    /// keep applies.
+    pub reason: Option<&'static str>,
+    /// The linking repos of the entry: their paths below the entry top (empty for the top itself), byte-sorted.
+    pub linking: Vec<Vec<u8>>,
+    /// The name of every entry the walk reached, sorted: the pre-delete re-check tests them against the live set
+    /// read again.
+    pub names: Vec<Vec<u8>>,
+}
+
+fn kept_only(reason: &'static str) -> KeepWalk {
+    KeepWalk { reason: Some(reason), linking: Vec::new(), names: Vec::new() }
+}
+
+/// The keep walk of one old session entry (a real directory): no-follow, on device `home`, looking for (a) a link to
+/// a work tree outside the entry, (b) a live ticket name, and for whatever cannot be judged (c: a read, stat or open
+/// that fails other than not-found, a `.git` file without a parseable `gitdir:` line, a canonicalisation that fails
+/// other than not-found, the depth limit, the entry limit; d: a folder on another device). The walk enters neither a
+/// `.git` directory nor a bare repo (of those it reads only the `worktrees/<name>/gitdir` records) nor build output,
+/// and what it does not enter does not count toward the limits. A limit or a keep reached inside this entry keeps
+/// THIS entry; the caller goes on with the next.
+pub fn keep_walk(entry: &Path, home: u64, live: &[String], depth_limit: usize, entry_limit: usize) -> KeepWalk {
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut linking: Vec<Vec<u8>> = Vec::new();
+    let mut live_hit = false;
+    let mut visited = 0usize;
+    let Ok(real_entry) = entry.canonicalize() else { return kept_only(UNREADABLE) };
+    // the entry's own name is tested like the name of any entry in it
+    if let Some(top) = entry.file_name() {
+        if !live.is_empty() && names_live(top, live) {
+            live_hit = true;
+        }
+        names.push(top.as_bytes().to_vec());
+    }
+    // (the folder, its depth below the entry top, its path below the entry top as bytes)
+    let mut stack: Vec<(PathBuf, usize, Vec<u8>)> = vec![(entry.to_path_buf(), 0, Vec::new())];
+    while let Some((dir, depth, rel)) = stack.pop() {
+        let kids = match sorted_names(&dir) {
+            Ok(k) => k,
+            Err(()) => return kept_only(UNREADABLE),
+        };
+        if kids.is_empty() {
+            continue;
+        }
+        // a bare repo: an entry named `HEAD` and one named `objects` or `commondir`, each of any type, and no `.git`
+        let bare = !has_ci(&kids, b".git") && has_ci(&kids, b"HEAD") && (has_ci(&kids, b"objects") || has_ci(&kids, b"commondir"));
+        if bare {
+            for (wt, record) in match worktree_records(&dir) {
+                Ok(r) => r,
+                Err(()) => return kept_only(UNREADABLE),
+            } {
+                match target_outside(&dir.join("worktrees").join(wt), &record, &real_entry) {
+                    Ok(true) => linking.push(rel.clone()),
+                    Ok(false) => {}
+                    Err(()) => return kept_only(UNREADABLE),
+                }
+            }
+            continue;
+        }
+        // the depth limit: a folder at the limit that holds any entry, a `.git` entry included
+        if depth >= depth_limit {
+            return kept_only(UNREADABLE);
+        }
+        for name in kids {
+            visited += 1;
+            if visited > entry_limit {
+                return kept_only(UNREADABLE);
+            }
+            let p = dir.join(&name);
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if not_found(&e) => continue, // gone since the listing: nothing to judge
+                Err(_) => return kept_only(UNREADABLE),
+            };
+            let raw = name.as_bytes();
+            names.push(raw.to_vec());
+            // keep (d): a folder on another device, a `.git` folder included
+            let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            if real_dir && meta.dev() != home {
+                return kept_only(OTHER_DEVICE);
+            }
+            // keep (b): the name of any entry, a file or a link included
+            if !live.is_empty() && names_live(&name, live) {
+                live_hit = true;
+            }
+            // keep (a): what the repo named `.git` (any ASCII case) links to
+            if raw.eq_ignore_ascii_case(b".git") {
+                let mut targets: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+                let link = meta.file_type().is_symlink();
+                if meta.is_dir() && !link {
+                    for (wt, record) in match worktree_records(&p) {
+                        Ok(r) => r,
+                        Err(()) => return kept_only(UNREADABLE),
+                    } {
+                        targets.push((p.join("worktrees").join(wt), record));
+                    }
+                } else if link {
+                    match p.canonicalize() {
+                        Ok(real) => {
+                            if !real.starts_with(&real_entry) {
+                                linking.push(rel.clone());
+                            }
+                        }
+                        Err(e) if not_found(&e) => {} // its target is gone
+                        Err(_) => return kept_only(UNREADABLE),
+                    }
+                    continue;
+                } else if meta.is_file() {
+                    match read_small(&p) {
+                        Ok(Some(buf)) => match gitfile_path(&buf) {
+                            Some(path) => targets.push((dir.clone(), path)),
+                            None => return kept_only(UNREADABLE),
+                        },
+                        _ => return kept_only(UNREADABLE),
+                    }
+                } else {
+                    return kept_only(UNREADABLE); // a fifo, a socket: no gitfile and no folder
+                }
+                for (base, target) in targets {
+                    match target_outside(&base, &target, &real_entry) {
+                        Ok(true) => linking.push(rel.clone()),
+                        Ok(false) => {}
+                        Err(()) => return kept_only(UNREADABLE),
+                    }
+                }
+                continue;
+            }
+            if real_dir {
+                if build_folder(&p, raw) {
+                    continue; // build output is not entered by this walk (the size walk measures it)
+                }
+                let mut below = rel.clone();
+                if !below.is_empty() {
+                    below.push(b'/');
+                }
+                below.extend_from_slice(raw);
+                stack.push((p, depth + 1, below));
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+    linking.sort();
+    linking.dedup();
+    let reason = if !linking.is_empty() { Some(LINKED_WORKTREE) } else if live_hit { Some(LIVE_LANE) } else { None };
+    KeepWalk { reason, linking, names }
+}
+
+/// The allocated size (blocks times 512) of the entries below `root`: no-follow, on device `home`, entering each
+/// folder (a `.git` folder, a bare repo and build output included). `Some(reason)` keeps the whole item: a read or
+/// stat that fails other than not-found (`unreadable`), a folder on another device (`other-device`), so the
+/// recursive delete meets no folder it cannot read and no mount part way. `None` past the cap: the verdict is
+/// unchanged and the bytes are a lower bound.
+fn size_walk(root: &Path, home: u64, cap: usize) -> (u64, Option<&'static str>) {
+    let mut bytes = 0u64;
+    let mut visited = 0usize;
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if not_found(&e) => continue, // gone since its parent was read
+            Err(_) => return (bytes, Some(UNREADABLE)),
+        };
+        for ent in rd {
+            let ent = match ent {
+                Ok(e) => e,
+                Err(_) => return (bytes, Some(UNREADABLE)),
+            };
+            visited += 1;
+            if visited > cap {
+                return (bytes, None); // a lower bound; the verdict is not the size walk's to change
+            }
+            let p = dir.join(ent.file_name());
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(e) if not_found(&e) => continue,
+                Err(_) => return (bytes, Some(UNREADABLE)),
+            };
+            bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if meta.dev() != home {
+                    return (bytes, Some(OTHER_DEVICE));
+                }
+                stack.push(p);
+            }
+        }
+    }
+    (bytes, None)
+}
+
+/// A folder on the way to an item, with the dev/ino it had when walked (the item itself is the last).
+type Chain = Vec<(PathBuf, u64, u64)>;
+
+/// One build-output match of the walk of a top-level entry: the kind, its path below the quarantine dir as bytes,
+/// and the chain of the entry top and each folder on the way down to the match (the last is the match itself).
+struct BMatch {
+    kind: &'static str,
+    rel: Vec<u8>,
+    chain: Chain,
+}
+
+/// What the build-output walk of one top-level entry came to.
+enum BScan {
+    Found(Vec<BMatch>),
+    /// A cap of the walk was passed: none of that entry's build output is deleted.
+    OverCap,
+}
+
+/// The build-output walk of one top-level entry of the quarantine dir (a real directory): no-follow, on device
+/// `home`, a match at most `MAX_BUILD_DEPTH` levels below the quarantine dir, into no folder named `.git` (the
+/// name matched in any ASCII case), no link and no folder named by a live ticket, and with no descent into a
+/// match. A match is a real directory `node_modules`, or one named `target` holding the cargo cache tag. A folder
+/// on another device is not entered; a match on another device is still listed (the item line keeps it). A folder
+/// that cannot be read is not entered (what is under it stays, and no line names it). The caps count per top-level
+/// entry; the matches come back in byte order of their rel path.
+fn build_scan(top: &Path, top_meta: &fs::Metadata, home: u64, live: &[String], ql: &QuarantineLimits) -> BScan {
+    let top_name = top.file_name().unwrap_or_default().to_os_string();
+    let top_chain: Chain = vec![(top.to_path_buf(), top_meta.dev(), top_meta.ino())];
+    let mut found: Vec<BMatch> = Vec::new();
+    let mut visited = 0usize;
+    let push = |found: &mut Vec<BMatch>, kind: &'static str, chain: &Chain| {
+        found.push(BMatch { kind, rel: join_rel(&chain_ids(chain)), chain: chain.to_vec() });
+    };
+    let enter = |p: &Path, meta: &fs::Metadata| {
+        let name = p.file_name().unwrap_or_default();
+        meta.dev() == home && !name.as_bytes().eq_ignore_ascii_case(b".git") && (live.is_empty() || !names_live(name, live))
+    };
+    // the top-level entry itself may be a match (depth 1): its own device is the match's
+    let kind = build_folder(top, top_name.as_bytes()).then(|| kind_of(top_name.as_bytes()));
+    match kind {
+        Some(kind) => push(&mut found, kind, &top_chain),
+        None if enter(top, top_meta) => {
+            // (the folder, the depth of its entries below the quarantine dir, the chain)
+            let mut stack: Vec<(PathBuf, usize, Chain)> = vec![(top.to_path_buf(), 2, top_chain)];
+            while let Some((dir, depth, chain)) = stack.pop() {
+                if depth > MAX_BUILD_DEPTH {
+                    continue; // its entries would lie deeper than a match may
+                }
+                let Ok(kids) = sorted_names(&dir) else { continue };
+                for name in kids {
+                    visited += 1;
+                    if visited > ql.build_visited {
+                        return BScan::OverCap;
+                    }
+                    let p = dir.join(&name);
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        continue; // a file, or a link named target or node_modules
+                    }
+                    let mut chain_below = chain.clone();
+                    chain_below.push((p.clone(), meta.dev(), meta.ino()));
+                    let matched = build_folder(&p, name.as_bytes());
+                    if matched && found.len() >= ql.build_matches {
+                        return BScan::OverCap;
+                    }
+                    if matched {
+                        push(&mut found, kind_of(name.as_bytes()), &chain_below);
+                        continue; // no descent into a match
+                    }
+                    if enter(&p, &meta) {
+                        stack.push((p, depth + 1, chain_below));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    found.sort_by(|a, b| a.rel.cmp(&b.rel));
+    BScan::Found(found)
+}
+
+/// The item word of a build-output folder.
+fn kind_of(name: &[u8]) -> &'static str {
+    if name == b"node_modules" {
+        "node_modules"
+    } else {
+        "target"
+    }
+}
+
+/// The quarantine part of the run: the job tmp lines are printed already. Top-level entries are handled in byte
+/// order of their names, and the build-output matches inside one entry in byte order of their rel path.
+fn quarantine_run(q: &mut Quarantine, qtops: &[OsString]) -> Res<Tally> {
+    let mut t = Tally::default();
+    let window = q.age_days.saturating_mul(86_400_000);
+    let max_year = year_of(q.a.ts_ms) + 1;
+    for name in qtops {
+        let raw = name.as_bytes();
+        if raw.first().is_some_and(|b| *b == b'.' || *b == b'@') {
+            continue; // put's shelf, bw retire staging: not entered, not listed
+        }
+        let path = q.qdir.join(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue, // gone since the listing: nothing to judge
+        };
+        let link = meta.file_type().is_symlink();
+        let real_dir = meta.is_dir() && !link;
+        // ---- the entry line (a top-level real directory or link whose full name is a session shape). `selected`:
+        // an old entry handled whole in this run, kept, deleted or failed: its build output is not walked again.
+        let mut selected = false;
+        if let Some(date) = session_date(raw, max_year).filter(|_| real_dir || link) {
+            if q.a.ts_ms.saturating_sub(date as u64) < window {
+                q.emit(format!("item quarantine entry {} bytes=0 keep young", shown(raw)))?;
+                t.kept += 1;
+            } else if link {
+                // an old link: unlinked as the link only, its target untouched
+                let outcome = if names_live(name, q.live) {
+                    Outcome::Keep(LIVE_LANE)
+                } else {
+                    let top = (path.clone(), meta.dev(), meta.ino());
+                    q.delete_item(&path, &[top], std::slice::from_ref(name))?
+                };
+                q.emit(format!("item quarantine entry {} bytes=0 {}", shown(raw), word_of(outcome, q.a.apply)))?;
+                t.count(outcome, 0);
+                selected = true;
+            } else {
+                selected = true;
+                let (bytes, outcome, linking) = q.entry(&path, &meta)?;
+                if let Outcome::Keep(reason) = outcome {
+                    q.emit(format!("item quarantine entry {} bytes={bytes} keep {reason}", shown(raw)))?;
+                    t.kept += 1;
+                    if reason == LINKED_WORKTREE {
+                        for repo in linking {
+                            let mut rel = raw.to_vec();
+                            if !repo.is_empty() {
+                                rel.push(b'/');
+                                rel.extend_from_slice(&repo);
+                            }
+                            q.emit(format!("repo {} keep {LINKED_WORKTREE}", shown(&rel)))?;
+                        }
+                    }
+                } else {
+                    q.emit(format!("item quarantine entry {} bytes={bytes} {}", shown(raw), word_of(outcome, q.a.apply)))?;
+                    t.count(outcome, bytes);
+                }
+            }
+        }
+        // ---- the build output of this entry (criterion 5): not inside an old entry handled whole in this run
+        if real_dir && !selected {
+            q.build(&path, &meta, raw, &mut t)?;
+        }
+    }
+    Ok(t)
+}
+
+impl Quarantine<'_> {
+    /// One line of the run: collected, and under `--apply` appended to the record (a failed append stops the run).
+    fn emit(&mut self, line: String) -> Res<()> {
+        emit(self.lines, self.record, &line)
+    }
+
+    /// One old session entry (a real directory): keep (d) for its top, the size walk (which can keep the whole
+    /// entry), the keep walk, and under `--apply` the pre-delete re-check and the delete. Comes back with the bytes
+    /// of its line, the outcome, and the linking repos of an entry kept `linked-worktree`.
+    fn entry(&mut self, path: &Path, meta: &fs::Metadata) -> Res<(u64, Outcome, Vec<Vec<u8>>)> {
+        // a mount at the entry top (its no-follow stat): the entry is not walked
+        if meta.dev() != self.home {
+            return Ok((0, Outcome::Keep(OTHER_DEVICE), Vec::new()));
+        }
+        let (bytes, sized) = size_walk(path, self.home, self.limits.size_visited);
+        if let Some(reason) = sized {
+            return Ok((bytes, Outcome::Keep(reason), Vec::new()));
+        }
+        let walk = keep_walk(path, self.home, self.live, self.limits.entry_depth, self.limits.entry_visited);
+        match walk.reason {
+            Some(LINKED_WORKTREE) => Ok((bytes, Outcome::Keep(LINKED_WORKTREE), walk.linking)),
+            Some(reason) => Ok((bytes, Outcome::Keep(reason), Vec::new())),
+            None => {
+                let names: Vec<OsString> = walk.names.iter().map(|n| os(n)).collect();
+                let top = (path.to_path_buf(), meta.dev(), meta.ino());
+                let outcome = self.delete_item(path, &[top], &names)?;
+                Ok((bytes, outcome, Vec::new()))
+            }
+        }
+    }
+
+    /// The pre-delete re-check and the delete of one item whose first verdict is a delete (part 1's frame): the TEST
+    /// SEAM step, the live set read again (a read error stops the run), each name the walk recorded tested again
+    /// (`keep live-lane`), the item's identity by a no-follow stat (`keep changed`), the thread guard, the delete
+    /// through the engine's no-follow path. A dry run deletes nothing and re-checks nothing.
+    fn delete_item(&mut self, path: &Path, chain: &[(PathBuf, u64, u64)], names: &[OsString]) -> Res<Outcome> {
+        if !self.a.apply {
+            return Ok(Outcome::Delete);
+        }
+        (self.step)(path); // the TEST SEAM: after the verdict, before the pre-delete re-check
+        let live_now = read_live(self.lanes_dir, self.cap).map_err(|_| halted(3, self.lines, "lanes unreadable"))?;
+        if names.iter().any(|n| names_live(n, &live_now)) {
+            return Ok(Outcome::Keep(LIVE_LANE));
+        }
+        if !chain_ok(chain) && !chain.last().is_some_and(same_link) {
+            return Ok(Outcome::Keep("changed"));
+        }
+        // the thread guard runs right before THIS delete (the delete changes the process working directory)
+        if refuse_unless_single_thread().is_err() {
+            return cannot(self.lines, "a delete needs a process with one thread (the delete changes the process working folder); nothing more was deleted");
+        }
+        Ok(if delete_cand(self.qdir, &chain_ids(chain)).is_err() { Outcome::Failed } else { Outcome::Delete })
+    }
+
+    /// The build output of one top-level entry (a real directory) that is no whole delete of this run and no old
+    /// entry kept by a keep: one line per match, in byte order of the rel path.
+    fn build(&mut self, top: &Path, top_meta: &fs::Metadata, top_raw: &[u8], t: &mut Tally) -> Res<()> {
+        let matches = match build_scan(top, top_meta, self.home, self.live, &self.limits) {
+            BScan::Found(m) => m,
+            BScan::OverCap => {
+                // none of this entry's build output is deleted; the whole-entry deletes above stand
+                self.emit(format!("item quarantine build-output {} bytes=0 keep over-cap", shown(top_raw)))?;
+                t.kept += 1;
+                return Ok(());
+            }
+        };
+        for m in matches {
+            let rel = shown(&m.rel);
+            let kept = |reason: &str, bytes: u64| format!("item quarantine {} {rel} bytes={bytes} keep {reason}", m.kind);
+            let (p, dev) = m.chain.last().map_or((PathBuf::new(), 0), |(p, d, _)| (p.clone(), *d));
+            if dev != self.home {
+                self.emit(kept(OTHER_DEVICE, 0))?;
+                t.kept += 1;
+                continue;
+            }
+            let (bytes, sized) = size_walk(&p, self.home, self.limits.size_visited);
+            if let Some(reason) = sized {
+                self.emit(kept(reason, bytes))?;
+                t.kept += 1;
+                continue;
+            }
+            let names = chain_ids(&m.chain);
+            if names.iter().any(|c| names_live(c, self.live)) {
+                self.emit(kept(LIVE_LANE, bytes))?;
+                t.kept += 1;
+                continue;
+            }
+            let outcome = self.delete_item(&p, &m.chain, &names)?;
+            self.emit(format!("item quarantine {} {rel} bytes={bytes} {}", m.kind, word_of(outcome, self.a.apply)))?;
+            t.count(outcome, bytes);
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------- the walk

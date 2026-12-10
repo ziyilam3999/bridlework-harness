@@ -43,13 +43,14 @@ factory:
   design_tier: T3
 
 # The OPTIONAL cleanup section (docs/scratch.md) holds the settings of `harness scratch clean`. Every key is optional
-# and appears at most once; the verb itself needs jobs_root and busy_minutes. It is comment lines only here, with no
-# path value. An engine older than the verb refuses the unknown section, so add it to a private file only after the
-# engine is rebuilt from a master that holds the verb.
+# and appears at most once. The verb itself needs jobs_root in each run and busy_minutes when it runs with --job-tmp;
+# --quarantine (the quarantine part) needs quarantine_dir and quarantine_age_days too. It is comment lines only here,
+# with no path value. An engine older than the verb refuses the unknown section, so add it to a private file only after
+# the engine is rebuilt from a master that holds the verb.
 # cleanup:
 #   jobs_root: an absolute folder, the one that holds one folder per job (the verb judges <jobs_root>/<id>/tmp)
 #   busy_minutes: 1 to 1440, how recently git must have written in a clone for it to count as busy
-#   quarantine_dir: an absolute folder; a clone whose remote lies inside it is kept (optional)
-#   quarantine_age_days: 1 to 365 (optional)
+#   quarantine_dir: an absolute folder; the folder --quarantine walks (required with --quarantine); without it, a clone whose remote lies inside this folder is kept
+#   quarantine_age_days: 1 to 365, the age in days at which a session entry of the quarantine dir is old (required with --quarantine; optional only without it)
 #   alarm_free_gb: 1 to 10000 (optional)
 #   alarm_job_tmp_gb: 1 to 10000 (optional)
