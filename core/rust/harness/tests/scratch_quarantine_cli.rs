@@ -988,6 +988,13 @@ fn sq_live_a_live_ticket_name_at_any_depth_the_walk_reaches_keeps_the_entry() {
     let e2 = entry(&f.q, "old-orch-chats-c0000002-20200101");
     file(&e2, "d1/d2/d3/d4/d5/TK-LIVE.notes", b"n\n");
     let plain = entry(&f.q, OLD);
+    // the dry run has no re-check before a delete: the first verdict alone keeps both
+    let o = f.dry();
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    qitem(&o, "entry", "old-orch-chats-c0000001-20200101", "keep live-lane");
+    qitem(&o, "entry", "old-orch-chats-c0000002-20200101", "keep live-lane");
+    qitem(&o, "entry", OLD, "would-delete");
+    total(&o, "dry-run", 1, 2, 0);
     let o = f.apply();
     assert_eq!(code(&o), 0, "{}", err(&o));
     qitem(&o, "entry", "old-orch-chats-c0000001-20200101", "keep live-lane");
