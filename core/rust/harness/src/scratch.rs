@@ -24,7 +24,7 @@
 
 use crate::config::Config;
 use crate::lane;
-use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, OPEN_NOFOLLOW_NONBLOCK};
+use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, OPEN_NOFOLLOW_NONBLOCK};
 use crate::quarantine::{cache_tag_ok, refuse_unless_single_thread, walk_and_delete, CACHEDIR_TAG};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -830,9 +830,83 @@ fn busy(gitdir: &Path, minutes: u64, now: u64) -> Result<bool, ()> {
     Ok(false)
 }
 
-/// The object stores the candidate's `objects/info/alternates` names (see `read_store_alternates`).
+/// What the candidate's repo names as a store it shares: the stores its `objects/info/alternates` names (see
+/// `read_store_alternates`), then the stores its `commondir` file and its linked `objects`, `refs` and `packed-refs`
+/// name (see `read_shared`).
 fn read_alternates(c: &Cand) -> Result<Vec<PathBuf>, ()> {
-    read_store_alternates(&c.path.join(".git/objects"))
+    let gitdir = c.path.join(".git");
+    let mut out = read_store_alternates(&gitdir.join("objects"))?;
+    let sh = read_shared(&gitdir)?;
+    out.extend(sh.objects);
+    out.extend(sh.direct);
+    Ok(out)
+}
+
+/// The stores a repo folder shares by a way other than an alternates line.
+struct Shared {
+    /// Linked `objects` folders: each one is an object store that may name alternates in turn.
+    objects: Vec<PathBuf>,
+    /// Folders and files named by a `commondir` file or a linked `refs` or `packed-refs`.
+    direct: Vec<PathBuf>,
+}
+
+/// The stores the repo folder `gitdir` shares with another repo apart from an alternates line, as git reads them:
+/// a `commondir` file (the common folder, absolute or taken from `gitdir`), and a symbolic link at `objects`, `refs`
+/// or `packed-refs` (the layout of git-new-workdir). Each store comes back as `resolve_store` gives it. A file that
+/// cannot be read, a link that cannot be resolved: `Err`, and the caller keeps every clone.
+fn read_shared(gitdir: &Path) -> Result<Shared, ()> {
+    let mut sh = Shared { objects: Vec::new(), direct: Vec::new() };
+    for name in ["objects", "refs", "packed-refs"] {
+        let p = gitdir.join(name);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let store = link_store(&p)?;
+                if name == "objects" {
+                    sh.objects.push(store);
+                } else {
+                    sh.direct.push(store);
+                }
+            }
+            Ok(_) => {}
+            Err(e) if not_found(&e) => {}
+            Err(_) => return Err(()),
+        }
+    }
+    let p = gitdir.join("commondir");
+    match OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&p) {
+        Ok(mut f) => {
+            if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Err(());
+            }
+            let mut buf = Vec::new();
+            (&mut f).take(ALTERNATES_CAP as u64 + 1).read_to_end(&mut buf).map_err(|_| ())?;
+            if buf.len() > ALTERNATES_CAP {
+                return Err(());
+            }
+            while buf.last().is_some_and(|b| b.is_ascii_whitespace()) {
+                buf.pop(); // git trims the end of the line
+            }
+            let raw = Path::new(OsStr::from_bytes(&buf));
+            let full = if raw.is_absolute() { raw.to_path_buf() } else { gitdir.join(raw) };
+            sh.direct.push(resolve_store(&full)?);
+        }
+        Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {}
+        Err(_) => return Err(()),
+    }
+    Ok(sh)
+}
+
+/// The real path a symbolic link at `p` leads to; a link whose target is gone comes back as its target as spelled
+/// (taken from the link's folder when relative), for the identity match of the folders on it that exist.
+fn link_store(p: &Path) -> Result<PathBuf, ()> {
+    match p.canonicalize() {
+        Ok(real) => Ok(real),
+        Err(e) if not_found(&e) || e.kind() == std::io::ErrorKind::NotADirectory => {
+            let t = fs::read_link(p).map_err(|_| ())?;
+            Ok(if t.is_absolute() { t } else { p.parent().ok_or(())?.join(t) })
+        }
+        Err(_) => Err(()),
+    }
 }
 
 /// Does `dir` hold an entry named `name`, of any type (a link too)? Not found is no; any other stat failure is an error.
@@ -844,18 +918,19 @@ fn has_name(dir: &Path, name: &str) -> Result<bool, ()> {
     }
 }
 
-/// A bare folder that can hold a repo borrowing from another repo's objects: it holds an entry named `HEAD` and one
-/// named `objects`, each of any type (git accepts a bare repo whose `HEAD` is a link to a ref or whose `objects` is a
-/// link). A work tree's `.git` folder is recognised by its name instead.
+/// A bare folder that can hold a repo sharing another repo's store: it holds an entry named `HEAD` and one named
+/// `objects` or `commondir`, each of any type (git accepts a bare repo whose `HEAD` is a link to a ref or whose
+/// `objects` is a link). A work tree's `.git` folder is recognised by its name instead.
 fn is_bare_gitdir(dir: &Path) -> Result<bool, ()> {
-    Ok(has_name(dir, "HEAD")? && has_name(dir, "objects")?)
+    Ok(has_name(dir, "HEAD")? && (has_name(dir, "objects")? || has_name(dir, "commondir")?))
 }
 
 /// The most object stores one scan follows through chained alternates (a cap of this verb's own).
 const MAX_STORES: usize = 1000;
 
 /// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
-/// stores those name in turn (chained alternates), each as `resolve_store` gives it. The walk is no-follow and
+/// stores those name in turn (chained alternates), each as `resolve_store` gives it; with them the stores a repo
+/// names by a `commondir` file or a link at `objects`, `refs` or `packed-refs` (`read_shared`). The walk is no-follow and
 /// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
 /// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. A folder is entered only
 /// after a no-follow stat says it is a folder; one swapped for a link after that stat and before its read is read
@@ -868,6 +943,7 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
     let dev = fs::symlink_metadata(job_tmp).map_err(|_| ())?.dev();
     let mut folders = 0usize;
     let mut queue: Vec<PathBuf> = Vec::new();
+    let mut direct: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<PathBuf> = vec![job_tmp.to_path_buf()];
     while let Some(dir) = stack.pop() {
         folders += 1;
@@ -895,6 +971,9 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
             }
             if name.as_bytes().eq_ignore_ascii_case(b".git") || is_bare_gitdir(&p)? {
                 queue.extend(read_store_alternates(&p.join("objects"))?);
+                let sh = read_shared(&p)?;
+                queue.extend(sh.objects);
+                direct.extend(sh.direct);
             }
             stack.push(p); // entered too: a repo kept inside a bare repo or a `.git` folder is read like any other
         }
@@ -910,6 +989,7 @@ fn scan_alternates(job_tmp: &Path, cap: usize) -> Result<Vec<PathBuf>, ()> {
         queue.extend(read_store_alternates(&store)?);
         seen.push(store);
     }
+    seen.extend(direct);
     Ok(seen)
 }
 

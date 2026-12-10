@@ -752,6 +752,102 @@ fn sc_alt_unreadable_an_alternates_entry_that_cannot_be_read_keeps_every_clone()
     assert!(a.is_dir() && b.is_dir(), "every clone stays");
 }
 
+/// Remove whatever is at `p` (a folder, a file or a link), then make `p` a symbolic link to `target`.
+fn relink(p: &Path, target: &Path) {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p).unwrap(),
+        Ok(_) => fs::remove_file(p).unwrap(),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(target, p).unwrap();
+}
+
+/// One commit in `w` on a detached head: the commit is reachable from no branch of the store `w` shares.
+fn commit_detached(w: &Path) {
+    g(w, &["checkout", "-q", "--detach"]);
+    fs::write(w.join("work.txt"), b"unsaved\n").unwrap();
+    commit(w, "made through a shared store");
+}
+
+/// The run keeps both repos of a pair whose second one shares the first one's store, and both stay on disk.
+fn pair_kept(f: &Fix, o: &Path, w: &Path) {
+    let r = f.apply(&[]);
+    assert_eq!(code(&r), 0, "{}", err(&r));
+    item(&r, "o", "keep alternates-source");
+    item(&r, "w", "keep alternates-source");
+    total(&r, "apply", 0, 2, 0);
+    assert!(o.join(".git").is_dir() && w.join(".git").is_dir(), "both repos stay on disk");
+}
+
+#[test]
+fn sc_store_link_a_link_at_objects_refs_or_packed_refs_keeps_the_repo_it_names() {
+    // each name alone: git reads that part of the repo from the other repo's folder
+    for name in ["objects", "refs", "packed-refs"] {
+        let f = fix();
+        let o = f.clean("o");
+        g(&o, &["pack-refs", "--all"]);
+        let w = f.clean("w");
+        relink(&w.join(".git").join(name), &o.join(".git").join(name));
+        if name == "objects" {
+            commit_detached(&w);
+        }
+        pair_kept(&f, &o, &w);
+        if name == "objects" {
+            g(&w, &["cat-file", "-t", "HEAD"]);
+        }
+    }
+}
+
+#[test]
+fn sc_store_link_a_git_new_workdir_layout_keeps_the_repo_it_names() {
+    let f = fix();
+    let o = f.clean("o");
+    let w = f.clean("w");
+    for name in ["objects", "refs", "config"] {
+        relink(&w.join(".git").join(name), &o.join(".git").join(name));
+    }
+    commit_detached(&w);
+    pair_kept(&f, &o, &w);
+    reads_objects(&w);
+}
+
+#[test]
+fn sc_store_commondir_a_commondir_file_keeps_the_repo_it_names() {
+    let f = fix();
+    let o = f.clean("o");
+    let w = f.clean("w");
+    for name in ["objects", "refs", "config", "packed-refs"] {
+        let p = w.join(".git").join(name);
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&p).unwrap(),
+            Ok(_) => fs::remove_file(&p).unwrap(),
+            Err(_) => {}
+        }
+    }
+    fs::write(w.join(".git/commondir"), format!("{}\n", s(&o.join(".git")))).unwrap();
+    commit_detached(&w);
+    pair_kept(&f, &o, &w);
+    reads_objects(&w);
+    // a relative line is taken from the repo folder
+    fs::write(w.join(".git/commondir"), "../../o/.git\n").unwrap();
+    pair_kept(&f, &o, &w);
+}
+
+#[test]
+fn sc_store_commondir_one_that_cannot_be_read_keeps_every_clone() {
+    let f = fix();
+    let a = f.clean("a");
+    let b = f.clean("b");
+    // a folder at `commondir`: it exists and is no file
+    fs::create_dir_all(b.join(".git/commondir")).unwrap();
+    let o = f.apply(&[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    item(&o, "a", "keep unreadable");
+    item(&o, "b", "keep unreadable");
+    total(&o, "apply", 0, 2, 0);
+    assert!(a.is_dir() && b.is_dir());
+}
+
 /// A `--shared` (or `--shared --bare`) clone of `src` made at `dest`, parents created.
 fn borrow(src: &Path, dest: &Path, bare: bool) {
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
