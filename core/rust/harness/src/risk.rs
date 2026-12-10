@@ -27,7 +27,7 @@ const MAX_MAP_BYTES: u64 = 1024 * 1024;
 const MAX_TICKET_BYTES: u64 = 1024 * 1024;
 const MAX_REASON_BYTES: usize = 200;
 const MAX_ID_BYTES: usize = 200;
-const BY: [&str; 3] = ["jev", "model", "human"];
+pub(crate) const BY: [&str; 3] = ["jev", "model", "human"];
 
 fn usage() -> i32 {
     eprintln!("{USAGE}");
@@ -77,12 +77,12 @@ struct Args {
     over: Option<Override>,
 }
 
-fn abs_ok(s: &str) -> bool {
+pub(crate) fn abs_ok(s: &str) -> bool {
     let p = Path::new(s);
     p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn sha_ok(s: &str) -> bool {
+pub(crate) fn sha_ok(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -91,7 +91,7 @@ fn token_ok(s: &str) -> bool {
 }
 
 /// An override reason: 1 to 200 bytes, not blank, one line, no control character.
-fn reason_ok(s: &str) -> bool {
+pub(crate) fn reason_ok(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= MAX_REASON_BYTES && !s.chars().any(char::is_control)
 }
 
@@ -140,7 +140,7 @@ fn parse_args(a: &[String]) -> Option<Args> {
 
 /// One read-only git call on the repo: no inherited GIT_ name, no stdin, no replace refs, no lazy fetch of a
 /// missing object (a partial clone fails the call). None: git cannot run.
-fn git(repo: &Path, args: &[&str]) -> Option<Output> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<Output> {
     let mut c = Command::new("git");
     c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).args(args);
     for (k, _) in std::env::vars_os() {
@@ -151,12 +151,12 @@ fn git(repo: &Path, args: &[&str]) -> Option<Output> {
     c.stdin(Stdio::null()).output().ok()
 }
 
-fn git_ok(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(crate) fn git_ok(repo: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let o = git(repo, args)?;
     o.status.success().then_some(o.stdout)
 }
 
-fn read_ticket(file: &str) -> Result<Ticket, String> {
+pub(crate) fn read_ticket(file: &str) -> Result<Ticket, String> {
     if !std::fs::metadata(file).map(|m| m.is_file()).unwrap_or(false) {
         return Err("the ticket file is missing or not a plain file".to_string());
     }
@@ -322,7 +322,7 @@ fn judge(map: &[Entry], paths: &[&str], ticket_high: bool, over: Option<Class>) 
 /// Appends one line to the log file. A file that exists and does not end with a newline gets one first, so
 /// the new line is a whole line. Nothing else of the file is touched. The lookup does not follow a symlink:
 /// a link is not a plain file here, also when it points at one.
-fn append_log(path: &Path, line: &str) -> Result<(), String> {
+pub(crate) fn append_log(path: &Path, line: &str) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() => return Err("--log is not a plain file".to_string()),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err("--log cannot be read".to_string()),

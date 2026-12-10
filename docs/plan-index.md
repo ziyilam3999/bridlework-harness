@@ -210,6 +210,10 @@ One stdout line:
 
 Exit 2, stdout empty, one fixed stderr line `harness: error: <what>`, when `--index` does not name a regular file that opens for reading (a missing path, a folder and a file that cannot be opened give `the plan index is not a readable regular file`; `/`, a path with no parent folder, is the exception and gives `the plan index is not inside a git work tree`), the file is not inside a git work tree, `refs/remotes/origin/HEAD` is not set, HEAD is detached, the current branch is not the branch `origin/HEAD` names, HEAD or the remote default branch is not a 40-hex sha (`HEAD or the remote default branch is not a 40-hex sha (a sha256 repository is not supported)`), or a git call fails. Git's own stderr is not printed.
 
+## plan size
+
+`harness plan size <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override ...]` gives a diff between two commits a size `S`, `M` or `L` from its changed paths, and the ticket's `size` and an override may raise it. The rule, the output, the log line of an accepted override and the exit codes are in [plan-size.md](plan-size.md).
+
 ## What it does not do
 
 - `plan stale-notes` reports and changes no file.

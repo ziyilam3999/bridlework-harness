@@ -14,6 +14,8 @@
 //! (`refs/remotes/origin/HEAD` resolved to its target), from local refs only: no fetch, no network. One stdout line;
 //! exit 0 current, 1 behind or diverged, 2 usage or the checkout cannot be judged (one fixed stderr line, git's own
 //! stderr is not passed through).
+//! `harness plan size` (Unix, read only; `docs/plan-size.md` is the contract) gives a diff between two commits a size S, M
+//! or L from its changed paths. The ticket's `size` and an override may raise it; an override that lowers is refused.
 
 use crate::plan_index::{self, Row, State};
 use crate::ticket::Ticket;
@@ -26,6 +28,9 @@ pub const USAGE: &str = "usage: harness plan check|status --index <absolute-file
 
 /// The `plan fresh` usage line (its own line: the check/status usage above is pinned by tests).
 pub const FRESH_USAGE: &str = "usage: harness plan fresh --index <absolute-file>";
+
+/// The `plan size` usage line (its own line: the check/status usage above is pinned by tests).
+pub const SIZE_USAGE: &str = "usage: harness plan size <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override <S|M|L> --by <jev|model|human> --reason <text> --log <absolute-file>]";
 
 const MAX_TICKET_BYTES: u64 = 1024 * 1024 + 1;
 const DONE_READ_CAP: u64 = 256;
@@ -813,12 +818,317 @@ fn fresh_cmd(a: &[String]) -> i32 {
     }
 }
 
+/// Changed paths over this count compute `L`.
+#[cfg(unix)]
+const SIZE_L_OVER: usize = 5;
+/// The file-name endings of a new test file, each followed by an extension.
+#[cfg(unix)]
+const TEST_SUFFIXES: [&str; 4] = [".test.", ".spec.", "_test.", "-test."];
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Size {
+    S,
+    M,
+    L,
+}
+
+#[cfg(unix)]
+impl Size {
+    fn parse(s: &str) -> Option<Size> {
+        match s {
+            "S" => Some(Size::S),
+            "M" => Some(Size::M),
+            "L" => Some(Size::L),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Size::S => "S",
+            Size::M => "M",
+            Size::L => "L",
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SizeOverride {
+    size: Size,
+    by: String,
+    reason: String,
+    log: PathBuf,
+}
+
+#[cfg(unix)]
+struct SizeArgs {
+    ticket: String,
+    repo: PathBuf,
+    from: String,
+    to: String,
+    over: Option<SizeOverride>,
+}
+
+/// None: a flag-shape error (usage). The ticket file is the one word that is not a flag; the four override
+/// flags are given all or none.
+#[cfg(unix)]
+fn parse_size_args(a: &[String]) -> Option<SizeArgs> {
+    use crate::risk::{BY, abs_ok, reason_ok, sha_ok};
+    let (mut ticket, mut repo, mut from, mut to): (Option<&str>, Option<&str>, Option<&str>, Option<&str>) = (None, None, None, None);
+    let (mut size, mut by, mut reason, mut log): (Option<&str>, Option<&str>, Option<&str>, Option<&str>) = (None, None, None, None);
+    let mut it = a.iter();
+    while let Some(arg) = it.next() {
+        if arg.starts_with('-') {
+            let slot: &mut Option<&str> = match arg.as_str() {
+                "--repo-dir" => &mut repo,
+                "--from" => &mut from,
+                "--to" => &mut to,
+                "--override" => &mut size,
+                "--by" => &mut by,
+                "--reason" => &mut reason,
+                "--log" => &mut log,
+                _ => return None,
+            };
+            let v = it.next()?;
+            if slot.replace(v.as_str()).is_some() {
+                return None;
+            }
+        } else if arg.is_empty() || ticket.replace(arg.as_str()).is_some() {
+            return None;
+        }
+    }
+    let (ticket, repo, from, to) = (ticket?, repo?, from?, to?);
+    let over = match (size, by, reason, log) {
+        (None, None, None, None) => None,
+        (Some(s), Some(b), Some(r), Some(l)) => Some(SizeOverride { size: Size::parse(s)?, by: b.to_string(), reason: r.to_string(), log: PathBuf::from(l) }),
+        _ => return None,
+    };
+    if let Some(o) = &over {
+        if !BY.contains(&o.by.as_str()) || !reason_ok(&o.reason) || !abs_ok(o.log.to_str()?) {
+            return None;
+        }
+    }
+    if !abs_ok(repo) || !sha_ok(from) || !sha_ok(to) {
+        return None;
+    }
+    Some(SizeArgs { ticket: ticket.to_string(), repo: PathBuf::from(repo), from: from.to_string(), to: to.to_string(), over })
+}
+
+/// One changed path of the raw tree compare with its status letter.
+#[cfg(unix)]
+struct SizeChange {
+    path: String,
+    status: char,
+}
+
+/// The raw tree compare, in git's order. Err is the stderr text: a record that does not parse, or a path that
+/// is not UTF-8 or holds a control character (it could not be printed as one line).
+#[cfg(unix)]
+fn parse_size_changes(raw: &[u8]) -> Result<Vec<SizeChange>, &'static str> {
+    const BAD: &str = "the tree compare could not be read";
+    const PATH: &str = "a changed path is not utf-8 or holds a control character";
+    let mut toks = raw.split(|&b| b == 0).peekable();
+    let mut out = Vec::new();
+    while let Some(head) = toks.next() {
+        if head.is_empty() && toks.peek().is_none() {
+            break;
+        }
+        // `:<old mode> <new mode> <old sha> <new sha> <status>` NUL `<path>` NUL: no rename score with renames off.
+        let five = std::str::from_utf8(head).ok().and_then(|h| h.strip_prefix(':')).filter(|h| h.split(' ').count() == 5).ok_or(BAD)?;
+        let status = match five.rsplit(' ').next().ok_or(BAD)?.as_bytes() {
+            [s @ (b'A' | b'M' | b'D' | b'T')] => *s as char,
+            _ => return Err(BAD),
+        };
+        let path = std::str::from_utf8(toks.next().ok_or(BAD)?).map_err(|_| PATH)?;
+        if path.chars().any(char::is_control) {
+            return Err(PATH);
+        }
+        out.push(SizeChange { path: path.to_string(), status });
+    }
+    Ok(out)
+}
+
+/// What one changed path is for the rule: a code file, a new test file, a new Rust module.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct PathKind {
+    code: bool,
+    test: bool,
+    module: bool,
+}
+
+/// The path is read by its file name and its folder parts, not by its content. A test or a module is
+/// counted when the path is added (`status A`).
+#[cfg(unix)]
+fn path_kind(path: &str, added: bool) -> PathKind {
+    let mut parts = path.split('/');
+    let name = parts.next_back().unwrap_or("");
+    let folders: Vec<&str> = parts.collect();
+    let md = name.ends_with(".md");
+    let code = !md && !folders.contains(&"docs");
+    // `<ending><extension>`: one extension after the ending, and no second dot in it.
+    let ending = |e: &str| name.rsplit_once(e).is_some_and(|(_, ext)| !ext.is_empty() && !ext.contains('.'));
+    let test = added
+        && !md
+        && (folders.iter().any(|f| *f == "tests" || *f == "__tests__")
+            || TEST_SUFFIXES.iter().any(|e| ending(e))
+            || (name.ends_with(".sh") && name.contains("smoke")));
+    let module = added && name.ends_with(".rs") && folders.contains(&"src");
+    PathKind { code, test, module }
+}
+
+/// The size of a diff before the ticket's size and any override. `one_code`: every changed path is a code file.
+#[cfg(unix)]
+fn size_computed(files: usize, one_code: bool, new_tests: usize, new_modules: usize) -> Size {
+    if files > SIZE_L_OVER {
+        Size::L
+    } else if files == 1 && one_code && new_tests == 0 && new_modules == 0 {
+        Size::S
+    } else {
+        Size::M
+    }
+}
+
+/// The final size is the largest of computed, declared and an accepted override. `why` names the first of the
+/// three that is equal to it. An override below the computed size is read as none (the caller refuses it).
+#[cfg(unix)]
+fn size_final(computed: Size, declared: Size, over: Option<Size>) -> (Size, &'static str) {
+    let top = computed.max(declared).max(over.filter(|o| *o >= computed).unwrap_or(Size::S));
+    let why = if top == computed { "computed" } else if top == declared { "declared" } else { "override" };
+    (top, why)
+}
+
+/// `harness plan size <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override <S|M|L>
+/// --by <jev|model|human> --reason <text> --log <absolute-file>]` (docs/plan-size.md holds the rule). Exit 0 the size
+/// printed; 1 an override that lowers is refused (one stderr line); 2 usage or setup (one stderr line). Git runs
+/// read only as `ticket risk` runs it, so the work tree, the index and the config of the repo are not read.
+/// The only write is the append to --log of an accepted override.
+#[cfg(unix)]
+fn size_cmd(a: &[String]) -> i32 {
+    use crate::risk::{append_log, git, git_ok, read_ticket};
+    use std::io::Write;
+    let fail = |m: &str| -> i32 {
+        eprintln!("harness: error: {m}");
+        2
+    };
+    let Some(args) = parse_size_args(a) else {
+        eprintln!("{SIZE_USAGE}");
+        return 2;
+    };
+    let ticket = match read_ticket(&args.ticket) {
+        Ok(t) => t,
+        Err(m) => return fail(&m),
+    };
+    let repo = args.repo.as_path();
+    if !std::fs::metadata(repo).map(|m| m.is_dir()).unwrap_or(false) {
+        return fail("the repo dir is missing or not a folder");
+    }
+    match git(repo, &["rev-parse", "--git-dir"]) {
+        None => return fail("git cannot run"),
+        Some(o) if !o.status.success() => return fail("the repo dir is not a git repo"),
+        Some(_) => {}
+    }
+    // A folder inside the work tree is refused: the changed paths are named from the top.
+    match git(repo, &["rev-parse", "--show-prefix"]) {
+        None => return fail("git cannot run"),
+        Some(o) if !o.status.success() => return fail("a git call failed"),
+        Some(o) if o.stdout.iter().any(|b| *b != b'\n') => return fail("--repo-dir is not the top of the repo"),
+        Some(_) => {}
+    }
+    for (flag, sha) in [("--from", &args.from), ("--to", &args.to)] {
+        match git(repo, &["cat-file", "-t", sha]) {
+            None => return fail("git cannot run"),
+            Some(o) if o.status.success() && o.stdout == b"commit\n" => {}
+            Some(_) => return fail(&format!("{flag} is not a commit of the repo")),
+        }
+    }
+    if args.from == args.to {
+        return fail("--from equals --to");
+    }
+    let Some(raw) = git_ok(repo, &["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", &args.from, &args.to]) else {
+        return fail("a git call failed");
+    };
+    let changes = match parse_size_changes(&raw) {
+        Ok(c) => c,
+        Err(m) => return fail(m),
+    };
+    if changes.is_empty() {
+        return fail("the diff changes no path");
+    }
+    let mut out = String::new();
+    let (mut one_code, mut new_tests, mut new_modules) = (true, 0usize, 0usize);
+    for c in &changes {
+        let k = path_kind(&c.path, c.status == 'A');
+        out.push_str(&format!("path={} status={} test={} module={}\n", c.path, c.status, yn(k.test), yn(k.module)));
+        one_code &= k.code;
+        new_tests += usize::from(k.test);
+        new_modules += usize::from(k.module);
+    }
+    let computed = size_computed(changes.len(), one_code, new_tests, new_modules);
+    // The strict reader admits S, M and L: a value outside them reads as the largest.
+    let declared = Size::parse(&ticket.size).unwrap_or(Size::L);
+    let over = args.over.as_ref().map(|o| o.size);
+    if over.is_some_and(|o| o < computed) {
+        eprintln!("harness: size refused: override-lowers computed={} override={}", computed.as_str(), over.map(Size::as_str).unwrap_or_default());
+        return 1;
+    }
+    let (final_size, why) = size_final(computed, declared, over);
+    if let Some(o) = &args.over {
+        let effect = if o.size > computed { "raised" } else { "same" };
+        let line = format!(
+            "size-override ticket={} from={} to={} computed={} override={} by={} effect={effect} reason={}\n",
+            ticket.id, args.from, args.to, computed.as_str(), o.size.as_str(), o.by, o.reason
+        );
+        if let Err(m) = append_log(&o.log, &line) {
+            return fail(&m);
+        }
+    }
+    out.push_str(&format!(
+        "size={} computed={} declared={} ticket={} from={} to={} files={} new_tests={new_tests} new_modules={new_modules} why={why}",
+        final_size.as_str(),
+        computed.as_str(),
+        declared.as_str(),
+        ticket.id,
+        args.from,
+        args.to,
+        changes.len()
+    ));
+    if computed == Size::L {
+        out.push_str(" split=owed");
+    }
+    out.push('\n');
+    let mut so = std::io::stdout().lock();
+    match so.write_all(out.as_bytes()).and_then(|_| so.flush()) {
+        Ok(()) => 0,
+        Err(_) => fail("stdout cannot be written"),
+    }
+}
+
+#[cfg(unix)]
+fn yn(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 pub fn plan_cmd(a: &[String]) -> i32 {
     if a.first().map(String::as_str) == Some("stale-notes") {
         return stale_notes(&a[1..]);
     }
     if a.first().map(String::as_str) == Some("fresh") {
         return fresh_cmd(&a[1..]);
+    }
+    if a.first().map(String::as_str) == Some("size") {
+        #[cfg(unix)]
+        return size_cmd(&a[1..]);
+        #[cfg(not(unix))]
+        {
+            eprintln!("harness: error: plan size is not available on this platform");
+            return 2;
+        }
     }
     let Some(args) = parse_args(a) else {
         eprintln!("{USAGE}");
@@ -854,5 +1164,61 @@ pub fn plan_cmd(a: &[String]) -> i32 {
         (true, Some(t)) => check_ticket(&inp, t),
         (false, None) => status(&inp),
         (false, Some(t)) => status_ticket(&inp, t),
+    }
+}
+
+/// The pure parts of the size rule; the whole output is pinned by `tests/plan_size_cli.rs`.
+#[cfg(all(test, unix))]
+mod size_tests {
+    use super::*;
+
+    fn kind(code: bool, test: bool, module: bool) -> PathKind {
+        PathKind { code, test, module }
+    }
+
+    #[test]
+    fn a_path_is_read_by_its_name_and_its_folders() {
+        assert_eq!(path_kind("src/a.rs", true), kind(true, false, true));
+        assert_eq!(path_kind("src/tests.rs", true), kind(true, false, true), "tests.rs is a module, not a test file");
+        assert_eq!(path_kind("tests/a_cli.rs", true), kind(true, true, false));
+        assert_eq!(path_kind("src/__tests__/a.js", true), kind(true, true, false));
+        assert_eq!(path_kind("src/c.test.tsx", true), kind(true, true, false));
+        assert_eq!(path_kind("x/a.spec.ts", true), kind(true, true, false));
+        assert_eq!(path_kind("x/a_test.py", true), kind(true, true, false));
+        assert_eq!(path_kind("x/a-test.go", true), kind(true, true, false));
+        assert_eq!(path_kind("bw/x-smoke.sh", true), kind(true, true, false));
+        for p in ["docs/x.md", "docs/tests/x.md", "README.md", "docs"] {
+            assert_eq!(path_kind(p, true), kind(p == "docs", false, false), "{p}");
+        }
+        for p in ["bw/x-smoke.txt", "src/a.test.ts.snap", "src/a.test", "src/Tests/a.rs", "src/a.rs"] {
+            assert!(!path_kind(p, true).test, "{p}");
+        }
+        // Only an added path is a new test or a new module; a modified one is a plain changed path.
+        assert_eq!(path_kind("tests/a_cli.rs", false), kind(true, false, false));
+        assert_eq!(path_kind("src/a.rs", false), kind(true, false, false));
+    }
+
+    #[test]
+    fn the_computed_size_follows_the_file_count() {
+        use Size::{L, M, S};
+        assert_eq!(size_computed(1, true, 0, 0), S);
+        assert_eq!(size_computed(1, false, 0, 0), M, "a docs-only path");
+        assert_eq!(size_computed(1, true, 1, 0), M, "one new test file");
+        assert_eq!(size_computed(1, true, 0, 1), M, "one new Rust module");
+        assert_eq!(size_computed(2, true, 0, 0), M);
+        assert_eq!(size_computed(5, true, 0, 0), M, "5 paths is still M");
+        assert_eq!(size_computed(6, true, 0, 0), L);
+    }
+
+    #[test]
+    fn the_final_size_is_the_largest_and_why_names_the_first_equal() {
+        use Size::{L, M, S};
+        assert_eq!(size_final(S, S, None), (S, "computed"));
+        assert_eq!(size_final(L, S, None), (L, "computed"), "the declared size does not lower");
+        assert_eq!(size_final(S, M, None), (M, "declared"), "the declared size raises");
+        assert_eq!(size_final(S, S, Some(M)), (M, "override"));
+        assert_eq!(size_final(S, M, Some(M)), (M, "declared"), "a tie of declared and override names declared");
+        assert_eq!(size_final(S, L, Some(M)), (L, "declared"));
+        assert_eq!(size_final(L, S, Some(M)), (L, "computed"), "an override that lowers is read as none");
     }
 }
