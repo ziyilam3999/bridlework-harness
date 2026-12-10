@@ -472,6 +472,9 @@ impl QFix {
     }
 
     /// The same run in-process (the library call the CLI makes), quarantine-only, with the quarantine caps `ql`.
+    /// A fixture is used for ONE in-process run, and a twin run gets its own fixture with the same layout: the run
+    /// lock of a run is released when its handle closes, and a child that a sibling test thread forks while the
+    /// lock is held inherits that handle until its exec, so a next run on the same fixture can read `busy`.
     fn inproc(&self, apply: bool, ql: QuarantineLimits, step: &dyn Fn(&Path)) -> harness::scratch::Run {
         let mut v = strs(&["--config", &s(&self.config), "--lanes-dir", &s(&self.lanes), "--lanes-config", &s(&self.lanes_config), "--quarantine", "--ts-ms", &(now_ms() + 3_600_000).to_string()]);
         if apply {
@@ -890,10 +893,9 @@ fn sq_deep_build_deep_build_output_and_a_deep_git_folder_do_not_keep_an_old_entr
 
 // ---- build output
 
-#[test]
-fn sq_build_cap_over_the_matches_cap_of_one_top_level_entry_keeps_its_build_output_and_the_run_goes_on() {
-    // in-process: no knob reaches the binary. A dry run, so no delete is reached.
-    let f = qfix(&[]);
+/// The layout of `sq-build-cap`: the top-level folders `A` (two `node_modules` folders) and `B` (one), and one old
+/// plain session entry.
+fn cap_layout(f: &QFix) {
     let top_a = f.q.join("A");
     fs::create_dir_all(&top_a).unwrap();
     nm(&top_a, "x/node_modules");
@@ -901,7 +903,24 @@ fn sq_build_cap_over_the_matches_cap_of_one_top_level_entry_keeps_its_build_outp
     let top_b = f.q.join("B");
     fs::create_dir_all(&top_b).unwrap();
     nm(&top_b, "node_modules");
-    let old = entry(&f.q, OLD);
+    entry(&f.q, OLD);
+}
+
+/// The layout of the entries-visited arm: the top-level folder `B` with four plain files.
+fn four_files(f: &QFix) {
+    let top = f.q.join("B");
+    fs::create_dir_all(&top).unwrap();
+    for i in 0..4 {
+        file(&top, &format!("f{i}"), b"f\n");
+    }
+}
+
+#[test]
+fn sq_build_cap_over_the_matches_cap_of_one_top_level_entry_keeps_its_build_output_and_the_run_goes_on() {
+    // in-process: no knob reaches the binary. A dry run, so no delete is reached. Each run gets its own fixture
+    // (`inproc` says why).
+    let f = qfix(&[]);
+    cap_layout(&f);
     let r = f.inproc(false, QuarantineLimits { build_matches: 1, ..QUARANTINE_LIMITS }, &|_| {});
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     assert!(r.stderr.is_none(), "{:?}", r.stderr);
@@ -912,9 +931,11 @@ fn sq_build_cap_over_the_matches_cap_of_one_top_level_entry_keeps_its_build_outp
         "total mode=dry-run delete=2 kept=1 failed=0 bytes=<n> free_bytes=<n>",
     ];
     assert!(shaped_lines(&r.lines, &want), "the full ordered output: {:?}", r.lines);
-    assert!(top_a.join("node_modules").is_dir() && top_b.join("node_modules").is_dir() && old.is_dir(), "a dry run deletes nothing");
-    // the twin: with room for two matches nothing is over the cap
-    let r = f.inproc(false, QUARANTINE_LIMITS, &|_| {});
+    assert!(f.q.join("A/node_modules").is_dir() && f.q.join("B/node_modules").is_dir() && f.q.join(OLD).is_dir(), "a dry run deletes nothing");
+    // the twin: the same layout with room for two matches, on its own fixture; nothing is over the cap
+    let twin = qfix(&[]);
+    cap_layout(&twin);
+    let r = twin.inproc(false, QUARANTINE_LIMITS, &|_| {});
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     qitem_in(&r.lines, "node_modules", "A/node_modules", "would-delete");
     qitem_in(&r.lines, "node_modules", "A/x/node_modules", "would-delete");
@@ -923,15 +944,15 @@ fn sq_build_cap_over_the_matches_cap_of_one_top_level_entry_keeps_its_build_outp
     total_in(&r.lines, "dry-run", 4, 0, 0);
     // the entries-visited cap, the same way: four plain files under a limit of three
     let f2 = qfix(&[]);
-    let top = f2.q.join("B");
-    fs::create_dir_all(&top).unwrap();
-    for i in 0..4 {
-        file(&top, &format!("f{i}"), b"f\n");
-    }
+    four_files(&f2);
     let r = f2.inproc(false, QuarantineLimits { build_visited: 3, ..QUARANTINE_LIMITS }, &|_| {});
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     assert!(shaped_lines(&r.lines, &["item quarantine build-output B bytes=0 keep over-cap", "total mode=dry-run delete=0 kept=1 failed=0 bytes=0 free_bytes=<n>"]), "{:?}", r.lines);
-    let r = f2.inproc(false, QuarantineLimits { build_visited: 4, ..QUARANTINE_LIMITS }, &|_| {});
+    // and under a limit of four, on its own fixture: no item line, the bare total
+    let f3 = qfix(&[]);
+    four_files(&f3);
+    let r = f3.inproc(false, QuarantineLimits { build_visited: 4, ..QUARANTINE_LIMITS }, &|_| {});
+    assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     total_in(&r.lines, "dry-run", 0, 0, 0);
 }
 
@@ -997,15 +1018,20 @@ fn sq_claim_midrun_a_lane_claimed_between_the_verdict_and_the_delete_keeps_the_e
     assert!(e.is_dir(), "the entry is still on disk");
 }
 
+/// The layout of `sq-other-device`: one old plain entry holding a subfolder, and a top-level `node_modules` (no
+/// session shape, a match at depth 1).
+fn other_device_layout(f: &QFix) {
+    let e = entry(&f.q, OLD);
+    fs::create_dir_all(e.join("s")).unwrap();
+    nm(&f.q, "node_modules");
+}
+
 #[test]
 fn sq_other_device_every_folder_read_as_another_device_is_kept_other_device() {
     // in-process, with the test-only `home_dev` one past the device of the quarantine dir: no knob reaches the
-    // binary, and a second file system is not at hand. A dry run.
+    // binary, and a second file system is not at hand. A dry run. Each run gets its own fixture (`inproc` says why).
     let f = qfix(&[]);
-    let e = entry(&f.q, OLD);
-    fs::create_dir_all(e.join("s")).unwrap();
-    // a top-level `node_modules`: no session shape, a match at depth 1
-    nm(&f.q, "node_modules");
+    other_device_layout(&f);
     let home = fs::symlink_metadata(&f.q).unwrap().dev() + 1;
     let r = f.inproc(false, QuarantineLimits { home_dev: Some(home), ..QUARANTINE_LIMITS }, &|_| {});
     assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
@@ -1017,9 +1043,12 @@ fn sq_other_device_every_folder_read_as_another_device_is_kept_other_device() {
         "total mode=dry-run delete=0 kept=2 failed=0 bytes=0 free_bytes=<n>",
     ];
     assert!(shaped_lines(&r.lines, &want), "the full ordered output: {:?}", r.lines);
-    assert!(e.join("s").is_dir() && f.q.join("node_modules").is_dir());
-    // the twin: the real device is the home device, and both go
-    let r = f.inproc(false, QUARANTINE_LIMITS, &|_| {});
+    assert!(f.q.join(OLD).join("s").is_dir() && f.q.join("node_modules").is_dir());
+    // the twin: the same layout with the real device as the home device, on its own fixture; both go
+    let twin = qfix(&[]);
+    other_device_layout(&twin);
+    let r = twin.inproc(false, QUARANTINE_LIMITS, &|_| {});
+    assert_eq!(r.code, 0, "{:?}", r.stderr.as_deref());
     qitem_in(&r.lines, "entry", OLD, "would-delete");
     qitem_in(&r.lines, "node_modules", "node_modules", "would-delete");
     total_in(&r.lines, "dry-run", 2, 0, 0);
