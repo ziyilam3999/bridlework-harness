@@ -3,9 +3,11 @@
 //! stderr. A refusal checks the exit code, an empty stdout and an exact stderr line. A usage error checks
 //! the exit code, an empty stdout and the exact usage line. The other exit 2 cases check the exit code, an
 //! empty stdout and a stderr of one line that starts with `harness: error: `; round 5 writes each setup
-//! line of the module out exactly. Four tests run no binary: the test hash, the two on the doc and the
-//! one on the source of the module (round 6). A ticket built with `ticket_text` is shaped like a
-//! bw-written ticket; the arms that plant a ticket file of another shape name it.
+//! line of the module out exactly. Except the arms with stderr closed or broken: there a refusal, a usage
+//! error and a setup error check only the exit code and an empty stdout. Four tests run no binary: the
+//! test hash, the two on the doc and the one on the source of the module (round 6). A ticket built with
+//! `ticket_text` is shaped like a bw-written ticket; the arms that plant a ticket file of another shape
+//! name it.
 //! No test waits on a clock for its answer: the deadline in `finish` only turns a hang into a failure.
 //! The arms that need a user that file modes stop are skipped by name under root.
 #![cfg(unix)]
@@ -400,7 +402,7 @@ fn indented(acs: &str, eol: &str) -> String {
 }
 
 /// Criterion 3: an unchanged list passes, however the JSON around it is spelled; only the decoded
-/// `acceptance_criteria` list is read.
+/// `acceptance_criteria` list is hashed.
 #[test]
 fn ac_lock_unchanged_reads_only_the_decoded_list() {
     let c = case(&ONE_TWO);
@@ -987,11 +989,11 @@ fn error_line(name: &str, o: Out, line: &str) {
 }
 
 /// Round 2, note 2: the exit 2 line of a ticket the strict reader refuses is one line, whatever the ticket
-/// holds. The reader echoes a key into two of its texts: `unknown key `<key>`` for a key the contract does
-/// not name, and `` `<key>`: expected ':' `` for a key that is not followed by a colon. A JSON escape puts
-/// a line break or any other control character into a key. Each is printed as a space, on both paths and
-/// in both modes. The expected line is written out per case here, not built with the verb's rule. Mutant:
-/// print the reader's text unchanged, and this test turns red.
+/// holds. The reader (`ticket.rs`) echoes a key into some of its texts; two are planted here, on both
+/// paths: `unknown key `<key>`` for a key the contract does not name, and `` `<key>`: expected ':' `` for
+/// a key that is not followed by a colon. A JSON escape puts a line break or any other control character
+/// into a key. Each is printed as a space, in both modes. The expected line is written out per case here,
+/// not built with the verb's rule. Mutant: print the reader's text unchanged, and this test turns red.
 #[test]
 fn ac_lock_refused_ticket_error_is_one_stderr_line() {
     // (the name, the key as the JSON spells it, the key as the one line prints it)
@@ -1476,11 +1478,11 @@ fn ac_lock_a_standard_stream_that_cannot_be_written() {
     panicked("a setup error", &[missing.to_str().unwrap(), "--check", l]);
 }
 
-/// Round 5, B1: the one exit 2 line of this verb that is not the verb's. The binary refuses an argument
-/// that is not valid UTF-8 before any verb runs (`main.rs`): exit 2, stdout empty and one stderr line
-/// naming the 1-based position of the argument, counted from the first one after the program name, and
-/// never the bad bytes. That code is outside the scope of this ticket, so this arm pins and does not
-/// break it.
+/// Round 5, B1: the first of the two exit 2 lines of this verb that are not the verb's own (the second is
+/// the line of `cli.rs` on a platform that is not Unix). The binary refuses an argument that is not
+/// valid UTF-8 before any verb runs (`main.rs`): exit 2, stdout empty and one stderr line naming the
+/// 1-based position of the argument, counted from the first one after the program name, and never the bad
+/// bytes. That code is outside the scope of this ticket, so this arm pins and does not break it.
 #[test]
 fn ac_lock_an_argument_that_is_not_utf8_is_refused_by_the_binary() {
     use std::ffi::OsString;

@@ -8,10 +8,10 @@
 //! error. A caller treats every non-zero exit as a refusal. A standard stream that is closed before the
 //! verb starts changes only what is printed, never the exit code: with stdout closed a pass (exit 0)
 //! prints no line, and with stderr closed its lines are lost (`docs/ac-lock.md`, Standard streams). A
-//! refusal line and a setup line are each one stderr line, and none of them carries a path the verb was
-//! given: the ticket file, the lock or the pcp. One setup line carries the text of the strict reader, in
-//! which each control character and each of U+2028 and U+2029 is printed as a space. That text can hold
-//! ticket content, so also a path.
+//! refusal line and a setup line are each one stderr line, and none is built from a path the verb was
+//! given (the ticket file, the lock or the pcp). One setup line carries the text of the strict reader
+//! (each control character and each of U+2028 and U+2029 printed as a space); that text can hold ticket
+//! content, which may itself look like a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -38,7 +38,7 @@ fn one_line(text: &str) -> String {
     text.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect()
 }
 
-/// Every exit 2 line but the usage line goes through here, so each is one stderr line on every path.
+/// Every exit 2 line of this module but the usage line goes through here, so each is one stderr line.
 fn fail(m: &str) -> i32 {
     eprintln!("harness: error: {}", one_line(m));
     2
@@ -267,13 +267,13 @@ enum Verdict {
     Failed(String),
 }
 
-/// Creates the lock and nothing else. `<lock>.part` is made with `create_new` (`O_CREAT|O_EXCL`), so a
-/// `.part` of any kind is refused and left as it was; it is written and synced, then hard-linked to
-/// `<lock>`, which fails when anything has that name (no replace). The part is then removed once, on
-/// every path, and `settled` judges the link and that removal together. When the link fails, this run
-/// makes no lock and the removal is not reported. When the link is made and the removal fails, the lock
-/// is made, the part stays (nothing removes it a second time) and the verb exits 2: `the lock file is
-/// written but its part file cannot be removed`.
+/// Creates the lock, and `<lock>.part` on the way, and no other name. `<lock>.part` is made with
+/// `create_new` (`O_CREAT|O_EXCL`), so a `.part` of any kind is refused and left as it was; it is
+/// written and synced, then hard-linked to `<lock>`, which fails when anything has that name (no
+/// replace). The part is then removed once, on every path, and `settled` judges the link and that
+/// removal together. When the link fails, this run makes no lock and the removal is not reported. When
+/// the link is made and the removal fails, the lock is made, the part stays (nothing removes it a
+/// second time) and the verb exits 2: `the lock file is written but its part file cannot be removed`.
 fn write_lock(lock: &Path, id: &str, hash: &str) -> Result<(), Verdict> {
     let mut part = lock.as_os_str().to_os_string();
     part.push(".part");
