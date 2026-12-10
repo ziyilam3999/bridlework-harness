@@ -2,14 +2,17 @@
 //! folder of ticket files, locks and pcp records. A pass checks the exit code, exact stdout and an empty
 //! stderr. A refusal checks the exit code, an empty stdout and an exact stderr line. A usage error checks
 //! the exit code, an empty stdout and the exact usage line. The other exit 2 cases check the exit code, an
-//! empty stdout and a stderr of one line that starts with `harness: error: `. Two tests run no binary: the
-//! test hash and the doc. Every ticket fixture is shaped like a bw-written ticket. No test waits on a
-//! clock for its answer: the deadline in `run_raw` only turns a hang into a failure.
+//! empty stdout and a stderr of one line that starts with `harness: error: `; round 5 writes each setup
+//! line of the module out exactly. Three tests run no binary: the test hash and the two on the doc. Every
+//! ticket fixture is shaped like a bw-written ticket. No test waits on a clock for its answer: the
+//! deadline in `finish` only turns a hang into a failure. The arms that need a user that file modes stop
+//! are skipped by name under root.
 #![cfg(unix)]
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -112,10 +115,23 @@ struct Out {
     stderr: String,
 }
 
-/// Runs `harness ticket ac-lock <args>`. The child is polled against a deadline and killed there: a
-/// mutant that opened a fifo lock or pcp would block for ever, and the test must fail, not hang.
+/// The command of one run of `harness ticket ac-lock <args>`, before its standard streams are set.
+fn command(args: &[&str]) -> Command {
+    let mut c = Command::new(BIN);
+    c.args(["ticket", "ac-lock"]).args(args).stdin(Stdio::null());
+    c
+}
+
+/// Runs `harness ticket ac-lock <args>`, with stdout and stderr as pipes to the test.
 fn run_raw(args: &[&str]) -> Out {
-    let mut child = Command::new(BIN).args(["ticket", "ac-lock"]).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let child = command(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    finish(child, &format!("{args:?}"))
+}
+
+/// Waits for a child of the verb and reads the streams that are pipes to the test; a stream that is
+/// closed or broken is no pipe, so its text is empty. The child is polled against a deadline and killed
+/// there: a mutant that opened a fifo lock or pcp would block for ever, and the test must fail, not hang.
+fn finish(mut child: Child, what: &str) -> Out {
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
@@ -124,13 +140,19 @@ fn run_raw(args: &[&str]) -> Out {
         if Instant::now() > deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("harness ticket ac-lock hung on {args:?}");
+            panic!("harness ticket ac-lock hung on {what}");
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    let (mut stdout, mut stderr) = (String::new(), String::new());
-    child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
-    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    fn text(pipe: Option<impl Read>) -> String {
+        let mut t = String::new();
+        if let Some(mut p) = pipe {
+            p.read_to_string(&mut t).unwrap();
+        }
+        t
+    }
+    let stdout = text(child.stdout.take());
+    let stderr = text(child.stderr.take());
     Out { code: status.code().unwrap_or(-1), stdout, stderr }
 }
 
@@ -1169,4 +1191,362 @@ fn ac_lock_doc_holds_the_contract() {
     let named = cli.lines().filter(|l| l.contains("ac-lock")).count();
     assert!(named >= 2, "cli.rs names ac-lock on {named} lines");
     assert!(cli.contains(TICKET_USAGE_END), "the ticket usage line of cli.rs ends with the verb");
+}
+
+// ---- round 5: the setup lines written out exactly, the standard streams, and the exit 2 list of the
+// doc against the list of the module
+
+/// Does this process ignore file modes (the effective uid is 0)? Found by a probe, not by a library call
+/// (the pattern of `scratch_clean_cli.rs`). The arms that need a refused permission are skipped by name
+/// when this answers yes.
+fn root_runner() -> bool {
+    let t = Tmp::new();
+    let p = t.0.join("probe");
+    fs::write(&p, b"x").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::read(&p).is_ok()
+}
+
+/// A mode-restoring guard for an arm that lowers the mode of a folder or a file: the temp root must be
+/// removable, also when an assertion fails. Make it after the `Tmp` it sits under, so it drops first.
+struct Mode(PathBuf, u32);
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+/// Runs `harness ticket ac-lock <args>` with the standard streams named in the two flags closed before
+/// the verb starts, as a caller leaves them that closed them: `sh -c` runs `exec` on the verb with `>&-`
+/// for stdout and `2>&-` for stderr. A closed stream is no pipe to the test, so its text is empty in the
+/// answer: nothing can be read there.
+fn run_closed(args: &[&str], stdout_closed: bool, stderr_closed: bool) -> Out {
+    let mut redirect = String::new();
+    if stdout_closed {
+        redirect.push_str(" >&-");
+    }
+    if stderr_closed {
+        redirect.push_str(" 2>&-");
+    }
+    let mut c = Command::new("sh");
+    c.arg("-c")
+        .arg(format!("exec \"$0\" \"$@\"{redirect}"))
+        .arg(BIN)
+        .arg("ticket")
+        .arg("ac-lock")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(if stdout_closed { Stdio::null() } else { Stdio::piped() })
+        .stderr(if stderr_closed { Stdio::null() } else { Stdio::piped() });
+    finish(c.spawn().unwrap(), &format!("{args:?} with a closed standard stream"))
+}
+
+/// Runs `harness ticket ac-lock <args>` with the standard streams named in the two flags set to a pipe
+/// whose read end is gone before the verb starts, so a write to it fails. No clock and no race: the read
+/// end is dropped before the spawn. A broken stream is no pipe to the test, so its text is empty.
+fn run_broken(args: &[&str], stdout_broken: bool, stderr_broken: bool) -> Out {
+    fn stream(broken: bool) -> Stdio {
+        if !broken {
+            return Stdio::piped();
+        }
+        let (read_end, write_end) = std::io::pipe().unwrap();
+        drop(read_end);
+        Stdio::from(write_end)
+    }
+    let (out, err) = (stream(stdout_broken), stream(stderr_broken));
+    let child = command(args).stdout(out).stderr(err).spawn().unwrap();
+    finish(child, &format!("{args:?} with a broken standard stream"))
+}
+
+/// Round 5, B1: each setup line of the ticket file, written out exactly: exit 2, stdout empty and one
+/// stderr line, in both modes. The kinds of the name, the size cap and a file this user cannot read. The
+/// last four arms need a user that file modes stop; under root they are skipped by name. Mutant: change
+/// a line, follow no link, drop the size cap or read a file the mode refuses, and an arm turns red.
+#[test]
+fn ac_lock_setup_errors_of_the_ticket_file_are_exact() {
+    let c = case(&ONE_TWO);
+    assert_eq!(write(&c).code, 0);
+    let fresh = c.t.0.join("logs/fresh.ac-lock");
+    let not_plain = "harness: error: the ticket file is missing or not a plain file";
+    let missing = c.t.0.join("in/no-such-ticket.json");
+    error_line("a missing ticket file, --write", write_at(&missing, &fresh), not_plain);
+    error_line("a missing ticket file, --check", check_at(&missing, &c.lock, None), not_plain);
+    let folder = c.t.0.join("in/a-folder");
+    fs::create_dir(&folder).unwrap();
+    error_line("a folder for the ticket file, --write", write_at(&folder, &fresh), not_plain);
+    error_line("a folder for the ticket file, --check", check_at(&folder, &c.lock, None), not_plain);
+    let fifo = c.t.0.join("in/ticket.fifo");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success(), "mkfifo made the fifo");
+    error_line("a fifo for the ticket file, --write", write_at(&fifo, &fresh), not_plain);
+    error_line("a fifo for the ticket file, --check", check_at(&fifo, &c.lock, None), not_plain);
+    let dangling = c.t.0.join("in/dangling.json");
+    std::os::unix::fs::symlink(c.t.0.join("in/nothing"), &dangling).unwrap();
+    error_line("a dangling symbolic link for the ticket file, --write", write_at(&dangling, &fresh), not_plain);
+    error_line("a dangling symbolic link for the ticket file, --check", check_at(&dangling, &c.lock, None), not_plain);
+    // Planted twin: a symbolic link to a plain file is followed and read.
+    let link = c.t.0.join("in/link.json");
+    std::os::unix::fs::symlink(&c.ticket, &link).unwrap();
+    passed("a symbolic link to the ticket file, --check", check_at(&link, &c.lock, None), "ac-lock: unchanged ticket=ac-t1");
+
+    let too_big = "harness: error: the ticket file is over 1 MiB";
+    let over = put(&c.t.0, "in/over.json", vec![b' '; 1024 * 1024 + 1]);
+    error_line("a ticket file of 1 MiB and one byte, --write", write_at(&over, &fresh), too_big);
+    error_line("a ticket file of 1 MiB and one byte, --check", check_at(&over, &c.lock, None), too_big);
+    // Planted twin: exactly 1 MiB is read whole and reaches the strict reader, which refuses it.
+    let edge = put(&c.t.0, "in/edge.json", vec![b' '; 1024 * 1024]);
+    let o = write_at(&edge, &fresh);
+    assert!(o.stderr.starts_with("harness: error: the ticket file is refused: "), "the reader's text follows the prefix: {:?}", o.stderr);
+    error("a ticket file of exactly 1 MiB", o);
+    assert!(!fresh.exists() && !part_of(&fresh).exists(), "no lock or .part is made while the ticket file is not read");
+
+    if root_runner() {
+        eprintln!("skipped: the effective uid is 0 and file modes are ignored");
+    } else {
+        let unreadable = "harness: error: the ticket file cannot be read";
+        let dark = put(&c.t.0, "in/dark.json", ticket_text("ac-t1", &ONE_TWO));
+        fs::set_permissions(&dark, fs::Permissions::from_mode(0o000)).unwrap();
+        let _m = Mode(dark.clone(), 0o600);
+        error_line("a ticket file without read permission, --write", write_at(&dark, &fresh), unreadable);
+        error_line("a ticket file without read permission, --check", check_at(&dark, &c.lock, None), unreadable);
+        // A parent folder of mode 000 cannot be searched: the lookup of the ticket path fails, the same line.
+        let shut = c.t.0.join("in/shut");
+        fs::create_dir(&shut).unwrap();
+        let inside = put(&shut, "ticket.json", ticket_text("ac-t1", &ONE_TWO));
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        let _s = Mode(shut.clone(), 0o700);
+        error_line("a ticket file under a parent folder of mode 000, --write", write_at(&inside, &fresh), not_plain);
+        error_line("a ticket file under a parent folder of mode 000, --check", check_at(&inside, &c.lock, None), not_plain);
+    }
+    // Planted twin: the good ticket still passes.
+    unchanged(check(&c));
+}
+
+/// Round 5, B1: the setup lines of `--write` that name the lock and its folder, written out exactly
+/// (exit 2, stdout empty, one stderr line, nothing made), and what a folder this user cannot search and a
+/// file this user cannot read give at `--check`: the not-regular token of the lock and of the pcp. The
+/// arms of a mode need a user that file modes stop; under root they are skipped by name.
+#[test]
+fn ac_lock_setup_errors_of_the_lock_and_its_folder_are_exact() {
+    let t = Tmp::new();
+    let ticket = put(&t.0, "in/ticket.json", ticket_text("ac-t1", &ONE_TWO));
+    let good_lock = put(&t.0, "logs/ac-t1.ac-lock", lock_bytes("ac-t1", H_ONE_TWO));
+    let not_checked = "harness: error: the lock file cannot be checked";
+    // A parent that is a plain file: the lookup of the lock name fails, and not because nothing has the name.
+    let plain = put(&t.0, "a-file", "x");
+    let lock = PathBuf::from(format!("{}/ac-t1.ac-lock", plain.display()));
+    error_line("a parent that is a plain file", write_at(&ticket, &lock), not_checked);
+    assert_eq!((fs::read_to_string(&plain).unwrap(), part_of(&lock).exists()), ("x".to_string(), false), "the file is left as it was and no .part is made");
+    // The same lookup at `--check`: it fails, and does not say a regular file.
+    refused("a lock under a parent that is a plain file, --check", check_at(&ticket, &lock, None), "lock-not-regular");
+    // Nothing has the lock name, and the folder of the part is missing.
+    let nowhere = t.0.join("no-such-dir/ac-t1.ac-lock");
+    error_line("a missing parent folder", write_at(&ticket, &nowhere), "harness: error: the folder of the lock file is missing");
+    assert!(!t.0.join("no-such-dir").exists(), "the folder is not made");
+
+    if root_runner() {
+        eprintln!("skipped: the effective uid is 0 and file modes are ignored");
+        return;
+    }
+    // A parent folder of mode 000 cannot be searched: the lookup itself fails.
+    let shut = t.0.join("shut");
+    fs::create_dir(&shut).unwrap();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let _m = Mode(shut.clone(), 0o700);
+    error_line("a parent folder of mode 000, --write", write_at(&ticket, &shut.join("ac-t1.ac-lock")), not_checked);
+    refused("a lock under a parent folder of mode 000, --check", check_at(&ticket, &shut.join("ac-t1.ac-lock"), None), "lock-not-regular");
+    let three = put(&t.0, "in/three.json", ticket_text("ac-t1", &one_two_three()));
+    refused("a pcp under a parent folder of mode 000, --check", check_at(&three, &good_lock, Some(&shut.join("ac-t1.pcp"))), "pcp-not-regular");
+    // A regular file of mode 000 cannot be opened: the same two tokens.
+    let dark_lock = put(&t.0, "logs/dark.ac-lock", lock_bytes("ac-t1", H_ONE_TWO));
+    fs::set_permissions(&dark_lock, fs::Permissions::from_mode(0o000)).unwrap();
+    let _d = Mode(dark_lock.clone(), 0o600);
+    refused("a lock file without read permission, --check", check_at(&ticket, &dark_lock, None), "lock-not-regular");
+    let dark_pcp = put(&t.0, "logs/dark.pcp", pcp_bytes(H_ONE_TWO, H_ONE_TWO_THREE));
+    fs::set_permissions(&dark_pcp, fs::Permissions::from_mode(0o000)).unwrap();
+    let _e = Mode(dark_pcp.clone(), 0o600);
+    refused("a pcp file without read permission, --check", check_at(&three, &good_lock, Some(&dark_pcp)), "pcp-not-regular");
+    // Planted twins: with read permission back, the same lock passes and the same pcp approves.
+    for dark in [&dark_lock, &dark_pcp] {
+        fs::set_permissions(dark, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    passed("the same lock with read permission, --check", check_at(&ticket, &dark_lock, None), "ac-lock: unchanged ticket=ac-t1");
+    passed("the same pcp with read permission, --check", check_at(&three, &good_lock, Some(&dark_pcp)), &format!("ac-lock: changed-approved ticket=ac-t1 pcp=WAITING-42 now={H_ONE_TWO_THREE}"));
+    // A folder without write permission: the lookup finds nothing, and the part cannot be made.
+    let read_only = t.0.join("read-only");
+    fs::create_dir(&read_only).unwrap();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+    let _r = Mode(read_only.clone(), 0o700);
+    let lock = read_only.join("ac-t1.ac-lock");
+    error_line("a lock folder without write permission, --write", write_at(&ticket, &lock), "harness: error: the lock file cannot be written");
+    assert!(!lock.exists() && !part_of(&lock).exists(), "no lock or .part is made");
+    // Planted twin: the same folder with write permission writes.
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+    passed("the same folder with write permission, --write", write_at(&ticket, &lock), &format!("ac-lock: written ticket=ac-t1 ac_sha256={H_ONE_TWO}"));
+    assert_eq!((fs::read(&lock).unwrap(), part_of(&lock).exists()), (lock_bytes("ac-t1", H_ONE_TWO), false), "the lock is whole and no .part remains");
+}
+
+/// Round 5, B3: a stdout that is closed before the verb starts is no error. The verb exits 0 and prints
+/// nothing; the exit code alone says written, unchanged or changed-approved. At `--write` the lock is
+/// made whole: the line it cannot print lands in no file.
+#[test]
+fn ac_lock_a_closed_stdout_is_no_error() {
+    let c = case(&ONE_TWO);
+    let (t, l) = (c.ticket.to_str().unwrap(), c.lock.to_str().unwrap());
+    let good = lock_bytes("ac-t1", H_ONE_TWO);
+    // Planted twin: a refusal prints nothing on stdout, so it still exits 1 and says it on stderr.
+    let o = run_closed(&[t, "--check", l], true, false);
+    assert_eq!((o.code, o.stderr.as_str()), (1, "harness: ac-lock refused: no-lock\n"), "a refusal with stdout closed still says it on stderr");
+    let o = run_closed(&[t, "--write", l], true, false);
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "--write with stdout closed");
+    assert_eq!((fs::read(&c.lock).unwrap(), part_of(&c.lock).exists()), (good, false), "the lock is made whole, with no stdout line in it, and no .part remains");
+    let o = run_closed(&[t, "--check", l], true, false);
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "", ""), "--check with stdout closed");
+}
+
+/// Round 5: a stderr that is closed before the verb starts is no error either. The refusal line, the
+/// usage line and an error line are lost, and each exit code stays.
+#[test]
+fn ac_lock_a_closed_stderr_keeps_the_exit_code() {
+    let c = case(&ONE_TWO);
+    let (t, l) = (c.ticket.to_str().unwrap(), c.lock.to_str().unwrap());
+    let missing = c.t.0.join("in/no-such-ticket.json");
+    let lost = |name: &str, o: Out, code: i32| {
+        assert_eq!((o.code, o.stdout.as_str()), (code, ""), "{name}: the exit code with stderr closed");
+    };
+    lost("a refusal with stderr closed", run_closed(&[t, "--check", l], false, true), 1);
+    assert!(!c.lock.exists(), "the refusal (no lock) made none");
+    lost("a usage error with stderr closed", run_closed(&[t, "--write"], false, true), 2);
+    lost("a setup error with stderr closed", run_closed(&[missing.to_str().unwrap(), "--check", l], false, true), 2);
+    // Planted twin: a pass with stderr closed still prints its whole stdout line.
+    assert_eq!(write(&c).code, 0, "the lock for the twin");
+    let o = run_closed(&[t, "--check", l], false, true);
+    assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "ac-lock: unchanged ticket=ac-t1\n", ""), "--check with stderr closed");
+}
+
+/// Round 5, B1: a standard stream that exists but cannot be written to, a pipe whose read end is gone
+/// before the verb starts. A stdout line that cannot be written is a setup error: exit 2, `harness:
+/// error: stdout cannot be written`; the verdict was made before its line, so at `--write` the lock is
+/// made and the part removed, and at `--check` nothing was written. A stderr line that cannot be written
+/// ends the process with the exit 101 of a Rust panic, for a refusal, a usage error and a setup error
+/// alike: non-zero, so a refusal for a caller.
+#[test]
+fn ac_lock_a_standard_stream_that_cannot_be_written() {
+    let c = case(&ONE_TWO);
+    let (t, l) = (c.ticket.to_str().unwrap(), c.lock.to_str().unwrap());
+    let good = lock_bytes("ac-t1", H_ONE_TWO);
+    let line = "harness: error: stdout cannot be written";
+    error_line("--write, stdout cannot be written", run_broken(&[t, "--write", l], true, false), line);
+    assert_eq!((fs::read(&c.lock).unwrap(), part_of(&c.lock).exists()), (good.clone(), false), "the verdict was made before its line: the lock is whole and no .part remains");
+    error_line("--check, stdout cannot be written", run_broken(&[t, "--check", l], true, false), line);
+    assert_eq!(fs::read(&c.lock).unwrap(), good, "--check writes nothing");
+    // Planted twin: a refusal prints nothing on stdout, so a broken stdout changes nothing there.
+    refused("a refusal with a broken stdout", run_broken(&[t, "--write", l], true, false), "lock-exists");
+
+    // stderr cannot be written: the exit of a Rust panic, and nothing on stdout.
+    let nowhere = c.t.0.join("logs/no-such.ac-lock");
+    let missing = c.t.0.join("in/no-such-ticket.json");
+    let panicked = |name: &str, args: &[&str]| {
+        let o = run_broken(args, false, true);
+        assert_eq!((o.code, o.stdout.as_str()), (101, ""), "{name} with a stderr that cannot be written");
+    };
+    panicked("a refusal", &[t, "--check", nowhere.to_str().unwrap()]);
+    panicked("a usage error", &[t, "--write"]);
+    panicked("a setup error", &[missing.to_str().unwrap(), "--check", l]);
+}
+
+/// Round 5, B1: the one exit 2 line of this verb that is not the verb's. The binary refuses an argument
+/// that is not valid UTF-8 before any verb runs (`main.rs`): exit 2, stdout empty and one stderr line
+/// naming the 1-based position of the argument, counted from the first one after the program name, and
+/// never the bad bytes. That code is outside the scope of this ticket, so this arm pins and does not
+/// break it.
+#[test]
+fn ac_lock_an_argument_that_is_not_utf8_is_refused_by_the_binary() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let c = case(&ONE_TWO);
+    // The ticket path is the bad argument: position 3, after `ticket` and `ac-lock`.
+    let mut cmd = Command::new(BIN);
+    cmd.args(["ticket", "ac-lock"]).arg(OsString::from_vec(vec![0xFF, 0xFE])).args(["--check", c.lock.to_str().unwrap()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let o = finish(cmd.spawn().unwrap(), "an argument that is not UTF-8");
+    error_line("a ticket path that is not UTF-8", o, "harness: error: argument 3 is not valid UTF-8");
+    assert!(!c.lock.exists(), "no lock is made");
+}
+
+/// Round 5, B1: the exit 2 list of the doc is the list of the module. Every string literal of a code line
+/// of `ac_lock.rs` that starts a `harness: error: ` line of the verb's own is one of the nine lines
+/// below, and each of the nine is a numbered line of the doc's list. So a tenth setup line in the module,
+/// or one dropped from the doc, turns this red. The doc also says what the round asked for: which exit 2
+/// paths leave the lock made and the two exit 2 lines that are not the verb's (B1), that the part is
+/// removed once (B2), and what a closed standard stream does (B3).
+#[test]
+fn ac_lock_doc_exit_2_list_is_the_module_list() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let (doc, src) = (
+        fs::read_to_string(root.join("docs/ac-lock.md")).expect("the doc is committed"),
+        fs::read_to_string(root.join("core/rust/harness/src/ac_lock.rs")).expect("ac_lock.rs is committed"),
+    );
+    // (the literal of the module, `<what>` as the doc spells it)
+    let setup: [(&str, &str); 9] = [
+        ("the ticket file is missing or not a plain file", "the ticket file is missing or not a plain file"),
+        ("the ticket file cannot be read", "the ticket file cannot be read"),
+        ("the ticket file is over 1 MiB", "the ticket file is over 1 MiB"),
+        ("the ticket file is refused: {e}", "the ticket file is refused: <text>"),
+        ("the lock file cannot be checked", "the lock file cannot be checked"),
+        ("the folder of the lock file is missing", "the folder of the lock file is missing"),
+        ("the lock file cannot be written", "the lock file cannot be written"),
+        ("the lock file is written but its part file cannot be removed", "the lock file is written but its part file cannot be removed"),
+        ("stdout cannot be written", "stdout cannot be written"),
+    ];
+    assert!(doc.contains("`harness: error: <what>`"), "the doc says a setup error prints the prefix and a <what>");
+    for (n, (literal, what)) in setup.iter().enumerate() {
+        assert!(src.contains(&format!("\"{literal}\"")), "the module holds the setup line {literal}");
+        assert!(doc.contains(&format!("\n{}. `{what}`", n + 1)), "the doc lists the setup line {what} as number {}", n + 1);
+    }
+    // Every string literal of a code line of the module that starts such a line is one of the nine.
+    // Comment lines are left out. A literal is taken to end at the next double quote of its line, so a
+    // literal with an escaped quote would be cut; no message may be spelled after one on a line.
+    let starts = ["the ticket file", "the lock file", "the folder of the lock file", "stdout cannot"];
+    let mut in_module: Vec<&str> = Vec::new();
+    for line in src.lines().map(str::trim_start) {
+        if line.starts_with("//") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some((_, after)) = rest.split_once('"') {
+            let Some((literal, tail)) = after.split_once('"') else { break };
+            if starts.iter().any(|p| literal.starts_with(p)) {
+                in_module.push(literal);
+            }
+            rest = tail;
+        }
+    }
+    let mut listed: Vec<&str> = setup.iter().map(|(literal, _)| *literal).collect();
+    in_module.sort_unstable();
+    in_module.dedup();
+    listed.sort_unstable();
+    assert_eq!(in_module, listed, "the setup lines of the module are the nine of the doc, and no other");
+
+    // B1: which exit 2 paths leave the lock made, and the two exit 2 lines that are not the verb's.
+    for needle in ["The lock is made on two of the nine", "on 8, and the part stays; on 9, and the part is"] {
+        assert!(doc.contains(needle), "the doc holds {needle}");
+    }
+    // Those two are the binary's (`main.rs`) and the command line's (`cli.rs`): the doc quotes each as its source spells it.
+    let (binary, cli) = (
+        fs::read_to_string(root.join("core/rust/harness/src/main.rs")).expect("main.rs is committed"),
+        fs::read_to_string(root.join("core/rust/harness/src/cli.rs")).expect("cli.rs is committed"),
+    );
+    assert!(binary.contains("\"harness: error: argument {} is not valid UTF-8\""), "main.rs refuses an argument that is not UTF-8 with this line");
+    assert!(cli.contains("\"ticket ac-lock is not available on this platform\""), "cli.rs answers the verb on a platform that is not Unix with this line");
+    for line in ["`harness: error: argument <n> is not valid UTF-8`", "`harness: error: ticket ac-lock is not available on this platform`"] {
+        assert!(doc.contains(line), "the doc holds {line}");
+    }
+    // B2: the part is removed once, and a failed removal after a made link is not retried.
+    for needle in ["removed once, on every path, and never a", "second time", "not say so"] {
+        assert!(doc.contains(needle), "the doc holds {needle}");
+    }
+    // B3: a closed standard stream, and one that cannot be written.
+    for needle in ["## Standard streams", "closed before the verb starts", "exits 0 and prints nothing", "each exit code stays", "exit 101"] {
+        assert!(doc.contains(needle), "the doc holds {needle}");
+    }
 }

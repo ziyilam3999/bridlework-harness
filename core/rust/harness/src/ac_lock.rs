@@ -5,10 +5,12 @@
 //! `acceptance_criteria` list is hashed, never another key, and no criterion text is printed or written.
 //! `--check` writes nothing. An unchanged list answers at once and never reads the pcp file.
 //! Exit codes: 0 written, unchanged or changed-approved (one stdout line); 1 refused; 2 usage or setup
-//! error. A caller treats every non-zero exit as a refusal. The verb's own refusal and setup lines are one
-//! stderr line with no path. A ticket the strict reader refuses gets the reader's error text after the
-//! prefix, on one line: each control character and each of U+2028 and U+2029 in that text is printed as
-//! a space. That text can hold ticket content, so also a path.
+//! error. A caller treats every non-zero exit as a refusal. A standard stream that is closed before the
+//! verb starts changes only what is printed: the verb exits 0 with no line when stdout is closed, and
+//! keeps its exit code when stderr is closed (`docs/ac-lock.md`, Standard streams). The verb's own
+//! refusal and setup lines are one stderr line with no path. A ticket the strict reader refuses gets the
+//! reader's error text after the prefix, on one line: each control character and each of U+2028 and
+//! U+2029 in that text is printed as a space. That text can hold ticket content, so also a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -262,11 +264,11 @@ enum Verdict {
 
 /// Creates the lock and nothing else. `<lock>.part` is made with `create_new` (`O_CREAT|O_EXCL`), so a
 /// `.part` of any kind is refused and left as it was; it is written and synced, then hard-linked to
-/// `<lock>`, which fails when anything has that name (no replace), and removed. When the write, the sync
-/// or the link fails, this run makes no `<lock>`, and the `.part` is removed on a call whose result is
-/// not checked. One exception, where the lock is made and the `.part` stays: the link is made and the
-/// `.part` cannot then be removed. The verb then exits 2 and says so: `the lock file is written but its
-/// part file cannot be removed`.
+/// `<lock>`, which fails when anything has that name (no replace). The part is then removed once, on
+/// every path, and `settled` judges the link and that removal together. When the link fails, this run
+/// makes no lock and the removal is not reported. When the link is made and the removal fails, the lock
+/// is made, the part stays (nothing removes it a second time) and the verb exits 2: `the lock file is
+/// written but its part file cannot be removed`.
 fn write_lock(lock: &Path, id: &str, hash: &str) -> Result<(), Verdict> {
     let mut part = lock.as_os_str().to_os_string();
     part.push(".part");
@@ -283,17 +285,22 @@ fn write_lock(lock: &Path, id: &str, hash: &str) -> Result<(), Verdict> {
         Err(_) => return Err(Verdict::Failed("the lock file cannot be written".to_string())),
     };
     let text = format!("ticket={id}\nac_sha256={hash}\n");
-    let made = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).and_then(|_| std::fs::hard_link(&part, lock));
-    let out = match made {
-        Ok(()) => match std::fs::remove_file(&part) {
-            Ok(()) => return Ok(()),
+    let linked = file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).and_then(|_| std::fs::hard_link(&part, lock));
+    settled(linked, std::fs::remove_file(&part))
+}
+
+/// The verdict of `--write` from the link and the one removal of the part. The removal counts only when
+/// the link is made: the verb needs it then, and without it exits 2 while the part stays. When the link
+/// fails, no lock is made and the removal changes nothing, so its result is not reported.
+fn settled(linked: std::io::Result<()>, removed: std::io::Result<()>) -> Result<(), Verdict> {
+    match linked {
+        Ok(()) => match removed {
+            Ok(()) => Ok(()),
             Err(_) => Err(Verdict::Failed("the lock file is written but its part file cannot be removed".to_string())),
         },
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Verdict::Refused("lock-exists")),
         Err(_) => Err(Verdict::Failed("the lock file cannot be written".to_string())),
-    };
-    let _ = std::fs::remove_file(&part);
-    out
+    }
 }
 
 /// The judgement of `--check`. Ok is the stdout line; Err says what to print.
@@ -351,5 +358,41 @@ pub fn ac_lock_cmd(a: &[String]) -> i32 {
         Err(Verdict::Refused(token)) => refuse(token),
         Err(Verdict::Changed(locked)) => refuse_with("ac-changed", &format!("ticket={id} locked={locked} now={now}")),
         Err(Verdict::Failed(m)) => fail(&m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{settled, Verdict};
+    use std::io::ErrorKind::{AlreadyExists, Other, PermissionDenied};
+
+    /// What `settled` answers, in words, so the table needs no `Debug` on the verdict.
+    fn said(out: Result<(), Verdict>) -> String {
+        match out {
+            Ok(()) => "ok".to_string(),
+            Err(Verdict::Refused(token)) => format!("refused: {token}"),
+            Err(Verdict::Changed(_)) => "changed".to_string(),
+            Err(Verdict::Failed(m)) => format!("error: {m}"),
+        }
+    }
+
+    /// The two ends of `--write` that no run of the binary can plant without a race: the link is made and
+    /// the part cannot be removed, and the lock name is taken between the lookup and the link. The part
+    /// is removed once, so a removal that fails after a made link is reported, and none is retried.
+    #[test]
+    fn the_part_counts_only_when_the_link_is_made() {
+        let failed = |kind| Err(std::io::Error::from(kind));
+        let gone = || failed(PermissionDenied);
+        let cases = [
+            ("link made, part removed", settled(Ok(()), Ok(())), "ok"),
+            ("link made, part not removed", settled(Ok(()), gone()), "error: the lock file is written but its part file cannot be removed"),
+            ("lock name taken, part removed", settled(failed(AlreadyExists), Ok(())), "refused: lock-exists"),
+            ("lock name taken, part not removed", settled(failed(AlreadyExists), gone()), "refused: lock-exists"),
+            ("write, sync or link failed, part removed", settled(failed(Other), Ok(())), "error: the lock file cannot be written"),
+            ("write, sync or link failed, part not removed", settled(failed(Other), gone()), "error: the lock file cannot be written"),
+        ];
+        for (name, out, want) in cases {
+            assert_eq!(said(out), want, "{name}");
+        }
     }
 }
