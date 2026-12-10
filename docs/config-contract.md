@@ -17,7 +17,7 @@ The config is one text file. The program reads it. The ONLY write verb is `harne
 
 ## 3. Shape
 
-Six required sections, in this order of meaning: `repos`, `budgets`, `shadow`, `lanes`, `friction`, `factory`, plus one OPTIONAL seventh, `builder_state` (ticket 3703). Two levels only: a section line (`name:` with nothing after it), then indented `key: value` lines (two spaces). Whole-line `#` comments and blank lines are allowed. Spaces only.
+Six required sections, in this order of meaning: `repos`, `budgets`, `shadow`, `lanes`, `friction`, `factory`, plus one OPTIONAL seventh, `builder_state` (ticket 3703), and one OPTIONAL eighth, `cleanup` (ticket scratch-clean-clones). Two levels only: a section line (`name:` with nothing after it), then indented `key: value` lines (two spaces). Whole-line `#` comments and blank lines are allowed. Spaces only.
 
 ### Keys
 
@@ -54,6 +54,19 @@ factory.design_tier
 `repos` has no fixed keys: each key is a repo id (section 5). It may be empty.
 
 `builder_state` (OPTIONAL section, ticket 3703; the version stays v4, like ticket 192) has no fixed keys either: each line is `  <entry-name>: <text>`. The entry name must be a token (lowercase letters, digits, `-`, `_`, `.`) of at most 64 bytes; it is the `matched_entry` of a `launch_refused` row. The text is a plain value (the grammar below), non-empty, with no control character. A duplicate entry name is refused. A missing section loads as zero entries; the library exposes it as `builder_state()` (file order). A signer launch (`docs/launcher.md`, step 3b) with zero entries is refused, so the section is needed wherever signers launch. Refusals name the line, section and key, never the text.
+
+`cleanup` (OPTIONAL section, ticket scratch-clean-clones; the version stays v4) holds the settings of `harness scratch clean` (`docs/scratch.md`). Every key is optional and may appear at most once; a file without the section loads exactly as before, and every verb that loads the config validates the section (a bad `cleanup` key refuses the load) while only `scratch clean` reads its values:
+
+| key | value | range |
+| --- | --- | --- |
+| `jobs_root` | absolute path (the path rules of section 5, unquoted) | the folder that holds one folder per job |
+| `quarantine_dir` | absolute path, the same rules | optional |
+| `quarantine_age_days` | positive whole number | 1 to 365 |
+| `busy_minutes` | positive whole number | 1 to 1440 |
+| `alarm_free_gb` | positive whole number | 1 to 10000 |
+| `alarm_job_tmp_gb` | positive whole number | 1 to 10000 |
+
+`harness scratch clean` itself refuses (exit 2) when `cleanup.jobs_root` or `cleanup.busy_minutes` is missing; the other four keys belong to the quarantine and alarm parts of the cleanup. An unknown key, a repeated key, a quoted value, a relative path and a number outside its range are each refused naming the section, the key and the line, never the value; a repeated section is refused naming the section and the line. The library exposes the section as `cleanup()`. An engine older than the verb refuses the unknown section, so the section is added to a private file only after the engine is rebuilt from a master that holds the verb; the public example carries it as comment lines only.
 
 - `budgets`: per ticket size S, M, L (`s_`, `m_`, `l_`), a wall-time limit in seconds and a token limit. Flat keys.
 - `shadow`: per capability, a ticket or dispatch cap (`p1a_cap`, `p4a_cap`, `d2a_cap`, `p7_cap`) and a token budget (`..._token_budget`).
@@ -100,7 +113,7 @@ Anything outside this contract is a refusal. The refusal names the section and k
 The example holds no repo entries, no folder and no name. Every budget value and every shadow token-budget value is the placeholder `1`: an unseeded install stops, it does not overspend. The four shadow caps are policy numbers, not private: `p1a_cap` 5 tickets, `p4a_cap` 10 dispatches, `d2a_cap` 20 tickets, `p7_cap` 10 tickets. `lanes.count` is policy too and ships as 4. `lanes.min_free_gb` ships as 50: under 50 GB free on the lanes dir file system a claim is refused; omitting the line means no floor. `friction.inbox` ships as the placeholder path `/placeholder/friction-inbox.jsonl`: no inbox of this repo, only of the overlay. `friction.pattern_threshold` ships as its default value, `3`, written out so the optional key is visible in the public example; `friction.triage_top` ships as its default, `3`, on the same terms; omitting the line means the same thing. `factory.design_tier` ships as `T3`, the spec default (G8.3): a default lives in the public example, the same pattern as `lanes.count`. The real values live only in the private file. `builder_state` is never shipped in the public example (entries are private paths, and a placeholder could falsely refuse a real brief that quotes it): it lives only in the private overlay.
 ## 8. Who reads it
 
-The library exposes pure lookups: `repo_dir(&RepoId)`, `budget(size)`, `shadow()`, `lane_count()`, `friction_inbox()` and `design_tier()`. The one command over the config itself is `harness config check [--config <file>] [--repo <repo_id>] [--budget <S|M|L>]`.
+The library exposes pure lookups: `repo_dir(&RepoId)`, `budget(size)`, `shadow()`, `lane_count()`, `friction_inbox()`, `design_tier()` and `cleanup()`. The one command over the config itself is `harness config check [--config <file>] [--repo <repo_id>] [--budget <S|M|L>]`; `harness scratch clean` is the one verb that reads the `cleanup` section (`docs/scratch.md`), and it passes a second file, `--lanes-config`, of which it reads only `lanes.count`.
 
 - Exit 0: the config loaded. One stdout line `config ok repos=<n> shadow=ok`; with `--repo` also `repo_id=<id> mapped`; with `--budget` also `budget size=<S> wall_seconds=<n> tokens=<n>`. It never prints a folder.
 - Exit 1: a lookup refusal only. `--repo` names an id that is not in the map. Stdout empty; stderr names the id.
