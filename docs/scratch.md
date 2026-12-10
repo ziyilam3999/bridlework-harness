@@ -1,35 +1,38 @@
-# Scratch clean (disk clean-up, part 1)
+# Scratch clean (disk clean-up, parts 1 and 2)
 
-`harness scratch clean` deletes a scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else. It is dry run unless `--apply` is given. It builds the operator decision WAITING-385 A (a delete tool under the ticket kind, run after each helper finishes) on WAITING-130: a clone is deleted when it has no unpushed commit and no stash, and no other repo in the job tmp shares its store by a shape listed below.
+`harness scratch clean` deletes a scratch clone of one job tmp only when nothing in it is unsaved or unpushed, and keeps and lists everything else. It is dry run unless `--apply` is given. It builds the operator decision WAITING-385 A (a delete tool under the ticket kind, run after each helper finishes) on WAITING-130: a clone is deleted when it has no unpushed commit and no stash, and no other repo in the job tmp shares its store by a shape listed below. Part 2 (`--quarantine`, the section "The quarantine part" below) deletes old session entries of the quarantine dir whole, and the cargo-tagged `target` and `node_modules` folders there.
 
 A clone is also kept when another repo in the job tmp shares its store, since its own refs do not say what that repo holds. The shapes the scan covers (check 5): an `objects/info/alternates` line, a `commondir` file, and a symbolic link anywhere inside a repo folder that leads outside that folder (git-new-workdir links `objects`, `refs`, `packed-refs` and `config`; a link at the pack folder, at one `objects/xx` folder or at one ref file is the same shape). A link that leads inside the same repo folder names nothing. A shape outside that list is not seen (Known limits, Alternates).
 
-Code: `core/rust/harness/src/scratch.rs` (Unix only), the verb dispatch in `core/rust/harness/src/cli.rs`, the `cleanup` section in `core/rust/harness/src/config.rs` (`docs/config-contract.md`). The delete goes through the engine's no-follow delete path, `quarantine::walk_and_delete`, the one `quarantine` uses for listed entries (`docs/quarantine.md`); the live tickets are the lane records (`docs/lanes.md`). The config keys `quarantine_age_days`, `alarm_free_gb` and `alarm_job_tmp_gb` belong to the parts that follow this one (the quarantine sweep and the disk alarm) and are read by neither yet.
+Code: `core/rust/harness/src/scratch.rs` (Unix only), the verb dispatch in `core/rust/harness/src/cli.rs`, the `cleanup` section in `core/rust/harness/src/config.rs` (`docs/config-contract.md`). The delete goes through the engine's no-follow delete path, `quarantine::walk_and_delete`, the one `quarantine` uses for listed entries (`docs/quarantine.md`); the live tickets are the lane records (`docs/lanes.md`). The config key `quarantine_age_days` is read by the quarantine part (`--quarantine`, below). The keys `alarm_free_gb` and `alarm_job_tmp_gb` belong to the part that follows this one (the disk alarm) and are read by neither yet.
 
 ## The call
 
 ```
 harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs>
-    [--only <name> ...] [--apply --record <abs file>] [--ts-ms <n>]
+    [--only <name> ...] [--quarantine] [--apply --record <abs file>] [--ts-ms <n>]
+harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --quarantine
+    [--apply --record <abs file>] [--ts-ms <n>]
 ```
 
-- **`--config`** is a full engine config, read by `config.rs`. The verb refuses (exit 2) when `cleanup.jobs_root` or `cleanup.busy_minutes` is missing. The other `cleanup` keys are optional for this verb.
+- **`--config`** is a full engine config, read by `config.rs`. The verb refuses (exit 2) when `cleanup.jobs_root` is missing (every run: the run lock is taken on it) or `cleanup.busy_minutes` is missing in a run with `--job-tmp`. The keys `cleanup.quarantine_dir` and `cleanup.quarantine_age_days` are required only with `--quarantine` (the quarantine part, below). The alarm keys are optional for this verb.
 - **`--lanes-config`** is the engine config bw runs lanes with (bw.conf `HARNESS_CONFIG`, today `config/harness.example.yaml`), not the private config: only its `lanes.count` is read, as the bound of the lane record names `lane-<n>`. A missing or invalid file refuses `lanes config unreadable`.
 - **`--lanes-dir`** is the lanes dir the lane verbs use (`docs/lanes.md`). It must be an existing real directory: a missing one is the refusal `lanes dir missing`, never read as "no live lane".
 - **`--job-tmp`** is the tmp folder of ONE job. It must resolve, component by component with no-follow stats, to exactly `<jobs_root>/<one name>/tmp`, a real directory. The roots are canonicalised once at start (realpath, so `/var` and `/private/var` are one folder on macOS); after that no component below the canonical jobs root may be a symbolic link. Any other shape (a sibling, a deeper or shallower path, the jobs root itself, a link below the root, `..`, a relative path) is the one refusal `job tmp is not <jobs root>/<id>/tmp`.
 - **The jobs root** is not a flag: it is the config key `cleanup.jobs_root`, an existing real directory, never the filesystem root, never inside a git work tree.
 - **`--only <name>`** (repeatable) limits the run to the depth-1 entries of those names (a name with `/`, `.` or `..` refuses). A clone named by `--only` skips the busy check: the caller says it is done.
 - **`--apply`** deletes; without it nothing is deleted. `--apply` needs **`--record <abs file>`**, and `--record` goes with `--apply` only. The record is opened for append at run start, after the other refusal checks and before any delete: no-follow and non-blocking, created as a regular file when missing; the open handle must then be a regular file or a character device (`/dev/null`, `/dev/full`). A link at the path, a fifo, a socket, a directory, a block device or any other open failure is the refusal `record cannot be opened` (exit 2, nothing deleted). The record's folder must lie outside the jobs root, the lanes dir and the quarantine dir (when set). Every line of the run (item lines and the total line) is appended to the record right after its verdict or delete. The run collects its lines and writes them to stdout when it ends (or stops): a line is printed only after its append was tried, and the line whose append failed is printed but is not in the record.
-- **`--ts-ms <n>`** is "now" for the busy check (the wall clock when absent).
+- **`--ts-ms <n>`** is "now" for the busy check and the age rule (the wall clock when absent).
+- **`--quarantine`** adds the quarantine part to the run, or runs it alone (no `--job-tmp` then): the section below.
 
 ## The config keys
 
 | key | range | read by this verb |
 | --- | --- | --- |
-| `cleanup.jobs_root` | absolute path | yes (required by the verb) |
-| `cleanup.busy_minutes` | 1 to 1440 | yes (required by the verb) |
-| `cleanup.quarantine_dir` | absolute path | yes, when set: a local-path remote inside it keeps the clone |
-| `cleanup.quarantine_age_days` | 1 to 365 | no (the quarantine part) |
+| `cleanup.jobs_root` | absolute path | yes (required by the verb, in every run) |
+| `cleanup.busy_minutes` | 1 to 1440 | yes (required with `--job-tmp`; not read by a quarantine-only run) |
+| `cleanup.quarantine_dir` | absolute path | yes, when set: a local-path remote inside it keeps the clone; required with `--quarantine` (the folder that part walks) |
+| `cleanup.quarantine_age_days` | 1 to 365 | yes (required with `--quarantine`: N, the age in days at which a session entry is old) |
 | `cleanup.alarm_free_gb` | 1 to 10000 | no (the alarm) |
 | `cleanup.alarm_job_tmp_gb` | 1 to 10000 | no (the alarm) |
 
@@ -106,19 +109,101 @@ A refusal is exit 2, one stderr line `scratch: <phrase>`, nothing on stdout, not
 | `--lanes-dir must be an absolute path with no `.` or `..` component`, `--record must be an absolute path with no `.` or `..` component` | the path shape of a flag |
 | `config unreadable (<the loader's line>)` | `--config` does not load |
 | `cleanup.jobs_root is missing from the config`, `cleanup.busy_minutes is missing from the config` | a key the verb needs |
+| `cleanup.quarantine_dir is missing from the config`, `cleanup.quarantine_age_days is missing from the config` | a key the quarantine part needs (with `--quarantine`) |
 | `jobs root cannot be resolved`, `jobs root is not a directory`, `jobs root may not be the filesystem root`, `jobs root is inside a git work tree` | the jobs root |
+| `quarantine dir may not be the filesystem root`, `quarantine dir is inside a git work tree`, `jobs root and quarantine dir nest` | the quarantine dir, with `--quarantine` only (without it the key is read as part 1 reads it) |
 | `lanes dir missing`, `lanes config unreadable` | the lanes |
 | `job tmp is not <jobs root>/<id>/tmp` | any other shape of `--job-tmp` |
 | `quarantine dir cannot be resolved`, `quarantine dir is not a directory`, `the temp folder cannot be resolved`, `the temp folder is not a directory`, `the temp folder lies inside the jobs root` | the other roots |
 | `record must lie outside the roots, in an existing folder`, `record cannot be opened` | the record |
 
-A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lock, or the jobs root cannot be opened or locked), `scratch: lanes unreadable`, `scratch: over the job tmp walk cap; nothing was deleted`, `scratch: the job tmp cannot be read; nothing was deleted`, `scratch: record append failed`, and the one-thread line of a delete. `scratch: record append failed` stops the run at once: earlier deletes stand and later items are not handled.
+A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lock, or the jobs root cannot be opened or locked), `scratch: lanes unreadable`, `scratch: over the job tmp walk cap; nothing was deleted`, `scratch: the job tmp cannot be read; nothing was deleted`, `scratch: the quarantine dir cannot be read; nothing was deleted` (with `--quarantine`: its top-level listing cannot be read; read before the first verdict of either part, so nothing was deleted), `scratch: record append failed`, and the one-thread line of a delete. `scratch: record append failed` stops the run at once: earlier deletes stand and later items are not handled.
 
 ## Exit codes
 
-- `0`: the run finished and no delete failed (kept clones are not failures).
+- `0`: the run finished and no delete failed (kept clones and kept quarantine items are not failures).
 - `2`: a refusal, a record that cannot be opened, or the usage text (a missing or unknown sub-verb); nothing deleted, nothing on stdout.
-- `3`: at least one delete failed (later items are still handled and the total line is printed), the run lock is busy, a lane read failed, the job tmp walk cap was hit, the job tmp itself cannot be read, the single-thread guard refused a delete, or a record append failed.
+- `3`: at least one delete failed (later items are still handled and the total line is printed), the run lock is busy, a lane read failed, the job tmp walk cap was hit, the job tmp itself cannot be read, the quarantine dir cannot be listed (`--quarantine`), the single-thread guard refused a delete, or a record append failed.
+
+## The quarantine part (`--quarantine`)
+
+Part 2 (ticket scratch-clean-quarantine). It builds WAITING-385 A ("deletes old session folders in quarantine after N days, and deletes build output (cargo target, node_modules) there") on WAITING-394 A (delete whole after N), WAITING-395 A (N = 3) and WAITING-401 A (a live linked clone is one whose link's other end still exists outside the folder). An old session entry of the quarantine dir is deleted whole, its git repos and other files included, without the checks part 1 makes on a clone, unless a keep below applies. The by-hand `clean-build-output.sh` arm for `_quarantine` is superseded by this part.
+
+### The call and the config
+
+```
+harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --quarantine
+    [--apply --record <abs file>] [--ts-ms <n>]
+```
+
+- **Two forms.** With `--job-tmp` the run is part 1's, and `--quarantine` adds the quarantine part after it; with `--quarantine` and no `--job-tmp` the run is the quarantine part alone. A run with neither is refused `--job-tmp is required`, and so is `--only` without `--job-tmp`: `--only` limits the job tmp part only and never the quarantine part.
+- **Keys.** `cleanup.jobs_root` is required in every run (the run lock is taken on it). `cleanup.busy_minutes` is required only with `--job-tmp`. With `--quarantine`, `cleanup.quarantine_dir` and `cleanup.quarantine_age_days` are required.
+- **The quarantine dir** is judged like the jobs root, but only with `--quarantine`: a canonical existing real directory, never the filesystem root, never inside a git work tree, and neither equal to the jobs root nor inside it, nor the jobs root inside it (compared by whole path components of the two canonical paths). Without `--quarantine` none of these checks runs: a job tmp run reads `quarantine_dir` exactly as part 1 does (a folder a local-path remote may not lie in), so a config whose quarantine dir lies inside a git work tree still runs for the job tmp.
+- **The frame of part 1 applies**: the run lock on the jobs root (a second run is `scratch: busy`), the live set with its read error rule, the single-thread guard right before each delete, the record and its append rule, the exit codes, and the test seam.
+- **The order of the lines.** In a combined run every job tmp line comes first, as part 1 prints them, then every quarantine line, then ONE total line that counts both parts. `free_bytes` is the free space of the job tmp when `--job-tmp` is given, else that of the quarantine dir. The top-level entries of the quarantine dir are handled in byte order of their names (never case-folded, never the order of the listing), and the matches inside one entry in byte order of their rel path.
+- **`--ts-ms`** is "now" for the age rule (the wall clock when absent).
+
+### Names that are skipped
+
+The walk never enters `@shelf` (put's shelf) nor any top-level entry whose name starts with `.` or `@` (the `bw retire` staging folders, `.bw-stage.*`). Nothing under them is listed or deleted, and they print no line.
+
+### Session entries
+
+Only a top-level real directory, or a top-level link, whose full name matches one of these shapes is a session entry:
+
+- `session-<h8>-jobdir-<date>`, `session-<h8>-jobtmp-<date>`
+- `orch-<h8>-tmp-<date>`, `orch-<h8>-jobtmp-<date>`, `orch-sa-checks-<date>`
+- `old-orch-chats-<date>`, `old-orch-tmp-<date>`, `old-orch-jobtmp-<date>`, and each of the three as `old-orch-<kind>-<h8>-<date>`
+
+`<h8>` is exactly eight lowercase hex digits and `<date>` is `YYYYMMDD` of a real calendar day in a year from 2020 to the current year + 1 (the current year is that of the run's "now"). A top-level entry of any other name, and any top-level file, is never deleted whole and prints no entry line: only build-output lines can come from inside it.
+
+The entry's date is the day in its name at 00:00:00 UTC. A name date written in local time can read up to one day older than the folder is. The entry is old when now minus that date is at least `quarantine_age_days` days; otherwise it is young and prints one line `item quarantine entry <rel> bytes=0 keep young` (it is not walked, so its bytes are not measured), counted in `kept`. Its build output is still handled, below. A top-level link with a matching name is judged by the same age rule: an old one is unlinked as the link only (`bytes=0 deleted`; its target is untouched), a young one prints `keep young`.
+
+### Delete whole, and the keeps
+
+An old entry is deleted whole unless a keep applies. Two walks run inside it, both no-follow and on the device of the quarantine dir:
+
+- **The size walk** measures it for the `bytes=` of its line (below).
+- **The keep walk** looks for the keeps (a) and (b), and for whatever cannot be judged (c) and (d). It enters neither a `.git` directory nor a bare repo (of those it reads only the `worktrees/<name>/gitdir` records), nor build output (a real directory `node_modules`, or a real directory `target` holding the cargo cache tag of build output, below); what it does not enter does not count toward the limits. A repo is found with part 1's test: a folder holding an entry named `.git` in any ASCII case and of any type, or a bare repo, a real directory holding an entry named `HEAD` and one named `objects` or `commondir`, each of any type, and no `.git`. Its limits are depth 24 below the entry top and 500000 counted entries (`QUARANTINE_LIMITS`; measured on the quarantine dir of 2026-12-05: at most depth 14 and 167376 entries).
+
+A keep reached inside one entry keeps THAT entry; the run goes on with the next, and the exit code stays 0.
+
+- **(a) `keep linked-worktree`.** The entry holds a `.git` file or link whose gitdir, resolved, lies outside the entry and exists; or a repo (the non-bare `.git/worktrees/<name>/gitdir`, or the bare `worktrees/<name>/gitdir`) whose gitdir, resolved, lies outside the entry and exists. A target that is gone, or that lies inside the entry (an entry holding both ends of a linked pair), does not keep it: the operator's WAITING-401 A. The kept entry prints one extra line `repo <rel> keep linked-worktree` per linking repo (rel below the quarantine dir, hex when not printable).
+- **(b) `keep live-lane`.** The entry's own name, or the name of any entry inside it (a file, a link or a folder) at any depth the keep walk reaches (not part 1's depth 4), names a live or parked ticket by part 1's rule: equal to a live ticket id or starting with `<ticket id>.`, ASCII case folded.
+- **(c) `keep unreadable`.** Inside the entry, any read_dir, stat or open that fails other than not-found (a folder, a `.git` file, a `gitdir` or `worktrees/<name>/gitdir` record); any canonicalisation of a gitdir target that fails other than not-found; any `.git` file without a parseable `gitdir: ` line (or an empty record); and a limit reached: a folder at depth 24 that holds any entry (a `.git` entry included), or more than 500000 counted entries.
+- **(d) `keep other-device`.** The entry top itself is on another device (a mount at `<quarantine_dir>/<entry>`, found by its no-follow stat: the entry is not walked and prints `bytes=0`), or a folder met by the keep walk or the size walk inside it is. The recursive delete (`walk_and_delete`, then the standard library's `remove_dir_all`) does not stop at a mount point, so the whole entry stays: the same reason as part 1.
+
+A kept entry prints `item quarantine entry <rel> bytes=<n> keep <linked-worktree|live-lane|unreadable|other-device>` and nothing in it is deleted, build output included (the reading recorded in plan rev 10v, part (1)(iii): a live linked work tree keeps its build output while its link lives). There is no keep for unpushed commits, stashes, a missing or local remote, or non-git files: that is the operator's narrowing of WAITING-9 Q1 for these entries (WAITING-394 A).
+
+**Resolved paths.** "Outside the entry" and "exists" are decided on the resolved path: the target is canonicalised (`..` and links resolved) and compared by whole path components with the canonical entry path, never by a textual prefix of the spelling; canonicalisation not-found means the target is gone, any other canonicalisation failure is `keep unreadable`. A relative `gitdir:` line is taken from the folder holding that `.git` file; a relative `worktrees/<name>/gitdir` record from the folder holding that gitdir file (`<git dir>/worktrees/<name>`); a `.git` link's target is its resolved path.
+
+**A `bw retire` entry whose slug happens to fit a session shape** (for example a repo named `orch-sa-checks`, retired as `orch-sa-checks-<date>`) is handled the same way: its `.git` file keeps it while its main clone exists outside the entry.
+
+### `bytes` and the size walk
+
+For an old entry, kept or deleted, `bytes` is the allocated size (blocks times 512) of the entries below its top, from a separate size walk of the whole entry: no-follow, same device, entering `.git` folders, bare repos and build output too, capped at 2000000 entries (`QUARANTINE_LIMITS`). It runs before the verdict and can keep the whole entry: a read_dir or stat failure other than not-found anywhere in it keeps the entry `keep unreadable`, and a folder on another device anywhere in it keeps it `keep other-device`, so `remove_dir_all` never meets a folder it cannot read or a mount part way, and an old entry cannot fail on every later run. Only reaching the 2000000-entry cap leaves the verdict alone and makes `bytes` a lower bound: the part past the cap is not seen. The bytes of a kept entry are the part walked when a keep ends the walk early; the total line's `bytes` is the sum over the deleted (or would-be deleted) items of both parts.
+
+### Build output
+
+Inside the quarantine dir, outside the skipped names, outside old entries selected for delete in this run (dry or not: their build output goes with them, counted once) and outside old entries kept by a keep, the walk looks for build output: a real directory `node_modules`, and a real directory `target` holding a regular file `CACHEDIR.TAG` with the cargo signature (`quarantine drop-build`'s test). It is no-follow, stays on the device of the quarantine dir (a folder on another device is not entered), never enters a folder named `.git` (any ASCII case), a link, or a folder named by a live ticket, at most 16 levels below the quarantine dir (a top-level `node_modules` is depth 1), and it does not descend into a match. An untagged `target`, a link named `target` or `node_modules`, and anything under a live name are kept and print no line. A folder the walk cannot read is not entered: what is under it stays, and no line names it.
+
+- A match whose own device differs from the quarantine dir's is not deleted: `bytes=0 keep other-device`.
+- Each match line gives `bytes` from a size walk of that match (the same walk, the 2000000-entry cap, a lower bound when capped). A read failure in it keeps that match `keep unreadable`; a folder on another device in it keeps that match `keep other-device`.
+- The caps of `quarantine drop-build` count per top-level entry of the quarantine dir: 200000 entries visited and 1000 matches (`QUARANTINE_LIMITS`). When one top-level entry passes a cap, none of that entry's build output is deleted and one line `item quarantine build-output <rel> bytes=0 keep over-cap` lists it (counted in `kept`, not a failure); the whole-entry deletes still happen in the same run, the exit code stays 0 when `failed=0`, and the run goes on with the next top-level entry.
+- Right before each match delete the live set is re-read and the match path is tested again (a newly live name: `keep live-lane`), and each folder on the way down must be the same real directory as at the walk (else `keep changed`).
+
+### The pre-delete re-check
+
+Right before each entry delete the live set is re-read and the names the keep walk recorded for that entry are tested again (a newly live name: `keep live-lane`), and the entry top is checked by a no-follow stat to be the same dev/ino as at its walk (else `keep changed`). A lanes read error at a re-read stops the run as in part 1 (exit 3).
+
+### Lines
+
+```
+item quarantine <entry|target|node_modules|build-output> <rel> bytes=<n> <would-delete|deleted|failed|keep <reason>>
+repo <rel> keep linked-worktree
+```
+
+`<rel>` is the path below the quarantine dir, printed as part 1 prints a rel (hex when not printable ASCII). A `repo` line adds no count: its entry counts once, in `kept`.
 
 ## Known limits
 
@@ -139,10 +224,23 @@ A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lo
 - **Keeps, not losses.** Two kinds of clone are kept for good until someone pushes or removes them by hand, and the verb says `keep` for them: a clone with a local-only ref (a note such as `refs/notes/*`, a custom ref) that reaches a commit no tracking ref reaches is `keep unpushed`, because no configured remote tracks that ref (a ref on an already pushed commit keeps nothing); and a clone with a sparse checkout that hides a file, or any other skip-worktree entry, is `keep hidden-edits`, because a hidden edit cannot be told from a sparse entry. Neither loses work. The verb keeps on doubt.
 - **`other-device`** (the `keep other-device` check of the two nested-repo walks and the scan's other-device stop: two checks without an arm) is not exercised by a test arm: it needs a second file system. Every other check that keeps a clone has an arm, except the bind-mount spelling of an alternates entry (check 5), which needs a mount and is exercised only through the macOS firmlink arm.
 - **A failed delete.** A clone whose delete fails part way may already have lost its `.git` (the order of the recursive delete is not fixed) and is then a plain folder that later runs never touch: it stays until removed by hand, and the `failed` line names it.
-- **A long `--quarantine` run** (the part to come, not in this verb yet) is planned to take the same run lock for its whole walk, so an `--only` call made meanwhile would be `scratch: busy` and its clone would wait for the next run.
+- **A long `--quarantine` run** holds the same run lock for its whole walk, so an `--only` call made meanwhile is `scratch: busy` and its clone waits for the next run.
 - **A record that is a character device** such as `/dev/null` is accepted, and then nothing is kept on disk.
 - **Unreadable entries of the job tmp itself** (not of a candidate): an entry whose stat fails is skipped by the candidate walk without a line (an error reading the job tmp listing itself stops the run, exit 3). A folder anywhere under the job tmp that cannot be read does stop the repo scan, so every clone of the run that checks 1 to 4 did not already keep is `keep unreadable` until it is made readable or removed by hand.
+
+Known limits of the quarantine part:
+
+- **Two old entries whose links point at each other** (each holds a work tree whose git dir lies in the other) keep each other while both exist: for each, the other end is outside it and there.
+- **A long `--quarantine` run** holds the run lock for its whole walk, so an `--only` call made meanwhile exits 3 `scratch: busy`.
+- **Build output of a top-level entry over the walk cap stays** until that entry goes (`keep over-cap`); the entry itself is never deleted for that.
+- **A borrower outside is not seen.** An outside clone that borrows from a repo in an old entry (an alternates line, a `commondir` file, git-new-workdir links) breaks when the entry is deleted: it cannot be found without scanning outside the quarantine dir, which the part never does.
+- **`keep other-device` of the quarantine part** is tested only through the test-only `home_dev` field of `QuarantineLimits` (the CLI always passes `None`), not with a real second file system.
+- **A size-walk `bytes` is a lower bound** when the 2000000-entry cap is reached, and a mount or an unreadable folder past that cap is not seen. A young entry's bytes are not measured (`bytes=0`). A path longer than the file system's limit cannot be read, so it keeps its entry `unreadable`.
+- **The pre-delete re-check repeats only the live names and the entry top's dev/ino**, not keep (a): a work tree made outside and linked into an entry between its walk and its delete is not seen.
+- **A work tree record below the top of a git dir** (`.git/modules/<name>/worktrees/...`, a submodule's) is not read: the keep walk reads `worktrees/<name>/gitdir` records of a `.git` folder and of a bare repo only, and enters neither.
 
 ## Tests
 
 `core/rust/harness/tests/scratch_clean_cli.rs`: every positive delete is a binary arm. Each check that keeps a clone has an arm that asserts its reason (`sc-hidden-edits`, `sc-moved-worktree` with one arm per check, `sc-remote-glob`, `sc-borrowers` with the arms for a borrower kept inside a bare repo or a `.git` folder (the clone holding it is `nested-repo`), a bare borrower whose `HEAD` or `objects` is a link, a relative alternates line taken from the real folder of a linked `objects` (a bare borrower and a work tree one), an alternates line spelled through `/System/Volumes/Data`, for a store that is there and for one that is gone (skipped where that folder does not exist), and a submodule repo that borrows, `sc-nested` with an arm for a `.GIT` folder, a `.GIT` gitfile and a bare repo in build output, `sc-store-link` (a link at `objects`, at `refs` and at `packed-refs`, each alone, and the git-new-workdir layout; a link at the pack folder, at one `objects/xx` folder, at one ref file and at `.git` itself; a link that leads inside its own repo folder, which keeps nothing extra; a dangling link that leaves the folder, one that leaves it by a `..` and a loop, each of which keeps every clone; the walk bound, in-process), `sc-store-scan` (a repo below depth 2 that shares a store by a link below its top, by a `commondir` file, or as a bare folder known by `HEAD` and `commondir` only), `sc-store-commondir` (an absolute and a relative file, and one that cannot be read; a unit test of `scratch.rs` pins the trim of the line end), `sc-scan-cap`, `sc-store-cap` (1001 stores named by one alternates file), `sc-alt-gone` (a gone store, matched as spelled and by the identity of the folders above it; a link loop on a store's path and a store path that cannot be examined, each of which keeps every clone), the arms on how a line is read, each with the real git's own reading as its control (`sc-alt-quoted`: a line in quotes, absolute, relative and with an octal escape, keeps its source, and a quoted line outside git's rules, with no closing quote or with text after the closing quote, keeps every clone; `sc-alt-dots`: a `..` after a link, in an absolute line and in a relative one, keeps the store git resolves while the folder the folded text names goes; `sc-alt-nonutf8`: a name with a byte that is not UTF-8 keeps its source, and the arm skips where the file system refuses such a name; `sc-alt-lines`: a comment line and an empty line are skipped, and a line with a leading space or a carriage return names nothing git reads), `sc-scan-unreadable` (a plain folder of mode 000), `sc-refs`, `sc-depth2`, `sc-empty-url`, `sc-live-case` (a live ticket name in another ASCII case), `sc-unreadable` with a `.git/worktrees` that is a file and one that is a folder of mode 000, `sc-roots` with a quarantine dir outside every temp root), with one exception: `keep other-device` (and the scan's other-device stop) needs a second file system and has no arm. `sc-worktree` holds a clone beside a linked worktree at depth 1 and asserts it `keep unreadable` (the over-keep named under Known limits); `sc-worktree-depth3` holds one at depth 3: it gets no line, and the clone beside it is judged as usual and deleted. The reading of a line is pinned a second way, where no file system is needed: the unit tests of `scratch.rs` (a plain line is its own bytes, the C-quote rules, the shapes that are not resolved, and a file-level read of a line with a byte that is not UTF-8). The seam arms (`sc-claim-midrun`, `sc-changed`, `sc-swapped`, `sc-lane-gone`) run in-process through `scratch::clean_with_step_before_each_delete` and assert only what an in-process run can reach: exit 0 or 3, the keep line, and the clone still on disk. The library exposes `scratch::clean(args, limits)` as the one run-level function the CLI calls; an in-process arm passes smaller walk caps. The privacy helper looks for the arm's own scratch root name and for a temp root only where it opens a path, so the fixed words of a refusal (`job tmp is not <jobs root>/<id>/tmp`) are not a leak on a runner whose temp folder is `/tmp`.
+
+`core/rust/harness/tests/scratch_quarantine_cli.rs` covers the quarantine part: `sq-skip`, `sq-age` (exactly N days old is deleted, N days minus one second is `keep young`, a future date is young), `sq-shapes`, `sq-whole` (an entry that is a repo with an unpushed commit and a stash goes whole; the 1 MiB file inside its `.git` counts in `bytes`), `sq-linked` (a `.git` file made by the real git, a gone target, both ends of a pair, a bare repo, a `.GIT` folder on a case-sensitive file system, a work tree record, a relative `gitdir:` line and a relative record taken from their own folders), `sq-unreadable` (a `.git` file one level past the depth limit, two folders of mode 000, a `.git` file that is no gitfile, and two unit arms on the keep walk's entry limit), `sq-deep-build`, `sq-build-cap` (the matches cap and the entries-visited cap, in-process), `sq-order`, `sq-live`, `sq-claim-midrun` (the seam), `sq-other-device` (in-process, through `home_dev`), `sq-refuse`, `sq-combined`, `sq-build`, `sq-symlink`, `sq-dry` and `sq-privacy`. The library exposes `scratch::clean_with_all_limits` for an in-process arm that passes the caps of both parts, and `scratch::keep_walk` for the two unit arms.
