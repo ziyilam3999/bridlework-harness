@@ -4,7 +4,8 @@
 //! the exit code, an empty stdout and the exact usage line. The other exit 2 cases check the exit code, an
 //! empty stdout and a stderr of one line that starts with `harness: error: `; round 5 writes each setup
 //! line of the module out exactly. Four tests run no binary: the test hash, the two on the doc and the
-//! one on the source of the module (round 6). Every ticket fixture is shaped like a bw-written ticket.
+//! one on the source of the module (round 6). A ticket built with `ticket_text` is shaped like a
+//! bw-written ticket; the arms that plant a ticket file of another shape name it.
 //! No test waits on a clock for its answer: the deadline in `finish` only turns a hang into a failure.
 //! The arms that need a user that file modes stop are skipped by name under root.
 #![cfg(unix)]
@@ -130,7 +131,8 @@ fn run_raw(args: &[&str]) -> Out {
 
 /// Waits for a child of the verb and reads the streams that are pipes to the test; a stream that is
 /// closed or broken is no pipe, so its text is empty. The child is polled against a deadline and killed
-/// there: a mutant that opened a fifo lock or pcp would block for ever, and the test must fail, not hang.
+/// there: a mutant that waited on a lock or pcp file would block for ever, and the test must fail, not
+/// hang.
 fn finish(mut child: Child, what: &str) -> Out {
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
@@ -1497,10 +1499,11 @@ fn ac_lock_an_argument_that_is_not_utf8_is_refused_by_the_binary() {
 /// below, and each of the nine is a numbered line of the doc's list. So a tenth setup line in the module,
 /// or one dropped from the doc, turns this red. The doc also says what the round asked for: which exit 2
 /// paths leave the lock made and the two exit 2 lines that are not the verb's (B1), that the part is
-/// removed once (B2), and what a closed standard stream does (B3). Round 6 adds its two text findings.
-/// The doc holds the words that replaced each false sentence, and neither the doc nor the module holds
-/// that sentence again: a closed stdout changes no exit code, and only a pass prints no line (B1); a
-/// fifo swapped in after the lookup does not fail the open (B2).
+/// removed once (B2), and what a closed standard stream does (B3). Round 6 and round 7 add their text
+/// findings. The doc holds the words that replaced each false sentence, and neither the doc nor the module
+/// holds that sentence again: a closed stdout changes no exit code, and only a pass prints no line (round
+/// 6, B1); a link on the name fails the open, the open and the read wait on no fifo, and an open or read
+/// error is the not-regular token (round 6, B2; round 7, B1).
 #[test]
 fn ac_lock_doc_exit_2_list_is_the_module_list() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -1587,19 +1590,29 @@ fn ac_lock_doc_exit_2_list_is_the_module_list() {
             assert!(!text.contains(old), "{name} holds a sentence of round 5 again: {old}");
         }
     }
-    // Round 6, B2: a fifo swapped in after the lookup does not fail the open and is not waited on.
-    for needle in [
-        "A fifo swapped in after the lookup does not fail the open",
-        "returns at once",
-        "With no writer the read gives no bytes",
-        "With a writer that has written nothing the read fails",
-        "are read and judged like those of a file",
-    ] {
+    // Round 6, B2 and round 7, B1: a link on the name fails the open, the open and the read wait on no
+    // fifo, and an open or read error is the not-regular token. Round 7 replaces the sentences on single
+    // fifo states with that rule: one of them said that what a writer puts in a fifo is judged like the
+    // bytes of a file, which holds only after the writer closed (the unit test of the module plants both).
+    for needle in ["a link on the name fails the open", "neither the open nor the read waits on a fifo", "an open or a read that fails"] {
         assert!(doc.contains(needle), "the doc holds {needle}");
     }
-    // The sentence B2 replaces said that a link and a fifo fail the open alike.
-    assert!(!doc.contains("a fifo swapped in after the lookup fails"), "the doc says again that a swapped-in fifo fails the open");
-    assert!(!src.contains("so a link or a fifo swapped"), "the module says again that a swapped-in fifo fails the open");
+    for needle in ["follows no link on the name and waits on no fifo", "error is `not_regular`"] {
+        assert!(src.contains(needle), "the module holds {needle}");
+    }
+    // The sentences that said more, in neither text again: a link and a fifo fail the open alike (round 5);
+    // what a writer puts in a fifo is read or judged like the bytes of a file (round 6).
+    for (name, text) in [("the doc", &doc), ("the module", &src)] {
+        for old in [
+            "a fifo swapped in after the lookup fails",
+            "so a link or a fifo swapped",
+            "judged like those of a file",
+            "read like the bytes of a file",
+            "judged like the bytes of a file",
+        ] {
+            assert!(!text.contains(old), "{name} holds a sentence of an earlier round again: {old}");
+        }
+    }
 }
 
 /// Round 6, N1: the part is removed once. The end where a second removal matters, the link made and the

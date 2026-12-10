@@ -3,14 +3,15 @@
 //! starts; `--check` says whether they are unchanged, and refuses a change unless a Plan Change Proposal
 //! record (`--pcp`) names the ticket, a typed approval, the locked hash and the hash now. Only the decoded
 //! `acceptance_criteria` list is hashed, never another key, and no criterion text is printed or written.
-//! `--check` writes nothing. An unchanged list answers at once and never reads the pcp file.
+//! `--check` writes nothing. An unchanged list never reads the pcp file.
 //! Exit codes: 0 written, unchanged or changed-approved (one stdout line); 1 refused; 2 usage or setup
 //! error. A caller treats every non-zero exit as a refusal. A standard stream that is closed before the
 //! verb starts changes only what is printed, never the exit code: with stdout closed a pass (exit 0)
-//! prints no line, and with stderr closed its lines are lost (`docs/ac-lock.md`, Standard streams). The
-//! verb's own refusal and setup lines are one stderr line with no path. A ticket the strict reader refuses
-//! gets the reader's error text after the prefix, on one line: each control character and each of U+2028
-//! and U+2029 in that text is printed as a space. That text can hold ticket content, so also a path.
+//! prints no line, and with stderr closed its lines are lost (`docs/ac-lock.md`, Standard streams). A
+//! refusal line and a setup line are each one stderr line, and none of them carries a path the verb was
+//! given: the ticket file, the lock or the pcp. One setup line carries the text of the strict reader, in
+//! which each control character and each of U+2028 and U+2029 is printed as a space. That text can hold
+//! ticket content, so also a path.
 
 use crate::ticket::Ticket;
 use std::io::{Read, Write};
@@ -75,9 +76,10 @@ enum Mode {
     Check { lock: PathBuf, pcp: Option<PathBuf> },
 }
 
-/// None: a flag-shape error (usage). The ticket file is the one word that is not a flag. Exactly one of
-/// `--write` and `--check`; `--pcp` only beside `--check`; every flag at most once; an absolute path with
-/// no `..` part for each flag; the lock is not the ticket file and the pcp is neither of the two.
+/// None: a flag-shape error (usage). The ticket file is the one word that is not a flag, and not empty. A
+/// word that starts with `-` is one of `--write`, `--check` and `--pcp`, each with a value after it and
+/// given at most once. Exactly one of `--write` and `--check`; `--pcp` only beside `--check`; an absolute
+/// path with no `..` part for each flag; the lock is not the ticket file and the pcp is neither of the two.
 fn parse_args(a: &[String]) -> Option<(String, Mode)> {
     let (mut ticket, mut write, mut check, mut pcp): (Option<&str>, Option<&str>, Option<&str>, Option<&str>) = (None, None, None, None);
     let mut it = a.iter();
@@ -152,16 +154,13 @@ fn ac_hash(list: &[String]) -> String {
 }
 
 /// The bytes of one record, read no further than one byte over the cap. A missing path is `missing`.
-/// `not_regular` covers three cases: the lookup finds something other than a regular file (a symbolic
-/// link, a folder, a fifo), the lookup fails with an error other than not-found, or the regular file
-/// cannot be opened or read. The lookup does not follow a symbolic link on the record's own name: a link
-/// of that name is not regular, also when it points at a regular file. A symbolic link in the path to the
-/// record is followed. The file is opened with `O_NOFOLLOW` and `O_NONBLOCK`. A link swapped in after the
-/// lookup fails the open and is not followed. A fifo swapped in after the lookup does not fail the open
-/// and is not waited on, so what the read gives is judged: with no writer it gives no bytes, which
-/// `locked` and `proposal` refuse; with a writer that has written nothing it fails with EAGAIN, which
-/// is `not_regular`; what a writer puts in the fifo is read like the bytes of a file. A hard link is a
-/// regular file.
+/// `not_regular` covers three cases: the lookup finds a name that is not a regular file, the lookup fails
+/// with an error other than not-found, or the file cannot be opened or read. The lookup does not follow a
+/// symbolic link on the record's own name: a link of that name is not regular, also when it points at a
+/// regular file. The open follows no link on the name and waits on no fifo (`O_NOFOLLOW`, `O_NONBLOCK`),
+/// and the read waits on none either; the unit test of the module holds this on a fifo and on a link
+/// behind the lookup. The read answers bytes or an error: the bytes go to the shape check, and the
+/// error is `not_regular`.
 fn read_record(path: &Path, missing: &'static str, not_regular: &'static str) -> Result<Vec<u8>, &'static str> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => {}
@@ -297,7 +296,7 @@ fn write_lock(lock: &Path, id: &str, hash: &str) -> Result<(), Verdict> {
 
 /// The verdict of `--write` from the link and the one removal of the part. The removal counts only when
 /// the link is made: the verb needs it then, and without it exits 2 while the part stays. When the link
-/// fails, no lock is made and the removal changes nothing, so its result is not reported.
+/// fails, no lock is made by this run, so the result of the removal is not reported.
 fn settled(linked: std::io::Result<()>, removed: std::io::Result<()>) -> Result<(), Verdict> {
     match linked {
         Ok(()) => match removed {
@@ -402,16 +401,15 @@ mod tests {
         }
     }
 
-    /// Round 6, B2: what the open and the read give on a fifo, so that the comment of `read_record` and
-    /// the doc say what the code does. No run of the binary can plant a fifo behind the lookup, which
-    /// refuses a fifo on the name at once, so the step after it (`open_read`) is run here. The open is
-    /// not waited on. With no writer the read gives no bytes, which neither record shape accepts; with a
-    /// writer that has written nothing the read fails, with EAGAIN; what a writer puts in the fifo is
-    /// read and judged like the bytes of a file. A link fails the open. Each call runs in a thread of its
-    /// own against a deadline, so an open that waited turns this red, not into a hang. Mutant, each seen
-    /// red: open without `O_NONBLOCK` and the no-writer call passes its deadline; a failed read swallowed
-    /// and the idle-writer call answers `Ok`; a read cut short and the fed fifo comes back cut; open
-    /// without `O_NOFOLLOW` and the link is read.
+    /// Round 6, B2 and round 7, B1: what `open_read` answers on a fifo and on a link, so that the comment
+    /// of `read_record` and the doc say what the code does. No run of the binary can plant a fifo behind
+    /// the lookup, which refuses a fifo on the name at once, so the step after it (`open_read`) is run
+    /// here, on the states planted below and on no other. In `read_record` any error of `open_read` is
+    /// `not_regular` (its last line). The open and the read wait on no fifo. Each call runs in a thread of
+    /// its own against a deadline, so a call that waited turns this red, not into a hang. Mutant, each
+    /// seen red: open without `O_NONBLOCK` and the no-writer call passes its deadline; a failed read
+    /// swallowed and a call with the writer open answers `Ok`; a read cut short and the record of the
+    /// closed writer comes back cut; open without `O_NOFOLLOW` and the link is read.
     #[test]
     fn a_fifo_behind_the_lookup_is_not_waited_on() {
         use super::{locked, open_read, proposal, read_record};
@@ -466,16 +464,28 @@ mod tests {
         let idle = answered("a writer that wrote nothing", &fifo);
         assert_eq!(idle.unwrap_err().kind(), ErrorKind::WouldBlock, "a writer that wrote nothing: the read gets EAGAIN");
 
-        // What the writer puts in the fifo is read and judged like the bytes of a file. The first reader
-        // stays open: it keeps what the writer wrote after the writer closes.
+        // A writer that has written the record and has closed: the bytes are read whole and pass the lock
+        // shape. The first reader stays open: it keeps what the writer wrote after the writer closes.
         let hex = "0123456789abcdef".repeat(4);
         let record = format!("ticket=ac-t1\nac_sha256={hex}\n");
         writer.write_all(record.as_bytes()).unwrap();
         drop(writer);
-        let fed = answered("a fed fifo", &fifo).unwrap();
+        let fed = answered("a writer that wrote the record and closed", &fifo).unwrap();
         drop(holder);
-        assert_eq!(fed, record.as_bytes(), "a fed fifo: the bytes the writer put in");
-        assert_eq!(locked(&fed), Ok(("ac-t1", hex.as_str())), "a fed fifo: judged like the bytes of a file");
+        assert_eq!(fed, record.as_bytes(), "a closed writer: the bytes it put in the fifo, read whole");
+        assert_eq!(locked(&fed), Ok(("ac-t1", hex.as_str())), "a closed writer: the bytes pass the lock shape");
+
+        // Round 7, B1: a writer that has written the record and stays open. The read fails with EAGAIN: no
+        // record comes back while a writer holds the fifo. A second fifo, so the cases above keep their own.
+        let held_fifo = dir.join("record-held");
+        assert!(std::process::Command::new("mkfifo").arg(&held_fifo).status().unwrap().success(), "mkfifo made the fifo");
+        let held_reader = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&held_fifo).unwrap();
+        let mut held_writer = std::fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(&held_fifo).unwrap();
+        held_writer.write_all(record.as_bytes()).unwrap();
+        let held = answered("a writer that stays open after writing", &held_fifo);
+        assert_eq!(held.unwrap_err().kind(), ErrorKind::WouldBlock, "a writer that stays open after writing: the read gets EAGAIN");
+        drop(held_writer);
+        drop(held_reader);
 
         // A link fails the open. Planted twin: the regular file behind it is read whole.
         let file = dir.join("record.file");
