@@ -1,5 +1,5 @@
 //! Process-level tests for `harness scratch clean --quarantine` (docs/scratch.md is the contract; part 1's arms are
-//! `scratch_clean_cli.rs`). Every arm makes its own temp roots, canonicalised (so `/var` and `/private/var` are one
+//! `scratch_clean_cli.rs`). Each arm makes its own temp roots, canonicalised (so `/var` and `/private/var` are one
 //! folder on macOS). An old entry is one whose name carries the date 2020-01-01 with `quarantine_age_days: 3`; a young
 //! one carries the date of the run's own `--ts-ms`. The git shapes the keep walk reads (a `.git` file, a
 //! `worktrees/<name>/gitdir` record) are plain files, so most arms write them by hand; one arm makes a linked work
@@ -34,7 +34,7 @@ impl Tmp {
         Tmp(raw.canonicalize().unwrap())
     }
 
-    /// The root's unique folder name: every path of the test's scratch folders holds it.
+    /// The root's unique folder name: each path of the test's scratch folders holds it.
     fn name(&self) -> &str {
         self.0.file_name().unwrap().to_str().unwrap()
     }
@@ -255,7 +255,7 @@ fn digits_out(l: &str) -> String {
     s
 }
 
-/// Does `got` match `want`, each `<n>` of `want` being one run of digits of `got` and every other byte equal? (The
+/// Does `got` match `want`, each `<n>` of `want` being one run of digits of `got` and each other byte equal? (The
 /// concrete counts of a line stay literal; a size or a free space is `<n>`.)
 fn shaped(want: &str, got: &str) -> bool {
     let mut rest = got;
@@ -282,7 +282,7 @@ fn shaped_lines(ls: &[String], want: &[impl AsRef<str>]) -> bool {
     ls.len() == want.len() && ls.iter().zip(want).all(|(g, w)| shaped(w.as_ref(), g))
 }
 
-/// Every entry under `root`, in a fixed order: path, kind, size, mtime, the target of a link.
+/// Each entry under `root`, in a fixed order: path, kind, size, mtime, the target of a link.
 fn snap(root: &Path) -> Vec<String> {
     let mut rows = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -541,10 +541,10 @@ fn sq_age_an_entry_is_old_at_n_days_and_young_one_second_before() {
     // the control: one second later the same entry is old
     let o = f.cmd_at(&f.config, ts + 1_000, &[]).output().unwrap();
     qitem(&o, "entry", OLD, "would-delete");
-    // a future date (inside the current year + 1) is young too, with the wall clock as "now"; a date before 2020 is
-    // no shape at all
+    // a future date (100 days on: inside the current year + 1 at any time of year) is young too, with the wall clock as
+    // "now"; a date before 2020 is no shape at all
     let now = now_ms() + 3_600_000;
-    let future = format!("old-orch-chats-{}", ymd(now + 400 * DAY_MS));
+    let future = format!("old-orch-chats-{}", ymd(now + 100 * DAY_MS));
     entry(&f.q, &future);
     entry(&f.q, "old-orch-chats-20191231");
     let o = f.cmd_at(&f.config, now, &[]).output().unwrap();
@@ -576,7 +576,7 @@ fn sq_shapes_only_the_session_shapes_are_entries_and_any_other_name_is_never_del
         "old-orch-chats-0abcdef0-20200101",
         "orch-00000000-tmp-20200101",
     ];
-    // names of another shape: never deleted whole, never listed as an entry
+    // names of another shape: not deleted whole, not listed as an entry
     let others = [
         "orch-usage-20200101",
         "a47-teardown-20200101",
@@ -597,7 +597,7 @@ fn sq_shapes_only_the_session_shapes_are_entries_and_any_other_name_is_never_del
     for n in others {
         entry(&f.q, n);
     }
-    // a top-level FILE with a shape name is never an entry
+    // a top-level FILE with a shape name is not an entry
     file(&f.q, "orch-0abcdef1-tmp-20200101", b"a file\n");
     // build output inside a name of another shape is still handled (criterion 5)
     nm(&f.q, "a47-teardown-20200101/node_modules");
@@ -784,6 +784,8 @@ fn sq_unreadable_what_the_walk_cannot_judge_keeps_the_whole_entry_and_the_run_go
     // 2 and 3: folders of mode 000 (skipped where the effective uid is 0)
     let mut modes: Vec<Mode> = Vec::new();
     let mut mode_entries = 0usize;
+    // the `.git` folder holding the inner mode-000 folder (arm 3), for the on-disk check
+    let mut inner_git: Option<PathBuf> = None;
     if root_runner() {
         eprintln!("skipped: the effective uid is 0 and file modes are ignored (the mode-000 arms)");
     } else {
@@ -798,6 +800,7 @@ fn sq_unreadable_what_the_walk_cannot_judge_keeps_the_whole_entry_and_the_run_go
         fs::create_dir_all(&inner).unwrap();
         fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();
         modes.push(Mode(inside.clone(), 0o700));
+        inner_git = Some(inside.join("repo/.git"));
         mode_entries = 2;
     }
     let o = f.apply();
@@ -813,6 +816,12 @@ fn sq_unreadable_what_the_walk_cannot_judge_keeps_the_whole_entry_and_the_run_go
     assert_eq!(ls.len(), 4 + mode_entries, "one line per entry and the total: {ls:?}");
     total_in(&ls, "apply", 1, 2 + mode_entries, 0);
     assert!(deep_git.is_file() && garbage.join("w/.git").is_file(), "each kept entry is still on disk");
+    for m in &modes {
+        assert!(m.0.is_dir(), "a kept entry holding a mode-000 folder is still on disk");
+    }
+    if let Some(g) = &inner_git {
+        assert!(g.join("locked").is_dir(), "the mode-000 folder inside the repo's `.git` is still on disk");
+    }
     assert!(!plain.exists());
     drop(modes);
 }
@@ -969,7 +978,7 @@ fn sq_live_a_live_ticket_name_at_any_depth_the_walk_reaches_keeps_the_entry() {
 
 /// The seam arms run in-process and assert only what the in-process run can reach: exit 0 or 3, the keep line, and
 /// the entry on disk (libtest runs each test on a spawned thread, so the single-thread guard before a delete
-/// refuses an in-process delete on macOS; every positive delete is proven by a binary arm).
+/// refuses an in-process delete on macOS; each positive delete is proven by a binary arm).
 #[test]
 fn sq_claim_midrun_a_lane_claimed_between_the_verdict_and_the_delete_keeps_the_entry() {
     let f = qfix(&[]);

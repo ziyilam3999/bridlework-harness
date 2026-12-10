@@ -43,7 +43,7 @@ factory:
   design_tier: T3
 
 # The OPTIONAL cleanup section (docs/scratch.md) holds the settings of `harness scratch clean`. Every key is optional
-# and appears at most once. The verb itself needs jobs_root in every run and busy_minutes when it runs with --job-tmp;
+# and appears at most once. The verb itself needs jobs_root in each run and busy_minutes when it runs with --job-tmp;
 # --quarantine (the quarantine part) needs quarantine_dir and quarantine_age_days too. It is comment lines only here,
 # with no path value. An engine older than the verb refuses the unknown section, so add it to a private file only after
 # the engine is rebuilt from a master that holds the verb.

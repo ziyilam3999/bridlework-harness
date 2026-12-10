@@ -116,9 +116,9 @@ pub struct QuarantineLimits {
     pub build_visited: usize,
     /// Build-output matches one top-level entry holds at most.
     pub build_matches: usize,
-    /// TEST ONLY: the device every device check of the quarantine part compares against. `None` (what the CLI
-    /// passes, always): the device of the canonical quarantine dir. `Some(n)`: that number, so an in-process test
-    /// can make every folder read as another device (`keep other-device` needs a second file system otherwise).
+    /// TEST ONLY: the device each device check of the quarantine part compares against. `None` (what the CLI
+    /// passes): the device of the canonical quarantine dir. `Some(n)`: that number, so an in-process test can
+    /// make each folder read as another device (`keep other-device` needs a second file system otherwise).
     pub home_dev: Option<u64>,
 }
 
@@ -578,7 +578,7 @@ fn run(a: &CleanArgs, limits: Limits, ql: QuarantineLimits, step: &dyn Fn(&Path)
     // ---- refusals (exit 2): every check runs before anything is read for a verdict, let alone deleted
     let cfg = Config::load(&a.config).map_err(|e| halted(2, &lines, &format!("config unreadable ({e})")))?;
     let cleanup = cfg.cleanup();
-    // the jobs root is required in every run (the run lock is taken on it); busy_minutes only with the job tmp part;
+    // the jobs root is required in each run (the run lock is taken on it); busy_minutes only with the job tmp part;
     // the two quarantine keys only with --quarantine
     let Some(jobs_root_text) = cleanup.jobs_root.as_deref() else {
         return refuse(&lines, "cleanup.jobs_root is missing from the config");
@@ -743,7 +743,7 @@ fn run(a: &CleanArgs, limits: Limits, ql: QuarantineLimits, step: &dyn Fn(&Path)
             }
         }
     }
-    // ---- part 2: the quarantine dir, after every job tmp line; --only never limits it
+    // ---- part 2: the quarantine dir, after the job tmp lines; --only does not limit it
     if let (Some(qdir), true) = (&qdir, a.quarantine) {
         let home = ql.home_dev.unwrap_or_else(|| fs::symlink_metadata(qdir).map_or(0, |m| m.dev()));
         let mut q = Quarantine {
@@ -1011,7 +1011,7 @@ fn worktree_records(gitdir: &Path) -> Result<Vec<(OsString, Vec<u8>)>, ()> {
 }
 
 /// Does the path `raw` (absolute, or taken from `base`), resolved, lie outside the entry `real_entry` and exist?
-/// The target is canonicalised (`..` and links resolved) and compared by whole path components, never by a textual
+/// The target is canonicalised (`..` and links resolved) and compared by whole path components, not by a textual
 /// prefix of the spelling. A canonicalisation that finds nothing: the target is gone (`Ok(false)`). Any other
 /// canonicalisation failure is an error.
 fn target_outside(base: &Path, raw: &[u8], real_entry: &Path) -> Result<bool, ()> {
@@ -1114,6 +1114,15 @@ pub fn keep_walk(entry: &Path, home: u64, live: &[String], depth_limit: usize, e
             };
             let raw = name.as_bytes();
             names.push(raw.to_vec());
+            // keep (d): a folder on another device, a `.git` folder included
+            let real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            if real_dir && meta.dev() != home {
+                return kept_only(OTHER_DEVICE);
+            }
+            // keep (b): the name of any entry, a file or a link included
+            if !live.is_empty() && names_live(&name, live) {
+                live_hit = true;
+            }
             // keep (a): what the repo named `.git` (any ASCII case) links to
             if raw.eq_ignore_ascii_case(b".git") {
                 let mut targets: Vec<(PathBuf, Vec<u8>)> = Vec::new();
@@ -1156,15 +1165,7 @@ pub fn keep_walk(entry: &Path, home: u64, live: &[String], depth_limit: usize, e
                 }
                 continue;
             }
-            // keep (b): the name of any entry, a file or a link included
-            if !live.is_empty() && names_live(&name, live) {
-                live_hit = true;
-            }
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                // keep (d)
-                if meta.dev() != home {
-                    return kept_only(OTHER_DEVICE);
-                }
+            if real_dir {
                 if build_folder(&p, raw) {
                     continue; // build output is not entered by this walk (the size walk measures it)
                 }
@@ -1185,10 +1186,10 @@ pub fn keep_walk(entry: &Path, home: u64, live: &[String], depth_limit: usize, e
     KeepWalk { reason, linking, names }
 }
 
-/// The allocated size (blocks times 512) of the entries below `root`: no-follow, on device `home`, entering every
+/// The allocated size (blocks times 512) of the entries below `root`: no-follow, on device `home`, entering each
 /// folder (a `.git` folder, a bare repo and build output included). `Some(reason)` keeps the whole item: a read or
 /// stat that fails other than not-found (`unreadable`), a folder on another device (`other-device`), so the
-/// recursive delete never meets a folder it cannot read or a mount part way. `None` past the cap: the verdict is
+/// recursive delete meets no folder it cannot read and no mount part way. `None` past the cap: the verdict is
 /// unchanged and the bytes are a lower bound.
 fn size_walk(root: &Path, home: u64, cap: usize) -> (u64, Option<&'static str>) {
     let mut bytes = 0u64;
@@ -1246,8 +1247,8 @@ enum BScan {
 }
 
 /// The build-output walk of one top-level entry of the quarantine dir (a real directory): no-follow, on device
-/// `home`, a match at most `MAX_BUILD_DEPTH` levels below the quarantine dir, never into a folder named `.git` (the
-/// name matched in any ASCII case), into no link and no folder named by a live ticket, and with no descent into a
+/// `home`, a match at most `MAX_BUILD_DEPTH` levels below the quarantine dir, into no folder named `.git` (the
+/// name matched in any ASCII case), no link and no folder named by a live ticket, and with no descent into a
 /// match. A match is a real directory `node_modules`, or one named `target` holding the cargo cache tag. A folder
 /// on another device is not entered; a match on another device is still listed (the item line keeps it). A folder
 /// that cannot be read is not entered (what is under it stays, and no line names it). The caps count per top-level
@@ -1317,7 +1318,7 @@ fn kind_of(name: &[u8]) -> &'static str {
     }
 }
 
-/// The quarantine part of the run: every job tmp line is printed already. Top-level entries are handled in byte
+/// The quarantine part of the run: the job tmp lines are printed already. Top-level entries are handled in byte
 /// order of their names, and the build-output matches inside one entry in byte order of their rel path.
 fn quarantine_run(q: &mut Quarantine, qtops: &[OsString]) -> Res<Tally> {
     let mut t = Tally::default();
@@ -1326,7 +1327,7 @@ fn quarantine_run(q: &mut Quarantine, qtops: &[OsString]) -> Res<Tally> {
     for name in qtops {
         let raw = name.as_bytes();
         if raw.first().is_some_and(|b| *b == b'.' || *b == b'@') {
-            continue; // put's shelf, bw retire staging: never entered, never listed
+            continue; // put's shelf, bw retire staging: not entered, not listed
         }
         let path = q.qdir.join(name);
         let meta = match fs::symlink_metadata(&path) {
@@ -1415,7 +1416,7 @@ impl Quarantine<'_> {
     }
 
     /// The pre-delete re-check and the delete of one item whose first verdict is a delete (part 1's frame): the TEST
-    /// SEAM step, the live set read again (a read error stops the run), every name the walk recorded tested again
+    /// SEAM step, the live set read again (a read error stops the run), each name the walk recorded tested again
     /// (`keep live-lane`), the item's identity by a no-follow stat (`keep changed`), the thread guard, the delete
     /// through the engine's no-follow path. A dry run deletes nothing and re-checks nothing.
     fn delete_item(&mut self, path: &Path, chain: &[(PathBuf, u64, u64)], names: &[OsString]) -> Res<Outcome> {
