@@ -231,3 +231,7 @@ Exit 2, stdout empty, one fixed stderr line `harness: error: <what>`, when `--in
 - `plan fresh` reads the index file's place, not its content; the answer is about the work tree git finds from the file's folder, so a regular file that opens for reading in the checkout gives the checkout's answer, and a file in a nested repository gives that repository's answer. A file under `.git/` is refused.
 - `plan fresh` tests cover the refusals for an unreadable file (skipped when the tests run as root), a folder, a missing file, an `origin/HEAD` that does not point under `refs/remotes/origin/`, a sha256 repository (skipped with a printed note when the local git cannot make one), inherited `GIT_DIR` and `GIT_WORK_TREE`, and `--index /`. The pins for hooks off, no stdin and `--no-optional-locks` have no test: no call of the verb runs a hook, reads stdin or needs a lock.
 - `plan fresh` compares with `refs/remotes/origin/HEAD` only: a checkout on another branch is exit 2, not a compared answer.
+
+## plan size
+
+`harness plan size <ticket-file> --repo-dir <absolute-dir> --from <full-sha> --to <full-sha> [--override ...]` gives a diff between two commits a size `S`, `M` or `L` from its changed paths, and the ticket's `size` and an override may raise it. The rule, the output, the log line of an accepted override and the exit codes are in [plan-size.md](plan-size.md); what it does not cover is in its "Not covered" section.
