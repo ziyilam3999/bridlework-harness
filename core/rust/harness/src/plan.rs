@@ -14,8 +14,9 @@
 //! (`refs/remotes/origin/HEAD` resolved to its target), from local refs only: no fetch, no network. One stdout line;
 //! exit 0 current, 1 behind or diverged, 2 usage or the checkout cannot be judged (one fixed stderr line, git's own
 //! stderr is not passed through).
-//! `harness plan size` (Unix; `docs/plan-size.md` is the contract) reads the repo only; its one write is the `--log` append
-//! of an accepted override. It gives a diff between two commits a size S, M or L from its changed paths. The ticket's `size` and an override may raise it; an override that lowers is refused.
+//! `harness plan size` (Unix; `docs/plan-size.md` is the contract) reads the ticket file and the repo and writes neither;
+//! its one write is the `--log` append of an accepted override. It gives a diff between two commits a size S, M or L from
+//! its changed paths. The ticket's `size` and an override may raise it; an override that lowers is refused.
 
 use crate::plan_index::{self, Row, State};
 use crate::ticket::Ticket;
@@ -1049,9 +1050,8 @@ fn size_cmd(a: &[String]) -> i32 {
     if args.from == args.to {
         return fail("--from equals --to");
     }
-    // `--ignore-submodules=none` is defensive, as in `ticket risk`: it asks for submodule entries whatever a
-    // `diff.ignoreSubmodules` setting of the repo config or a `submodule.<name>.ignore` setting of `.gitmodules`
-    // says (the test sets the first).
+    // `--ignore-submodules=none`, the flag `ticket risk` passes too: with `diff.ignoreSubmodules=all` set in the
+    // repo config, a changed submodule entry is still one changed path (tested in `tests/plan_size_cli.rs`).
     let Some(raw) = git_ok(repo, &["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", &args.from, &args.to]) else {
         return fail("a git call failed");
     };

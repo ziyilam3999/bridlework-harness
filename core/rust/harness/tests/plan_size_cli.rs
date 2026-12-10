@@ -1,6 +1,6 @@
 //! Process-level tests for `harness plan size`. The real binary runs as a child against scratch git repos
-//! built with local git only (no network). Each rule case compares the whole stdout. A refusal case
-//! compares its stderr line (some by a needle), most also the exit code and an empty stdout; a few cases
+//! built with local git only (no network). Each case run through `rule` compares the whole stdout. A refusal
+//! case compares its stderr line (some by a needle), most also the exit code and an empty stdout; a few cases
 //! compare one part of the output (a summary line, a log file, a line count). No test waits on a clock.
 #![cfg(unix)]
 use std::fs;
@@ -317,7 +317,8 @@ fn size_one_docs_path_is_m() {
     let b = base(&r);
     let t = ticket(&r, "S");
     let h = commit_all(&r.dir, &[("src/a.rs", "fn a() {}\n"), ("keep.txt", "k\n"), ("docs/x.md", "# x\n")]);
-    // Each case is compared and its failure kept, so one run names every case that is red.
+    // Each case is compared and a differing output is kept; the assert at the end names each kept case. An
+    // assert inside `rule` or `ok` still stops the test at that case.
     let mut failed: Vec<String> = Vec::new();
     let mut check = |what: &str, got: String, want: String| {
         if got != want {
@@ -356,7 +357,8 @@ fn size_one_added_test_or_module_is_m() {
         ("src/c.test.ts.snap", false, false, "a second dot after the ending"),
         ("core/srcb/b.rs", false, false, "a folder that only starts with src"),
     ];
-    // Each case is compared and its failure kept, so one run names every case that is red.
+    // Each case is compared and a differing output is kept; the assert at the end names each kept case. An
+    // assert inside `rule` or `ok` still stops the test at that case.
     let mut failed: Vec<String> = Vec::new();
     for (path, test, module, what) in cases {
         let r = repo();
@@ -417,9 +419,9 @@ fn size_over_five_paths_is_l_with_split_owed() {
 }
 
 /// The same inputs give the same bytes: two runs, the same pair in a second clone, a dirty work tree, an
-/// untracked file and a changed index change nothing (each rule case goes through `rule`). Here the three
-/// work tree states come one at a time, each shown by `git status` before the run on it, and the repo and the
-/// ticket file are not written.
+/// untracked file and a changed index change nothing (each case run through `rule` gets those runs). Here the
+/// three work tree states come one at a time in the repo, each shown by `git status` before the run on it, and
+/// the repo and the ticket file hold the same bytes before and after the last run.
 #[test]
 fn size_same_inputs_give_the_same_bytes_and_nothing_is_written() {
     let r = repo();
@@ -694,7 +696,7 @@ fn size_refuses_bad_flags_and_inputs() {
         assert!(o.stderr.starts_with("harness: error: ") && o.stderr.contains(needle), "{name}: {}", o.stderr);
         assert!(!log.exists(), "{name}: writes no log");
     }
-    // The two refusals of the repo dir name what failed, each on its own repo and commit pair.
+    // The two refusals of the repo dir print the same stderr line, each checked on its own repo and commit pair.
     for (name, d, from, to) in [("not a git repo", &plain, &b, &h), ("config does not parse", &bad.dir, &bb, &bh)] {
         let o = run_raw(&args_in(d, &t, from, to, &[]));
         assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (2, "", "harness: error: git could not read the repo dir\n"), "{name}");
