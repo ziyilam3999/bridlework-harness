@@ -918,7 +918,8 @@ fn sc_store_link_a_link_that_cannot_be_resolved_keeps_every_clone() {
         let f = fix();
         let a = f.clean("a");
         let b = f.clean("b");
-        relink(&a.join(".git").join(if name == "loop" { "loop" } else { "gone" }), Path::new(target));        let o = f.apply(&[]);
+        relink(&a.join(".git").join(if name == "loop" { "loop" } else { "gone" }), Path::new(target));
+        let o = f.apply(&[]);
         assert_eq!(code(&o), 0, "{name}: {}", err(&o));
         item(&o, "a", "keep unreadable");
         item(&o, "b", "keep unreadable");
