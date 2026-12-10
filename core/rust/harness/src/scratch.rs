@@ -3,11 +3,13 @@
 //! Dry run unless `--apply`.
 //!
 //! The walks do not follow a link. The canonicalise steps do, by design: the jobs root, the lanes dir, the quarantine
-//! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp`, a local
-//! remote's path, an alternates line's store (read as git reads the line; canonicalised where that succeeds, so a
-//! link is followed before a `..` after it applies; Linux: `resolve_store`), the real path of the object store a
-//! relative alternates line is taken from, and the compare of git's `--show-toplevel` with the clone folder. So does
-//! the stat that gives each folder on the path of an alternates entry its device and inode (the compare of an
+//! dir, the temp folder, `/tmp` and `/private/tmp`, the folder of the record, the resolve of `--job-tmp` (the target
+//! of a link on its way included), a local remote's path, an alternates line's store (read as git reads the line;
+//! canonicalised where that succeeds, so a link is followed before a `..` after it applies; Linux: `resolve_store`),
+//! the real path of the object store a relative alternates line is taken from, the store a `commondir` file names
+//! (resolved the same way), the real paths of the link walk (the repo folder, each link met in it and the parent
+//! folder of a dangling link), and the compare of git's `--show-toplevel` with the clone folder. So does the stat that
+//! gives each folder on the path of an alternates entry its device and inode (the compare of an
 //! alternates entry with the candidates is by identity; a store that is gone is matched as spelled too). The verb
 //! never runs a shell or calls an rm program: a clone is removed through the engine's no-follow delete path
 //! (`quarantine::walk_and_delete`, the path `quarantine` uses for listed entries), which enters the job tmp by its
@@ -48,7 +50,7 @@ pub const MAX_JOB_TMP_VISITED: usize = 100_000;
 /// (`keep unreadable`) and the run goes on with the next candidate.
 pub const MAX_INNER_VISITED: usize = 100_000;
 /// Fixed cap on entries one walk of a repo folder visits when it looks for symbolic links. Reaching it keeps every
-/// clone of the run `unreadable`.
+/// clone of the run that checks 1 to 4 did not already keep (`unreadable`).
 pub const MAX_LINK_VISITED: usize = 1_000_000;
 /// Every git child is killed after this long: its clone is kept `git-failed`.
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -441,8 +443,9 @@ impl Alternates {
 
     /// Fill `ids` from `sources`. A path that does not exist, or that runs through a file, is skipped. A file at the
     /// end of a path is entered too: its identity is no folder's, so it can only keep a clone, never free one. Any
-    /// other stat failure leaves the identity unknown, so every clone is kept (`unreadable`). The stat follows links,
-    /// so each folder of the path of a store that is there, or of a gone store's spelled path, is matched by identity.
+    /// other stat failure leaves the identity unknown, so every clone that checks 1 to 4 did not already keep is kept
+    /// `unreadable`. The stat follows links, so each folder of the path of a store that is there, or of a gone store's
+    /// spelled path, is matched by identity.
     fn identify(&mut self) {
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for s in &self.sources {
@@ -562,9 +565,10 @@ fn run(a: &CleanArgs, limits: Limits, step: &dyn Fn(&Path)) -> Res<Run> {
             Err(()) => alt.unreadable = true,
         }
     }
-    // every repo under the job tmp, at any depth, a nested one inside a kept clone, a bare repo or a `.git` folder
-    // included: a borrower below depth 2 is not a candidate, and the clone it borrows from must stay. An incomplete
-    // scan keeps every clone.
+    // every repo folder under the job tmp, at any depth (the scan enters no link and reads no `.git` file), a nested
+    // one inside a kept clone, a bare repo or a `.git` folder included: a borrower below depth 2 is not a candidate,
+    // and the clone it borrows from must stay. An incomplete scan keeps every clone that checks 1 to 4 did not
+    // already keep.
     match scan_alternates(&job_tmp, limits.job_tmp_visited, limits.link_visited) {
         Ok(list) => alt.sources.extend(list),
         Err(()) => alt.unreadable = true,
@@ -847,7 +851,8 @@ fn read_alternates(c: &Cand, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
 /// The stores the repo folder `gitdir` shares with another repo apart from an alternates line: what its `commondir`
 /// file names (absolute, or taken from `gitdir`) and what the symbolic links in it lead to (`link_walk`). A linked
 /// `objects` needs no read of its own: `objects/info/alternates` is read through it. A file that cannot be read, a link
-/// that cannot be resolved, the walk bound: `Err`, and the caller keeps every clone.
+/// that cannot be resolved, the walk bound: `Err`, and the caller keeps every clone that checks 1 to 4 did not
+/// already keep.
 fn read_shared(gitdir: &Path, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
     let mut sh: Vec<PathBuf> = Vec::new();
     link_walk(gitdir, link_cap, &mut sh)?;
@@ -954,17 +959,20 @@ fn is_bare_gitdir(dir: &Path) -> Result<bool, ()> {
 /// The most object stores one scan follows through chained alternates (a cap of this verb's own).
 const MAX_STORES: usize = 1000;
 
-/// Every object store that any repo under the job tmp, at any depth, names in its `objects/info/alternates`, and the
-/// stores those name in turn (chained alternates), each as `resolve_store` gives it; with them the stores a repo
-/// names by a `commondir` file or by a symbolic link inside its repo folder (`read_shared`). The walk is no-follow and
-/// stays on the device of the job tmp; it enters every folder, a work tree, a `.git` folder (a submodule repo in its
-/// `modules` included) and a bare repo too, since a borrower may be kept inside any of them. A folder is entered only
-/// after a no-follow stat says it is a folder; one swapped for a link after that stat and before its read is read
-/// through the link (a read only: nothing is deleted or written by the scan). A `.git` folder is found by its name
-/// in any case, a bare repo by an entry named `HEAD` and one named `objects` of any type. Its cap counts folders
-/// read, `job_tmp_visited` of the run's limits. `Err`: the scan is incomplete (the cap, a folder that cannot be read,
-/// a folder on another device, an alternates file that cannot be read, too many stores): the caller keeps every
-/// clone, since a repo the scan did not see could be a borrower of any of them.
+/// Every object store that a repo folder under the job tmp names in its `objects/info/alternates`, at any depth where
+/// the walk enters (a `.git` that is a link or a file is not read), and the stores those name in turn (chained
+/// alternates), each as `resolve_store` gives it; with them the stores a repo names by a `commondir` file or by a
+/// symbolic link inside its repo folder (`read_shared`). The walk is no-follow and stays on the device of the job tmp;
+/// it enters every folder, a work tree, a `.git` folder (a submodule repo in its `modules` included) and a bare repo
+/// too, since a borrower may be kept inside any of them. A folder is entered only after a no-follow stat says it is a
+/// folder; one swapped for a link after that stat and before its read is read through the link (a read only: nothing
+/// is deleted or written by the scan). A `.git` folder is found by its name in any case, a bare repo by an entry named
+/// `HEAD` and one named `objects` or `commondir`, each of any type (`is_bare_gitdir`). A `.git` that is a link or a
+/// file is not entered: a repo below depth 2 whose `.git` is one is not read (`docs/scratch.md`, known limits). The
+/// cap counts folders read, `job_tmp_visited` of the run's limits. `Err`: the scan is incomplete (the cap, a folder
+/// that cannot be read, a folder on another device, an alternates file that cannot be read, too many stores): the
+/// caller keeps every clone that checks 1 to 4 did not already keep, since a repo the scan did not see could be a
+/// borrower of any of them.
 fn scan_alternates(job_tmp: &Path, cap: usize, link_cap: usize) -> Result<Vec<PathBuf>, ()> {
     let dev = fs::symlink_metadata(job_tmp).map_err(|_| ())?.dev();
     let mut folders = 0usize;
@@ -1030,7 +1038,7 @@ fn scan_alternates(job_tmp: &Path, cap: usize, link_cap: usize) -> Result<Vec<Pa
 /// closing quote is not resolved with certainty, and neither is a path whose canonicalisation fails for another
 /// reason than a missing component or a path through a file (`NotADirectory`): a folder that cannot be examined, a
 /// link loop. Nor the real folder of `objects` when it cannot be found. Each of those is an error: the caller keeps
-/// every candidate, since any of them could be the store the line names.
+/// every candidate that checks 1 to 4 did not already keep, since any of them could be the store the line names.
 ///
 /// An un-quoted or plain line names its store as spelled when it is absolute; a relative one is taken from the REAL
 /// folder of `objects` (git resolves the real folder of the object store first). The joined path is then resolved
@@ -1136,7 +1144,8 @@ fn unquote_c(line: &[u8]) -> Option<(Vec<u8>, &[u8])> {
 /// folder that cannot be examined, a link loop) is an error: the store is then unknown.
 /// Linux, `<file>/..`: the canonicalise fails with `NotADirectory` (git, and macOS, give the folder of the file), so
 /// the path is taken for a gone store and comes back as spelled. The chained read of that spelling fails there, the
-/// scan is incomplete, and the clones are kept `unreadable`: over-keeping, no loss.
+/// scan is incomplete, and every clone that checks 1 to 4 did not already keep is kept `unreadable`: over-keeping,
+/// no loss.
 fn resolve_store(full: &Path) -> Result<PathBuf, ()> {
     match full.canonicalize() {
         Ok(real) => Ok(real),
@@ -1496,7 +1505,7 @@ mod tests {
 
     /// Each shape git gave up on in the same probe (it then took the raw line as a relative path that is not there), and
     /// the text after a closing quote that git reads by no rule this verb can copy: the line is not resolved with
-    /// certainty, and the caller keeps every clone.
+    /// certainty, and the caller keeps every clone that checks 1 to 4 did not already keep.
     #[test]
     fn a_quoted_alternates_line_outside_those_rules_is_not_resolved() {
         for line in [
