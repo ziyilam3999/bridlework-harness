@@ -3,7 +3,7 @@
 //! starts; `--check` says whether they are unchanged, and refuses a change unless a Plan Change Proposal
 //! record (`--pcp`) names the ticket, a typed approval, the locked hash and the hash now. Only the decoded
 //! `acceptance_criteria` list is hashed, never another key, and no criterion text is printed or written.
-//! `--check` reads and writes nothing. An unchanged list answers at once and never reads the pcp file.
+//! `--check` writes nothing. An unchanged list answers at once and never reads the pcp file.
 //! Exit codes: 0 written, unchanged or changed-approved (one stdout line); 1 refused; 2 usage or setup
 //! error. A caller treats every non-zero exit as a refusal. The verb's own refusal and setup lines are one
 //! stderr line with no path. A ticket the strict reader refuses gets the reader's error text after the

@@ -916,8 +916,24 @@ fn ac_lock_ticket_id_and_ticket_errors() {
     let c = case(&ONE_TWO);
     assert_eq!(write(&c).code, 0);
     let fresh = c.t.0.join("logs/fresh.ac-lock");
-    let bad: [(&str, String); 4] = [
-        ("the AC changed to an empty list after the lock", ticket_text("ac-t1", &["[]"])),
+    // Round 3, note 1: the AC emptied after the lock. `json_list` wraps each item in its brackets, so an
+    // item `[]` plants `[[]]`, a list of one list: that is the second case, named. The first is the real
+    // empty list `[]`. The ticket text of each case is checked for the list its name says, and the stderr
+    // line is written out per case from the reader's text for that shape (`ticket.rs`), not built with the
+    // verb's rule.
+    let emptied: [(&str, String, &str, &str); 2] = [
+        ("the AC changed to an empty list after the lock", ticket_text("ac-t1", &[]), "\"acceptance_criteria\": []", "harness: error: the ticket file is refused: `acceptance_criteria`: must not be empty"),
+        ("the AC changed to a list of one list after the lock", ticket_text("ac-t1", &["[]"]), "\"acceptance_criteria\": [[]]", "harness: error: the ticket file is refused: `acceptance_criteria`: expected '\"'"),
+    ];
+    let mut n = 0;
+    for (name, text, list, line) in &emptied {
+        n += 1;
+        assert!(text.contains(list), "{name}: the ticket file holds {list}");
+        let file = put(&c.t.0, &format!("in/empty-{n}.json"), text);
+        error_line(&format!("{name}, --write"), write_at(&file, &fresh), line);
+        error_line(&format!("{name}, --check"), check_at(&file, &c.lock, Some(&c.pcp)), line);
+    }
+    let bad: [(&str, String); 3] = [
         ("not JSON", "{not json".to_string()),
         ("a size the reader refuses", ticket_text("ac-t1", &ONE_TWO).replace("\"size\": \"S\"", "\"size\": \"XL\"")),
         ("no acceptance criteria key", ticket_text("ac-t1", &ONE_TWO).replace("\"acceptance_criteria\": [\"one\", \"two\"], ", "")),
@@ -1138,6 +1154,8 @@ fn ac_lock_doc_holds_the_contract() {
         "- `0`:",
         "- `1`:",
         "- `2`:",
+        // The doc it names beside the ticket contract (round 3, note 3).
+        "docs/plan-size.md",
     ] {
         assert!(doc.contains(needle), "the doc holds {needle}");
     }

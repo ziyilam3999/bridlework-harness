@@ -15,7 +15,9 @@ usage: harness ticket ac-lock <ticket-file> (--write <absolute-file> | --check <
 ```
 
 - `<ticket-file>`: the ticket file, read with the strict ticket reader (`docs/ticket-contract.md`). Only
-  its `id` and its decoded `acceptance_criteria` list are used.
+  its `id` and its decoded `acceptance_criteria` list are used. `harness plan size`
+  (`docs/plan-size.md`) is part (d) of the same plan row P5-rest: it reads the ticket with the same reader
+  and uses only its `id` and `size`.
 - `--write <absolute-file>`: the lock file to make. `<state>/logs/<id>.ac-lock` is the name `bw` will pass.
 - `--check <absolute-file>`: the lock file to judge the ticket against.
 - `--pcp <absolute-file>`: the Plan Change Proposal record, read only when the AC changed.
@@ -166,9 +168,9 @@ The first failing step stops the verb and prints on stderr.
 - `0`: written, unchanged or changed-approved. One stdout line.
 - `1`: refused. One stderr line, stdout empty.
 - `2`: a usage error (the usage line) or a setup error (`harness: error: <what>`), with stdout empty: a
-  ticket the strict reader refuses (its text after the prefix, as `plan-gate` reports it), or the lock
-  file cannot be checked or written because its folder is missing or is not a folder. Each is one stderr
-  line: every control character, U+2028 and U+2029 in the text of a refused ticket is printed as a space.
+  ticket the strict reader refuses (its text after the prefix; this verb prints every control character,
+  U+2028 and U+2029 in it as a space, so it is one line), or the lock file cannot be checked or written
+  because its folder is missing or is not a folder. Each is one stderr line.
 
 A caller must treat every non-zero exit as a refusal, exit 2 included.
 
