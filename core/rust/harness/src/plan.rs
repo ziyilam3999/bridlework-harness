@@ -1050,8 +1050,8 @@ fn size_cmd(a: &[String]) -> i32 {
     if args.from == args.to {
         return fail("--from equals --to");
     }
-    // `--ignore-submodules=none`, the flag `ticket risk` passes too: with `diff.ignoreSubmodules=all` set in the
-    // repo config, a changed submodule entry is still one changed path (tested in `tests/plan_size_cli.rs`).
+    // `--ignore-submodules=none`, the flag `ticket risk` passes too: a `.gitmodules` that marks a submodule
+    // `ignore = all` does not hide a changed submodule entry (`tests/plan_size_cli.rs` commits such a file).
     let Some(raw) = git_ok(repo, &["diff-tree", "-r", "-z", "--raw", "--no-renames", "--ignore-submodules=none", &args.from, &args.to]) else {
         return fail("a git call failed");
     };

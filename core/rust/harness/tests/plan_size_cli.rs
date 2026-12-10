@@ -278,7 +278,8 @@ fn tree_bytes(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
 
 // Mutant: read the 5-file edge as over 4, count no new test file, count no new Rust module, read a docs
 // path as a code file, take the declared size as final, accept an override that lowers, write the log line
-// before the lower check, or accept a blank reason, and a named test below turns red.
+// before the lower check, accept a blank reason, or drop `--ignore-submodules=none` from the tree compare,
+// and a named test below turns red.
 
 /// S: one changed path, a code file, no new test file and no new Rust module.
 #[test]
@@ -298,9 +299,12 @@ fn size_one_changed_code_file_is_s() {
     g(&r.dir, &["rm", "-q", "src/a.rs"]);
     let d = commit(&r.dir);
     assert_eq!(rule(&r, &t, &x, &d), line("src/a.rs", "D", false, false) + &summary(&x, &d, sum("S", "S", 1)));
-    // A changed submodule entry is one changed path (git does not check that the commit exists), also with
-    // a submodule setting in the config of the repo.
+    // A changed submodule entry is one changed path (git does not check that the commit exists). The
+    // committed `.gitmodules` marks it `ignore = all`: without `--ignore-submodules=none` the tree compare
+    // lists no path. The config setting does not hide the entry: `diff-tree` does not read it.
     g(&r.dir, &["config", "diff.ignoreSubmodules", "all"]);
+    fs::write(r.dir.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = vendor/sub\n\tignore = all\n").unwrap();
+    g(&r.dir, &["add", ".gitmodules"]);
     let point = |sha: &str| {
         g(&r.dir, &["update-index", "--add", "--cacheinfo", &format!("160000,{sha},vendor/sub")]);
         commit(&r.dir)
@@ -310,7 +314,8 @@ fn size_one_changed_code_file_is_s() {
     assert_eq!(rule(&r, &t, &p, &q), line("vendor/sub", "M", false, false) + &summary(&p, &q, sum("S", "S", 1)));
 }
 
-/// M: a docs path is not a code file, so one docs path is M; a `.md` path is not a test file.
+/// M: a `.md` path and a path under `docs` are not code files, so one such path is M; a `.md` path is not a
+/// test file.
 #[test]
 fn size_one_docs_path_is_m() {
     let r = repo();
@@ -335,6 +340,10 @@ fn size_one_docs_path_is_m() {
     // A test file under docs is counted as a new test file; it is not a code file.
     let h5 = commit_all(&r.dir, &[("docs/tests/x.rs", "fn t() {}\n")]);
     check("docs/tests/x.rs added", rule(&r, &t, &h4, &h5), line("docs/tests/x.rs", "A", true, false) + &summary(&h4, &h5, Sum { tests: 1, ..sum("M", "S", 1) }));
+    // A file under docs that is not `.md` and not a test file: one changed path, and M only because of its
+    // folder (the same file under src would be S).
+    let h6 = commit_all(&r.dir, &[("docs/diagram.svg", "<svg/>\n")]);
+    check("docs/diagram.svg added", rule(&r, &t, &h5, &h6), line("docs/diagram.svg", "A", false, false) + &summary(&h5, &h6, sum("M", "S", 1)));
     assert!(failed.is_empty(), "{} case(s) failed:\n{}", failed.len(), failed.join("\n"));
 }
 

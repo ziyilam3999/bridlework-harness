@@ -141,10 +141,11 @@ The first failing step gives one stderr line and stops.
 The changed paths come from a raw tree compare of the two commits with renames off, read from the object
 store, the way `harness ticket risk` reads its diff: no inherited `GIT_` name, no stdin, no replace refs, no
 lazy fetch. A dirty work tree, an untracked file or a changed index changes nothing: the tests run each rule
-case on such a repo and get the same bytes. Git reads the config of the repo: a `diff.renames=true` setting, a
-`diff.ignoreSubmodules=all` setting and a replace ref change nothing (tested), and a config that does not parse
-makes git fail, so the verb exits 2 with `git could not read the repo dir`. The repo and the ticket file are
-not written.
+case on such a repo and get the same bytes. The compare passes `--ignore-submodules=none`, so a
+`submodule.<name>.ignore = all` line of `.gitmodules` does not hide a changed submodule entry (tested). Git
+reads the config of the repo: a `diff.renames=true` setting, a `diff.ignoreSubmodules=all` setting and a
+replace ref change nothing (tested), and a config that does not parse makes git fail, so the verb exits 2 with
+`git could not read the repo dir`. The repo and the ticket file are not written.
 
 ## Exit codes
 
