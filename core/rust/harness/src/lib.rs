@@ -1,6 +1,8 @@
 //! Privacy gate engine (std only).
 
 #[cfg(unix)]
+pub mod ac_lock;
+#[cfg(unix)]
 pub mod both_ends;
 #[cfg(unix)]
 pub mod body_cites;
