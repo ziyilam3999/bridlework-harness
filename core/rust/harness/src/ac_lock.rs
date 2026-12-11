@@ -406,10 +406,21 @@ mod tests {
     /// the lookup, which refuses a fifo on the name at once, so the step after it (`open_read`) is run
     /// here, on the states planted below and on no other. In `read_record` any error of `open_read` is
     /// `not_regular` (its last line). The open and the read wait on no fifo. Each call runs in a thread of
-    /// its own against a deadline, so a call that waited turns this red, not into a hang. Mutant, each
-    /// seen red: open without `O_NONBLOCK` and the no-writer call passes its deadline; a failed read
-    /// swallowed and a call with the writer open answers `Ok`; a read cut short and the record of the
-    /// closed writer comes back cut; open without `O_NOFOLLOW` and the link is read.
+    /// its own against a deadline, so a call that waited turns this red, not into a hang.
+    ///
+    /// Round 9, B1. A read that finds a fifo empty answers EAGAIN while a descriptor of its write end is
+    /// open anywhere, and the end of the file when none is; both sides are planted below. The unit tests
+    /// of the lib run as threads of one process and many start children (`caps.rs`, `spawn_gate`), and a
+    /// child forked while a descriptor is open holds a copy of it until it runs its program. So a write
+    /// end opened and dropped in this process can be open still, in a child of another test: until round
+    /// 9 the arm of the closed writer wrote from this process, and one Linux CI run got EAGAIN where it
+    /// expected the end of the file. Now that arm's writer is a child process of its own, on a fifo whose
+    /// write end this process never opens, and the state that race leaves, a copy of the write end still
+    /// open, is planted. The other arms answer EAGAIN, which one more open copy cannot change.
+    ///
+    /// Mutant, each seen red: open without `O_NONBLOCK` and the no-writer call passes its deadline; a
+    /// failed read swallowed and a call with the writer open answers `Ok`; a read cut short and the record
+    /// of the closed writer comes back cut; open without `O_NOFOLLOW` and the link is read.
     #[test]
     fn a_fifo_behind_the_lookup_is_not_waited_on() {
         use super::{locked, open_read, proposal, read_record};
@@ -464,19 +475,44 @@ mod tests {
         let idle = answered("a writer that wrote nothing", &fifo);
         assert_eq!(idle.unwrap_err().kind(), ErrorKind::WouldBlock, "a writer that wrote nothing: the read gets EAGAIN");
 
-        // A writer that has written the record and has closed: the bytes are read whole and pass the lock
-        // shape. The first reader stays open: it keeps what the writer wrote after the writer closes.
+        // Round 9, B1. The writer has written the record and is dropped, and a copy of its descriptor
+        // stays open: the read answers EAGAIN and no bytes. The write side of a fifo ends when its last
+        // descriptor closes, and fork hands a child such a copy (the test header). The state of the race,
+        // planted; the next case is its twin with no copy left.
         let hex = "0123456789abcdef".repeat(4);
         let record = format!("ticket=ac-t1\nac_sha256={hex}\n");
         writer.write_all(record.as_bytes()).unwrap();
+        let copy = writer.try_clone().unwrap();
         drop(writer);
-        let fed = answered("a writer that wrote the record and closed", &fifo).unwrap();
+        let stray = answered("a copy of the write end still open", &fifo);
+        assert_eq!(stray.unwrap_err().kind(), ErrorKind::WouldBlock, "a copy of the write end still open: the read gets EAGAIN and no bytes");
+        drop(copy);
         drop(holder);
+
+        // A writer that has written the record and has closed, and no descriptor of the write end is
+        // left: the bytes are read whole and pass the lock shape. A first reader stays open: it keeps
+        // what the writer wrote after the writer closes. The writer is a child process, on a fifo whose
+        // write end this process never opens, so no child of another test can hold a copy of it. The child
+        // has written, closed and exited when `status` answers.
+        let fed_fifo = dir.join("record-fed");
+        assert!(std::process::Command::new("mkfifo").arg(&fed_fifo).status().unwrap().success(), "mkfifo made the fifo");
+        let fed_holder = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&fed_fifo).unwrap();
+        let wrote = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("printf '%s\\n' \"$1\" > \"$2\"")
+            .arg("ac-lock-unit")
+            .arg(record.trim_end_matches('\n'))
+            .arg(&fed_fifo)
+            .status()
+            .unwrap();
+        assert!(wrote.success(), "the child wrote the record and closed the write end");
+        let fed = answered("a child writer that wrote the record and closed", &fed_fifo).unwrap();
+        drop(fed_holder);
         assert_eq!(fed, record.as_bytes(), "a closed writer: the bytes it put in the fifo, read whole");
         assert_eq!(locked(&fed), Ok(("ac-t1", hex.as_str())), "a closed writer: the bytes pass the lock shape");
 
         // Round 7, B1: a writer that has written the record and stays open. The read fails with EAGAIN: no
-        // record comes back while a writer holds the fifo. A second fifo, so the cases above keep their own.
+        // record comes back while a writer holds the fifo. A fifo of its own, so the cases above keep theirs.
         let held_fifo = dir.join("record-held");
         assert!(std::process::Command::new("mkfifo").arg(&held_fifo).status().unwrap().success(), "mkfifo made the fifo");
         let held_reader = std::fs::OpenOptions::new().read(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(&held_fifo).unwrap();
