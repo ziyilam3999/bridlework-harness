@@ -858,8 +858,7 @@ fn recover_missing_log_and_missing_lanes_dir_change_nothing() {
 
 #[test]
 fn recover_usage_names_the_options() {
-    // No argument at all: the one usage line of the verb, then the error, exit 2. The verb is not named in
-    // the usage line the bare binary prints: that line is pinned byte for byte by tests/goal_cli.rs.
+    // No argument at all: the one usage line of the verb, then the error, exit 2.
     let o = run(&["recover"]);
     assert_eq!(code(&o), 2);
     assert_eq!(out(&o), "");

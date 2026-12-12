@@ -21,7 +21,7 @@ harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir
 
 Each option is given once, with a value. The three path values are absolute, not empty, and not spelled with a trailing `/` or a `.` or `..` part (the rule `harness lane` applies to `--lanes-dir`: such a spelling can resolve through a symbolic link at the end of the path). `<ticket>` is the ticket id: letters, digits, `.`, `_`, `-`, at most 128 bytes, not starting with `.`.
 
-`harness recover` with no argument prints this usage line and exits 2. The verb is not named in the usage line the bare `harness` prints: that line is pinned byte for byte by an earlier test (`tests/goal_cli.rs`), outside the edit scope of the ticket that added this verb.
+`harness recover` with no argument prints this usage line and exits 2. The verb is not named in the usage line the bare `harness` prints.
 
 ## The line
 
@@ -83,7 +83,7 @@ The last three exit 0. A missing log changes none of this: it is reported in `lo
 | code | meaning |
 | --- | --- |
 | 0 | the state is `active`, `held`, `parked` or `inactive` |
-| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr, or the state is `unknown` because the manifest or the log is corrupt (the line is printed and the stderr line names the bad line) |
+| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr, or the state is `unknown` because the manifest or the log is corrupt (the line is printed) |
 | 3 | the state is `unknown` because a file is torn or an entry could not be classified (the line is printed and the stderr line names the torn tail or the entry count) |
 
 ## Refused with no stdout line
@@ -97,7 +97,6 @@ Each of these is exit 2 before a line is printed:
 - a config that is missing or does not load;
 - a lanes dir that fails to read: a link, a file, or any record `lane list` refuses (a name that is not `lane-<n>` with `n` from 1 to the config `lanes.count`, a damaged record, a repeated ticket).
 
-The refusal messages name no path.
 
 ## Library door
 
