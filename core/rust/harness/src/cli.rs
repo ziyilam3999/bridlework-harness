@@ -839,6 +839,10 @@ pub fn run(mut args: Vec<String>) -> i32 {
     if !args.is_empty() && args[0] == "lane" {
         return crate::lane::lane_cmd(&args[1..]);
     }
+    #[cfg(unix)]
+    if !args.is_empty() && args[0] == "recover" {
+        return crate::recover::recover_cmd(&args[1..]);
+    }
     if !args.is_empty() && args[0] == "plan" {
         return crate::plan::plan_cmd(&args[1..]);
     }
