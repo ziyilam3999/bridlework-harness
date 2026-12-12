@@ -1,7 +1,7 @@
 //! `harness recover <ticket>` (P2-rest c): real binary, real files, real `sleep` processes the tests start
 //! themselves. The verb reads the manifest, the lanes dir, the event log and the pid liveness after a
 //! crash and prints one state line. Every wait for a `sleep` to start or die is a bounded poll; every `sleep`
-//! a test starts is signalled by a guard on drop.
+//! a test hands to a guard is signalled when the guard drops.
 #![cfg(unix)]
 use harness::manifest::{self, Op};
 use harness::recover;
@@ -170,9 +170,9 @@ fn poll(ms: u64, f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-/// Sends TERM then KILL to the process group of every process a test started, when dropped, and reaps
-/// (bounded, 5 s) each one the test holds a `Child` for: a `Child` the test spawned itself, or the pid of
-/// one `harness process start` spawned in its own group (not the test's child, so not reaped here).
+/// Sends TERM then KILL to the process group of every pid it holds, when dropped, and reaps (bounded, 5 s)
+/// each one it holds a `Child` for: a `Child` the test spawned itself, or (not reaped here, not the test's
+/// child) the pid of one `harness process start` spawned in its own group.
 #[derive(Default)]
 struct Guard {
     children: Vec<Child>,
@@ -282,7 +282,7 @@ fn sha256_of_the_known_vectors() {
     assert_eq!(sha256(&vec![b'a'; 1_000]), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
 }
 
-/// Every file under `dir` (a link is listed with its own length and the sha256 of the bytes it points to; a linked folder is not walked into): its path from `base`, its length, the sha256 of its bytes.
+/// Every file under `dir` (a link to a file is listed with its own length and the sha256 of the file it points to; a dangling link or a link to a folder panics the walk): its path from `base`, its length, the sha256 of its bytes.
 fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64, String)>) {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     paths.sort();
@@ -318,7 +318,7 @@ fn refused(o: &Output, what: &str) {
 
 // ---------------------------------------------------------------- AC 1: crash then restart
 
-/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity.
+/// One git call in a scratch repo: no hooks, GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_COMMON_DIR not inherited, no stdin, fixed identity.
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     let contact = format!("user.email=t{}scratch", '@');
@@ -475,8 +475,8 @@ fn recover_unknown_probe_is_exit_3() {
     drop(g);
 }
 
-/// The lowest pid above 1 whose `kill -0` probe answers "not permitted" (a process of another user). `None`
-/// when the probe answers that for no pid, e.g. when the test runs as root.
+/// The lowest pid from 2 to 1024 whose `kill -0` probe answers "not permitted" (a process of another user).
+/// `None` when no pid in that range answers that, e.g. when the test runs as root.
 fn denied_pid() -> Option<u32> {
     (2..=1024).find(|pid| {
         let o = Command::new("/bin/kill").arg("-0").arg(pid.to_string()).stdin(Stdio::null()).output().unwrap();
@@ -490,7 +490,7 @@ fn recover_denied_pid_is_unknown() {
     // A pid of ANOTHER user: the probe answers "not permitted", which proves neither that the pid is the
     // recorded process nor that it is gone, so the entry is unknown (never live, never dead).
     let Some(pid) = denied_pid() else {
-        eprintln!("recover_denied_pid_is_unknown: skipped, the probe answers no pid 'not permitted' (it runs as root)");
+        eprintln!("recover_denied_pid_is_unknown: skipped, no pid from 2 to 1024 answers 'not permitted' (for example when the test runs as root)");
         return;
     };
     let seat = seat("denied", 4);

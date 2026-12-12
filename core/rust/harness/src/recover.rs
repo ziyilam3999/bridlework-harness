@@ -13,8 +13,9 @@
 //! exit 2), never repaired.
 //!
 //! The state rule, in order: a corrupt manifest or log gives `unknown` and exit 2; a torn manifest or log
-//! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run, the pid is not
-//! ours to signal, the start time could not be read) gives `unknown` and exit 3; a live process entry gives
+//! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run or failed
+//! without naming `no such process` or a permission error, the pid is not ours to signal, the start time
+//! could not be read) gives `unknown` and exit 3; a live process entry gives
 //! `active`; a live lane record of the ticket gives `held`; a parked record gives `parked`; else `inactive`.
 //! The last four exit 0. A missing log is `log=missing` and does not change the state. Everything that
 //! keeps the line from being printed (a missing manifest, a symbolic link where a file is expected, a lanes
@@ -42,8 +43,9 @@ const OPTIONS: [&str; 4] = ["manifest-dir", "lanes-dir", "config", "log"];
 pub enum Shape {
     /// Every complete line is valid and no bytes follow the last newline (an empty or missing log is clean here).
     Clean,
-    /// A final fragment with no newline. `parsable` says whether that fragment decodes as a whole valid line
-    /// (the write landed but its newline did not); it is reported and never folded into the state.
+    /// A final fragment with no newline. `parsable` says whether the fragment, read again at the same length,
+    /// decodes as a whole valid line (of this ticket, for the manifest); it is reported and never folded into
+    /// the state.
     Torn { parsable: bool },
     /// A complete line that is not valid or that breaks a state rule, a manifest over its 1 MiB cap, or a
     /// manifest with no torn tail that holds no root line.
@@ -100,8 +102,8 @@ pub struct Counts {
     pub live: u64,
     /// The probe proved no such pid exists, or the pid lives but its start time differs (a reused number).
     pub dead: u64,
-    /// The probe proved nothing: the helper could not run, the pid belongs to another user, or the start
-    /// time could not be read.
+    /// The probe proved nothing: the helper could not run or failed without naming `no such process` or a
+    /// permission error, the pid belongs to another user, or the start time could not be read.
     pub unknown: u64,
 }
 
@@ -133,9 +135,10 @@ fn classify(alive: Liveness, identity: Option<Identity>) -> Counts {
 
 /// Probe one live `process` entry and count it: `live` when its pid answers the probe and its start time
 /// equals the recorded `pid_start_ms`; `dead` when the probe proves no such pid exists or the start time
-/// differs; `unknown` for every other answer (a probe that could not run, a pid of another user, a start
-/// time that could not be read). `helper` is the ABSOLUTE path of the kill helper (`/bin/kill` in the
-/// command); a path where nothing exists answers Unknown, so that case needs no flag.
+/// differs; `unknown` for every other answer (a probe that could not run or whose failure names neither
+/// `no such process` nor a permission error, a pid of another user, a start time that could not be read).
+/// `helper` is the ABSOLUTE path of the kill helper (`/bin/kill` in the command); a path where nothing
+/// exists answers Unknown, so that case needs no flag.
 pub fn count_pid(helper: &Path, pid: u64, recorded: u64) -> Counts {
     match probe_alive_at(helper, pid) {
         Liveness::Alive => classify(Liveness::Alive, Some(probe_identity(pid, recorded))),
@@ -458,7 +461,7 @@ mod tests {
         }
     }
 
-    /// Probe combinations: one bucket each, and only two of them are a proof of death.
+    /// Probe combinations: one bucket each; only a proven-gone pid (`NoSuch`) and a differing start time (`Reused`) count as dead.
     #[test]
     fn every_probe_answer_has_one_bucket() {
         assert_eq!(one(classify(Liveness::Alive, Some(Identity::Same))), "live");
@@ -477,5 +480,29 @@ mod tests {
     fn a_helper_that_cannot_run_counts_unknown() {
         let missing = Path::new("/nonexistent-kill-helper-for-the-recover-test");
         assert_eq!(count_pid(missing, 4242, 7), Counts { live: 0, dead: 0, unknown: 1 });
+    }
+
+    /// Rule order: an unknown entry beats a live one and a held or parked lane.
+    #[test]
+    fn unknown_entry_wins_over_live_and_lane() {
+        assert_eq!(state_of(Counts { live: 1, dead: 0, unknown: 1 }, "1"), (State::Unknown, 3));
+        assert_eq!(state_of(Counts { live: 1, dead: 0, unknown: 1 }, "parked"), (State::Unknown, 3));
+        assert_eq!(state_of(Counts { live: 1, dead: 0, unknown: 1 }, "none"), (State::Unknown, 3));
+    }
+
+    /// Rule order: a live entry beats a held or parked lane.
+    #[test]
+    fn live_entry_wins_over_lane() {
+        assert_eq!(state_of(Counts { live: 1, dead: 0, unknown: 0 }, "1"), (State::Active, 0));
+        assert_eq!(state_of(Counts { live: 1, dead: 0, unknown: 0 }, "parked"), (State::Active, 0));
+    }
+
+    /// Rule order: corruption on either file beats a torn tail on the other.
+    #[test]
+    fn corrupt_wins_over_torn_across_both_files() {
+        assert_eq!(decide(Shape::Torn { parsable: false }, Shape::Corrupt, Counts::default(), "none"), (State::Unknown, 2));
+        assert_eq!(decide(Shape::Torn { parsable: true }, Shape::Corrupt, Counts { live: 1, dead: 0, unknown: 1 }, "1"), (State::Unknown, 2));
+        assert_eq!(decide(Shape::Corrupt, Shape::Torn { parsable: false }, Counts::default(), "none"), (State::Unknown, 2));
+        assert_eq!(decide(Shape::Corrupt, Shape::Torn { parsable: true }, Counts { live: 1, dead: 0, unknown: 1 }, "1"), (State::Unknown, 2));
     }
 }

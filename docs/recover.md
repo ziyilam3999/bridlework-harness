@@ -58,7 +58,7 @@ On a clean manifest, every live `process` entry is counted once, through the sup
 
 - `live`: the pid answers the probe and its start time equals the recorded `pid_start_ms` (exact on Linux, within 2000 ms elsewhere, where `ps` knows whole seconds).
 - `dead`: the probe ran and proved that no such pid exists, or the pid exists and its start time differs (the number was re-used by another process). A dead entry is counted, never removed.
-- `unknown`: every other answer. The helper could not run; the pid exists but is not this user's to signal (the probe answered not permitted), which proves neither that it is the recorded process nor that it is gone; or the pid answers but its start time cannot be read.
+- `unknown`: every other answer. The helper could not run, or ran and failed without naming `no such process` or a permission error; the pid exists but is not this user's to signal (the probe answered not permitted), which proves neither that it is the recorded process nor that it is gone; or the pid answers but its start time cannot be read.
 
 An unknown answer is never turned into a live or a dead one.
 
@@ -83,7 +83,7 @@ The last four exit 0. A missing log changes none of this: it is reported in `log
 | code | meaning |
 | --- | --- |
 | 0 | the state is `active`, `held`, `parked` or `inactive` |
-| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr (after the verb's usage line when argument parsing fails), or the state is `unknown` because the manifest or the log is corrupt (the line is printed) |
+| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr (led by the verb's usage line when the ticket is missing or given twice, or an option is unknown, repeated or has no value), or the state is `unknown` because the manifest or the log is corrupt (the line is printed) |
 | 3 | the state is `unknown` because a file is torn or an entry could not be classified (the line is printed and the stderr line names the torn tail or the entry count) |
 
 ## Refused with no stdout line
@@ -106,8 +106,8 @@ Each of these is exit 2 before a line is printed:
 
 - It does not cut a torn tail, move a manifest entry or clean anything. The reaper (ticket `p2c-orphan-reaper`, not built) is to call the state rule; the cut (ticket `p2c-recover-cut`, not built) is its own step.
 - A pid of 1 can never be a `process` entry: the manifest reader refuses it on a line, so a line planted with it reads as corruption.
-- The start time is exact on Linux and known to whole seconds elsewhere, so outside Linux a re-used pid started within 2000 ms of the old one is not told apart.
-- A lanes claim, release or park is not guaranteed to survive a crash (the lanes dir is not fsynced), so a lane lost that way reads as `none`, and one whose record survived prints its `lane=` value as if the step had not run.
+- The start time is exact on Linux; elsewhere it is read from `ps` in whole seconds and compared within 2000 ms, so outside Linux a re-used pid whose start time reads within 2000 ms of the recorded one is not told apart.
+- A lanes claim, release or park is not guaranteed to survive a crash (the lanes dir is not fsynced), so after a crash `lane=` can print what the lanes dir held before a step the crash lost (`none` or `parked` after a lost claim, the lane number after a lost release or park), or the result of a step only part of which landed.
 - The manifest or log is read, then its torn fragment is read a second time for `frag=` / `logfrag=`. The manifest is read under its shared lock and a manifest writer refuses to append onto a torn tail, so its tail does not move between the two reads unless something other than a manifest writer changes the file. The log is read with no lock: an append still being written can read as a torn tail (`log=torn`, exit 3) that is whole by the second read (`logfrag=raw`). A file changed in that window can report a `frag=` or `logfrag=` that no longer matches.
 - The symlink check and the open are two calls. The read is refused when the file changed between them (the manifest: its identity is compared before and after the read; the log: the event log reader's own check); a swap and a swap back inside the window is not detected and a fifo swapped in before the open blocks the open (friction f-20261212-14).
 - A process of the ticket that is not on its manifest (started by hand, or listed on a manifest under another `--manifest-dir`) is not seen.
