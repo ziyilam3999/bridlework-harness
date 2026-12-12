@@ -268,7 +268,7 @@ fn decide(mshape: Shape, lshape: Shape, counts: Counts, lane: &str) -> (State, i
     }
 }
 
-/// Why the state is unknown: one stderr line, no path in it, in the order `decide` applies.
+/// Why the state is unknown: one stderr line, in the order `decide` applies.
 fn reason_of(manifest: &manifest::ManifestRead, mshape: Shape, log: &events::LogRead, counts: Counts) -> String {
     let torn = |what: &str, t: &events::TornTail| format!("recover: {what} has a torn tail at line {} ({} bytes, no newline); not read as a line", t.line, t.bytes);
     if let Some(c) = &manifest.corrupt {
