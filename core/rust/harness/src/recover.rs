@@ -394,9 +394,7 @@ fn path_option(m: &std::collections::HashMap<String, String>, k: &str) -> Result
 }
 
 /// `harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>`.
-/// Exit 0 for `active`, `held`, `parked` and `inactive`; 3 the state is `unknown` on a damaged file or an
-/// entry the probes could not classify (the line is printed, the reason is on stderr); 2 every refusal,
-/// with nothing on stdout. Writes nothing.
+/// Exit 0 for `active`, `held`, `parked` and `inactive`. Writes nothing.
 pub fn recover_cmd(a: &[String]) -> i32 {
     let fail = |m: &str| {
         eprintln!("harness: error: {m}");

@@ -1,8 +1,7 @@
 //! `harness recover <ticket>` (P2-rest c): real binary, real files, real `sleep` processes the tests start
 //! themselves. The verb reads the manifest, the lanes dir, the event log and the pid liveness after a
-//! crash and prints one state line; every test here also pins that it wrote nothing (the file list and the
-//! sha256 of the files in the manifest dir, the lanes dir and the log folder are compared before and
-//! after). Every wait is a bounded poll; every process a test spawns is killed by a guard on drop.
+//! crash and prints one state line. Every wait is a bounded poll; every process a test spawns is killed by a
+//! guard on drop.
 #![cfg(unix)]
 use harness::manifest::{self, Op};
 use harness::recover;

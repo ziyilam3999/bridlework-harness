@@ -2,7 +2,7 @@
 
 `harness recover <ticket>` reads back the run state of one ticket after a crash and prints one line. A crash can leave three engine records behind and no step that reads them back together: the per-ticket resource manifest (`docs/resource-manifest.md`), the lanes dir (`docs/lanes.md`) and the event log (`docs/event-log.md`). `recover` reads all three, probes the pid of every live `process` entry, and answers one state: `active`, `held`, `parked`, `inactive` or `unknown`.
 
-The verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The only locks are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held only while reading. A second run on the same files prints the same line.
+The verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The only locks are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held only while reading. 
 
 Repair is not part of it: a torn tail is reported and left as it is (the cut is a separate step), and a corrupt file is refused. The orphan reaper is a later caller of the same state rule.
 
@@ -92,7 +92,7 @@ Each of these is exit 2 before a line is printed:
 
 - a bad command line: a missing or repeated option, an option without its value, an unknown option, a missing `--config`, an empty value, a relative path, a path ending with `/` or holding a `.` or `..` part, no ticket, two tickets, a ticket id that is not plain characters;
 - a ticket with no manifest file under `--manifest-dir`;
-- a manifest or a log that is a symbolic link (a dangling one too), a folder, or anything but a regular file: checked on the path's own metadata, so a link is never followed and a swapped-in fifo cannot block the read;
+- a manifest or a log that is a symbolic link (a dangling one too), a folder, or anything but a regular file;
 - a manifest that cannot be read, or one a writer holds locked for more than 10 seconds (the reader's own busy refusal); a log that cannot be read or is over its 64 MiB read cap;
 - a config that is missing or does not load;
 - a lanes dir that fails to read: a link, a file, or any record `lane list` refuses (a name that is not `lane-<n>` with `n` from 1 to the config `lanes.count`, a damaged record, a repeated ticket).
