@@ -1,7 +1,7 @@
 //! `harness recover <ticket>` (P2-rest c): real binary, real files, real `sleep` processes the tests start
 //! themselves. The verb reads the manifest, the lanes dir, the event log and the pid liveness after a
-//! crash and prints one state line. Every wait is a bounded poll; every process a test spawns is killed by a
-//! guard on drop.
+//! crash and prints one state line. Every wait for a `sleep` to start or die is a bounded poll; every `sleep`
+//! a test starts is signalled by a guard on drop.
 #![cfg(unix)]
 use harness::manifest::{self, Op};
 use harness::recover;
@@ -170,9 +170,9 @@ fn poll(ms: u64, f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-/// Kills (TERM, then KILL) and reaps every process a test started, when dropped, so a failed run leaves no
-/// `sleep` behind and no zombie: a `Child` the test spawned itself, or the pid of one `harness process start`
-/// spawned in its own group.
+/// Sends TERM then KILL to the process group of every process a test started, when dropped, and reaps
+/// (bounded, 5 s) each one the test holds a `Child` for: a `Child` the test spawned itself, or the pid of
+/// one `harness process start` spawned in its own group (not the test's child, so not reaped here).
 #[derive(Default)]
 struct Guard {
     children: Vec<Child>,
@@ -282,7 +282,7 @@ fn sha256_of_the_known_vectors() {
     assert_eq!(sha256(&vec![b'a'; 1_000]), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
 }
 
-/// Every file under `dir` (links are listed, not followed): its path from `base`, its length, the sha256 of its bytes.
+/// Every file under `dir` (a link is listed with its own length and the sha256 of the bytes it points to; a linked folder is not walked into): its path from `base`, its length, the sha256 of its bytes.
 fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64, String)>) {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     paths.sort();
@@ -376,7 +376,7 @@ fn recover_after_kill9() {
     fs::write(&seat.log, b"").unwrap();
     claim(&seat, "t1");
     let mut g = Guard::default();
-    // `harness process start` of `sleep 300` in the ticket's worktree; its line is `<id> <pid> <start_ms>`.
+    // `harness process start` of `sleep 300` in the ticket's worktree; tab-separated `<id>`, `<pid>`, `<start_ms>`.
     let cwd = d.join("W").join("t1").join("tree");
     let o = run(&["process", "start", "t1", "--id", "sleep-1", "--cwd", &path_text(&cwd), "--dir", &path_text(&seat.md), "--", "/bin/sleep", "300"]);
     assert_eq!(code(&o), 0, "process start: {}", err(&o));
@@ -384,7 +384,7 @@ fn recover_after_kill9() {
     let pid: u32 = first.split('\t').nth(1).expect("the start line names the pid").parse().unwrap();
     g.add(pid);
     assert!(poll(5_000, || alive(pid)), "the started sleep is not alive");
-    // The crash: `kill -9` of that pid. The supervisor's waiter reaps the program the instant it dies; a
+    // The crash: `kill -9` of that pid. The supervisor's waiter reaps the program once it dies; a
     // zombie would still answer `kill -0`, so the test waits (bounded) for the pid to be provably gone.
     let k = Command::new("kill").arg("-9").arg("--").arg(pid.to_string()).stdin(Stdio::null()).output().unwrap();
     assert!(k.status.success(), "kill -9 of {pid}: {}", String::from_utf8_lossy(&k.stderr));
@@ -574,6 +574,24 @@ fn recover_parked_ticket() {
 }
 
 #[test]
+fn recover_live_and_parked_prints_live_lane() {
+    let seat = seat("live-and-parked", 4);
+    init(&seat, "t");
+    claim(&seat, "t");
+    let p = run(&["lane", "park", "t", "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg)]);
+    assert_eq!(code(&p), 0, "park: {}", err(&p));
+    let parked_path = seat.lanes.join("parked-t");
+    let parked_bytes = fs::read(&parked_path).unwrap();
+    // Claim again, then restore the parked file (simulating a claim whose parked-file removal failed).
+    claim(&seat, "t");
+    fs::write(&parked_path, &parked_bytes).unwrap();
+    let o = recover(&seat, "t");
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let f = fields_of(&o);
+    assert_eq!((f["lane"].as_str(), f["state"].as_str()), ("1", "held"));
+}
+
+#[test]
 fn recover_other_ticket_lane_ignored() {
     let seat = seat("other-lane", 4);
     init(&seat, "ticket-a");
@@ -617,7 +635,7 @@ fn recover_reused_pid_is_dead() {
     let mut g = Guard::default();
     let pid = spawn_sleep(&mut g) as u64;
     let start = manifest::process_start_ms(pid).unwrap();
-    // 10 000 ms off the real start time: past the 2000 ms tolerance the start-time compare allows.
+    // 10 000 ms off the real start time: past the start-time compare's tolerance (exact on Linux, 2000 ms elsewhere).
     add_process(&seat, "t", "w", pid, start + 10_000);
     let o = recover(&seat, "t");
     assert_eq!(code(&o), 0, "{}", err(&o));
@@ -644,7 +662,7 @@ fn recover_empty_files_clean() {
 
 #[test]
 fn recover_torn_tail_kinds() {
-    // 17 bytes, none a newline: the start of an `add` line whose write was cut.
+    // 17 bytes, none a newline: the start of a manifest `add` line and of a log record whose write was cut.
     let raw_manifest: &[u8] = b"{\"v\":1,\"op\":\"add\"";
     let raw_log: &[u8] = b"{\"v\":2,\"kind\":\"ch";
     assert_eq!((raw_manifest.len(), raw_log.len()), (17, 17));
@@ -671,7 +689,6 @@ fn recover_torn_tail_kinds() {
         let Torn { what, on_manifest, tail, manifest: m, frag, log: l, logfrag } = case;
         let seat = seat("torn", 4);
         init(&seat, "t");
-        // A live port entry: on a torn manifest it must not be read into the state.
         manifest::apply(&seat.md, "t", &Op::AddPort { id: "n", port: 8080 }, 5).unwrap();
         let target = if on_manifest { seat.md.join("t.jsonl") } else { seat.log.clone() };
         let mut bytes = fs::read(&target).unwrap();
@@ -711,7 +728,8 @@ fn recover_refuses_bad_input_with_no_line() {
     // No manifest for the ticket: exit 2 with no stdout line.
     refused(&recover(&seat, "no-such-ticket"), "a missing manifest");
 
-    // The command line: each bad spelling is exit 2 before anything is read. The tail holds the four
+    // The command line: each bad spelling is exit 2 with no stdout line (the path and empty-value cases before
+    // any file is read, the two config cases when the config is loaded). The tail holds the four
     // options in order, flag then value, so index 1, 3, 5 and 7 are the values of --manifest-dir,
     // --lanes-dir, --config and --log.
     let base = |tail: Vec<String>| {
@@ -778,7 +796,7 @@ fn recover_refuses_bad_input_with_no_line() {
     }
 
     // Where a file is expected: a link (to a good file of another seat), a dangling link, a folder. Each is
-    // exit 2, and the link's target is neither read through nor changed nor created.
+    // exit 2, and the link's target is not changed and a dangling target is not created.
     let real = other.md.join("t.jsonl");
     let want = fs::read(&real).unwrap();
     let mfile = seat.md.join("t.jsonl");
@@ -810,7 +828,7 @@ fn recover_refuses_bad_input_with_no_line() {
     let _ = fs::remove_dir(&seat.log);
     fs::write(&seat.log, b"").unwrap();
 
-    // The lanes dir on the other seat, whose lanes dir is empty: a link to it, then a file.
+    // The other seat's lanes dir (empty) is replaced by a link to this seat's lanes dir (one record), then by a file.
     fs::remove_dir(&other.lanes).unwrap();
     symlink(&seat.lanes, &other.lanes).unwrap();
     refused(&recover(&other, "t"), "a lanes dir that is a link");
@@ -833,7 +851,7 @@ fn recover_missing_log_and_missing_lanes_dir_change_nothing() {
     assert_eq!(code(&o), 0, "{}", err(&o));
     let f = fields_of(&o);
     assert_eq!((f["log"].as_str(), f["logfrag"].as_str(), f["lane"].as_str(), f["state"].as_str()), ("missing", "none", "none", "inactive"));
-    // Nothing was created: the log and the lanes dir are still missing, the manifest dir is as it was.
+    // Nothing was created: the log and the lanes dir are still missing, the manifest dir still holds its one file.
     assert!(!seat.log.exists() && !seat.lanes.exists());
     assert_eq!(fs::read_dir(&seat.md).map(|d| d.count()).ok(), Some(1));
     // A missing log does not change the state of a ticket with a live process.
@@ -865,7 +883,7 @@ fn recover_usage_names_the_options() {
     assert!(e.starts_with("usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>\n"), "{e}");
     assert_eq!(e.trim_end().lines().count(), 2, "{e}");
     assert!(e.trim_end().lines().last().unwrap() == "harness: error: a ticket is required", "{e}");
-    // A second word after the ticket is a second ticket, not a sub-command; each missing option is named.
+    // A second word after the ticket is a second ticket, not a sub-command; missing --manifest-dir and --lanes-dir are named.
     let m = [
         ("more than one ticket given", vec!["recover", "status", "t", "--manifest-dir", "/placeholder/m", "--lanes-dir", "/placeholder/l", "--config", "/placeholder/c.yaml", "--log", "/placeholder/e.jsonl"]),
         ("--manifest-dir is required", vec!["recover", "t", "--lanes-dir", "/placeholder/l", "--config", "/placeholder/c.yaml", "--log", "/placeholder/e.jsonl"]),

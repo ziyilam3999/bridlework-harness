@@ -1,14 +1,16 @@
 //! `harness recover <ticket>` (unix only, std only; `docs/recover.md` is the contract): the state line of a
 //! ticket read back after a crash. It reads three engine records and the pid liveness and prints ONE stdout line:
 //! the per-ticket resource manifest (`manifest.rs`), the lanes dir (`lane.rs`, read under the lanes dir lock
-//! through `state_locked`, as `lane list` reads it) and the event log (`events.rs`), then one liveness and
-//! identity probe per live `process` entry, the supervisor's own probes (`supervisor.rs`).
+//! through `state_locked`, as `lane list` reads it) and the event log (`events.rs`), then on a clean manifest
+//! one liveness (and if alive, identity) probe per live `process` entry, the supervisor's own probes
+//! (`supervisor.rs`).
 //!
 //! It WRITES NOTHING: no file is created, cut, appended or removed, no supervisor lock file is made (the
 //! supervisor lock opens with create, so `recover` never takes it), and no process is signalled. The only
 //! locks are the shared lock of the manifest read and the lanes dir lock, both held on handles opened for
-//! reading and released when the read ends. Repair is not here: a torn tail is reported (`p2c-recover-cut`
-//! cuts it) and a corrupt file is refused.
+//! reading and released when the read ends. Repair is not here: a torn tail is reported (a later step,
+//! ticket `p2c-recover-cut`, not built, is to cut it) and a corrupt file is reported (`state=unknown`,
+//! exit 2), never repaired.
 //!
 //! The state rule, in order: a corrupt manifest or log gives `unknown` and exit 2; a torn manifest or log
 //! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run, the pid is not
@@ -38,12 +40,13 @@ const OPTIONS: [&str; 4] = ["manifest-dir", "lanes-dir", "config", "log"];
 /// How a manifest or a log read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// Every complete line is valid and the file ends with a newline.
+    /// Every complete line is valid and no bytes follow the last newline (an empty or missing log is clean here).
     Clean,
     /// A final fragment with no newline. `parsable` says whether that fragment decodes as a whole valid line
     /// (the write landed but its newline did not); it is reported and never folded into the state.
     Torn { parsable: bool },
-    /// A complete line that is not valid, or a manifest that holds no root line.
+    /// A complete line that is not valid or that breaks a state rule, a manifest over its 1 MiB cap, or a
+    /// manifest with no torn tail that holds no root line.
     Corrupt,
 }
 
@@ -89,7 +92,7 @@ impl State {
     }
 }
 
-/// Where the live `process` entries of the manifest went: one count per entry, the three add up to the
+/// Where the live `process` entries of a clean manifest went: one count per entry, the three add up to the
 /// number of live `process` entries.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -179,9 +182,10 @@ fn read_bounded(path: &Path, seen: &std::fs::Metadata, cap: u64) -> Result<Vec<u
     Ok(bytes)
 }
 
-/// The bytes after the last newline of a file (its torn tail), read again. A writer of the manifest and of
-/// the log refuses to append onto a torn tail, so a tail that was torn under the lock is still the file's
-/// tail now. `None` when it cannot be read as a tail.
+/// The bytes after the last newline of a file (its torn tail), read again. A manifest writer refuses to
+/// append onto a torn tail, so a manifest tail seen torn under the shared lock is still the tail now
+/// unless something else changed the file. The log read takes no lock, so its tail may have moved. A tail
+/// whose length differs from the first read is reported `raw`. `None` when it cannot be read as a tail.
 fn tail_bytes(path: &Path, cap: u64) -> Option<Vec<u8>> {
     let seen = regular_file(path, "the file").ok()?;
     let bytes = read_bounded(path, &seen, cap).ok()?;
@@ -191,8 +195,8 @@ fn tail_bytes(path: &Path, cap: u64) -> Option<Vec<u8>> {
 }
 
 /// The shape of the manifest bytes: the manifest reader's verdict (corruption wins over a torn tail), plus
-/// the kind of the torn fragment. A clean file that holds no root line is corrupt here: init writes a root
-/// line first, so a file without one is an init that did not land (the writer refuses it the same way).
+/// the kind of the torn fragment. A file with no corruption and no torn tail that holds no root line is
+/// corrupt here: init writes a root line first, so a file without one is an init that did not land.
 fn manifest_shape(read: &manifest::ManifestRead, dir: &Path, ticket: &str) -> Shape {
     if read.corrupt.is_some() {
         return Shape::Corrupt;
@@ -242,8 +246,9 @@ fn lane_field(live: &[Record], parked: &[Record], ticket: &str) -> String {
     "none".to_string()
 }
 
-/// The state and the exit code once every file is clean: an entry the probes could not classify makes the
-/// state unknown (3); a live process entry makes the ticket active; then the lane records decide.
+/// The state and the exit code once both files are clean (or the log is missing): an entry the probes could
+/// not classify makes the state unknown (3); a live process entry makes the ticket active; then the lane
+/// records decide.
 fn state_of(counts: Counts, lane: &str) -> (State, i32) {
     if counts.unknown > 0 {
         (State::Unknown, 3)
@@ -294,7 +299,7 @@ fn reason_of(manifest: &manifest::ManifestRead, mshape: Shape, log: &events::Log
 /// `Err` is the message after `harness: error: `: nothing is printed on stdout and the exit is 2.
 pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &str, log: &Path, helper: &Path) -> Result<Verdict, String> {
     if !lane::ticket_id_ok(ticket) {
-        return Err("the ticket id must be plain characters (letters, digits, '.', '_', '-')".to_string());
+        return Err("the ticket id must be 1 to 128 plain characters (letters, digits, '.', '_', '-'), not starting with '.'".to_string());
     }
     // The lanes dir is read first: a bad one is a refusal (2) whatever the files say.
     let cfg = lane::load_config(&std::collections::HashMap::from([("config".to_string(), config.to_string())]))?;
@@ -305,7 +310,8 @@ pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &
     let mfile = manifest::manifest_file(manifest_dir, ticket);
     let seen = regular_file(&mfile, "the manifest file").map_err(|e| e.unwrap_or_else(|| "no manifest for the ticket under the manifest dir".to_string()))?;
     let read = manifest::read_manifest(manifest_dir, ticket)?;
-    // The read opened the path a second time: what it read must be the file that passed the check.
+    // The read opened the path a second time: the path must still name the file that passed the check (a
+    // swap and a swap back inside the read is not seen).
     let after = regular_file(&mfile, "the manifest file").map_err(|e| e.unwrap_or_else(|| "the manifest file changed while it was read".to_string()))?;
     if !same_file(&after, &seen) {
         return Err("the manifest file changed while it was read".to_string());
@@ -354,7 +360,7 @@ pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &
 // ---------------------------------------------------------------- command entry
 
 /// One parsed `harness recover` command line: the ticket and the four options, each at most once, kept as
-/// the raw strings. `Err` names the option.
+/// the raw strings. `Err` names the bad option, or says the ticket is missing or repeated.
 fn parse_args(a: &[String]) -> Result<(String, std::collections::HashMap<String, String>), String> {
     let mut pos: Option<String> = None;
     let mut m = std::collections::HashMap::new();
@@ -452,7 +458,7 @@ mod tests {
         }
     }
 
-    /// Every answer of the two probes: one bucket each, and only two of them are a proof of death.
+    /// Probe combinations: one bucket each, and only two of them are a proof of death.
     #[test]
     fn every_probe_answer_has_one_bucket() {
         assert_eq!(one(classify(Liveness::Alive, Some(Identity::Same))), "live");
