@@ -7,8 +7,9 @@
 //! list and it walks nothing, so a path the manifest does not name is not looked at. Reap moves. The module holds no
 //! delete call and sends nothing to a process (the state rule probes with `kill -0` through `recover::KILL_HELPER`);
 //! its one git call is `worktree move`. The content of a listed work tree and the config of the repo it reads are
-//! UNTRUSTED (a crashed builder left them): the call runs with hooks and the fsmonitor command off, and a link at
-//! the tree path is refused ahead of the batch, since git would follow it and move a tree from outside the roots.
+//! UNTRUSTED (a crashed builder left them): the call runs with hooks and the fsmonitor command off, and a non-folder
+//! at the tree path (a link among them) is refused ahead of the batch, since git would follow a link and move a
+//! tree from outside the roots.
 //!
 //! Options:
 //! - `--manifest-dir <abs>`: the folder holding `<ticket>.jsonl`; the state rule and the entry list read it.
@@ -30,7 +31,7 @@
 //! the device fence (exit 3). (5) The journal read: the `r-` batches of the shelf are read back
 //! (`settle_journals`), so what a stopped run left between an intent line and its event is settled ahead of the
 //! chains and the absent rule sees the result. (6) The parent chain of the items, opened folder by folder with
-//! no link follow; a link or a non-folder in a chain is exit 3 and no batch is made, and so is a link at a
+//! no link follow; a link or a non-folder in a chain is exit 3 and no batch is made, and so is a non-folder at a
 //! listed work tree path. (7) One `r-` batch, minted when at least one item is to move; the sweep's reconcile
 //! skips the `r-` name (it reads `b-` names alone). (8) Per item, deepest listed path ahead, ties in byte order
 //! of the path: the state again, the chain again, the journal intent, the item-name check, the rename relative to
@@ -50,11 +51,11 @@
 //! stat-ed by its full path right after its chain was opened and matched, and std has no dirfd-relative stat: a
 //! same-user swap of a chain folder in that gap can misreport the entry as present or absent, but the move
 //! itself goes through the verified parent handle, so nothing outside the roots can be carried off (a work tree is
-//! the exception: git takes its path). Reap does not yet refuse a non-folder at the tree path (p2c-reap-b2c): a
-//! regular file or another non-link, non-folder there is handed to git, which fails: exit 3 after the items ahead
-//! of it moved, leaving an intent with no item. A locked tree, a plain folder with no `.git`, a main work tree and
-//! a tree holding submodules are refused by git the same way. A same-user swap of the tree path after the plan
-//! step is followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
+//! the exception: git takes its path; a non-folder at that path is refused ahead of the batch, p2c-reap-b2c). A
+//! tree that git refuses to move (locked, a plain folder with no `.git`, a main work tree, a tree holding submodules)
+//! stops reap with exit 3 and the tree in place: the items ahead of it stay moved and its intent line has no item,
+//! so the next run moves the tree in a fresh batch. A same-user swap of the tree path after the plan step is
+//! followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
 //! makes git move the tree INTO it. An unlisted linked tree nested inside the tree moves with it, and its git
 //! record goes stale. A crash inside `git worktree move`, after its rename and ahead of git rewriting its own
 //! record, leaves the shelved tree with a stale git record; a hand `git worktree repair` fixes it and is outside
@@ -322,7 +323,7 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
     // (5) The journal read, ahead of the chains: an item the journals settle is absent for the rule below.
     settle_journals(a, &shelf, &ws)?;
     // (6) The chains and the presence of the items, complete ahead of the batch. A listed work tree is one more
-    // item through the parent chain, and a link at its path is refused here (`chained`).
+    // item through the parent chain, and a non-folder at its path is refused here (`chained`).
     let mut plan: Vec<Item> = Vec::new();
     for (id, path, root, own) in &placed {
         plan.push(chained(id, path, &roots[*root], &ws, own.is_some())?);
@@ -575,8 +576,9 @@ fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf], own: Option
 /// (nothing is moved and no batch is made at this step); a folder of the chain that is not there means the entry
 /// is not there. Then the entry itself: a no-follow stat of its full path, taken right after its chain was
 /// opened and matched. NotFound is absent (the entry is crossed off); another stat error is exit 3. A listed work
-/// tree (`tree`) whose path is a link is exit 3 at that stat, ahead of the batch: git follows a link at the tree
-/// path, so a link there must not reach the git call (a non-folder that is no link is not refused here yet).
+/// tree (`tree`) whose path is no folder is exit 3 at that stat, ahead of the batch: git follows a link at the tree
+/// path, and a tree it cannot move fails after the items ahead of it moved, so a non-folder there is stopped ahead
+/// of the git call.
 fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<Item, Stop> {
     let not_folder = || err3("a parent of a listed path is not a real folder (a link or a non-folder); nothing was moved");
     let gone = |chain: Vec<(PathBuf, u64, u64)>| Item {
@@ -613,8 +615,8 @@ fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<
         chain.push((cur.clone(), m.dev(), m.ino()));
     }
     let absent = match fs::symlink_metadata(path) {
-        Ok(m) if tree && m.file_type().is_symlink() => {
-            return Err(err3("the path of a listed work tree is a link; nothing was moved"));
+        Ok(m) if tree && !m.is_dir() => {
+            return Err(err3("the path of a listed work tree is not a folder (a link, a file or another non-folder); nothing was moved"));
         }
         Ok(_) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,

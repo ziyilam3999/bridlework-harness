@@ -359,7 +359,8 @@ fn sha256(data: &[u8]) -> String {
     h.iter().map(|v| format!("{v:08x}")).collect()
 }
 
-/// The files under `dir`: the path from `base`, the length, the sha256 of the bytes.
+/// The files under `dir`: the path from `base`, the length, the sha256 of the bytes. A path that is no regular
+/// file, link or folder (a fifo, a socket, a device) is listed by its name with length 0 and is not read.
 fn walk(dir: &Path, base: &Path, v: &mut Vec<(String, u64, String)>) {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
     paths.sort();
@@ -372,9 +373,12 @@ fn walk(dir: &Path, base: &Path, v: &mut Vec<(String, u64, String)>) {
             v.push((rel, bytes.len() as u64, sha256(bytes)));
         } else if md.is_dir() {
             walk(&p, base, v);
-        } else {
+        } else if md.is_file() {
             let bytes = fs::read(&p).unwrap();
             v.push((rel, bytes.len() as u64, sha256(&bytes)));
+        } else {
+            // not read: a read of a fifo with no writer does not return
+            v.push((rel, 0, sha256(&[])));
         }
     }
 }
@@ -1328,7 +1332,8 @@ fn rerun_line(f: &Fix, what: &str, line: &str) -> Output {
 }
 
 /// ac01 (p2c-reap-b2a): a reap stopped mid-item finishes on a re-run, with one `quarantined` event per item. Run 1
-/// is stopped by the library seam at one point of item 2 (`tmp`), one fixture per row; the re-run is the binary.
+/// is stopped by the library seam at one point of item 2 (`tmp`), and in row (f) right after the git move of item 3
+/// (the work tree); one fixture per row; the re-run is the binary.
 #[test]
 fn reap_rerun_after_stop() {
     let done = |moved: usize, crossed: usize| format!("reap=done ticket={T1} moved={moved} crossed={crossed} left=0");
@@ -1386,6 +1391,29 @@ fn reap_rerun_after_stop() {
         assert!(refused(&o, 3, "row (e)").contains("cannot be decided"), "the refusal names the undecided intent");
         assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "the root, the quarantine dir and the log are unchanged");
         no_folder(&f.d, &o);
+    }
+    // (f) after the git move of item 3, the work tree: the tree is on the shelf with an intent line and no event;
+    // the re-run's journal read writes its event and the absent rule crosses the entry. Nothing moves.
+    {
+        let f = rerun_fixture();
+        let worktrees = f.worktrees();
+        stopped(&f, Point::Move(2));
+        let run_1 = f.batches(T1)[0].clone();
+        assert_eq!(names(&run_1), vec!["i-1/one.txt".to_string(), "i-2/scratch.txt".to_string(), "i-3/.git".to_string(), "i-3/f.txt".to_string(), "journal.jsonl".to_string()], "row (f): `extra`, `tmp`, then the tree with its git record, on the shelf of run 1");
+        let journal = fs::read_to_string(run_1.join("journal.jsonl")).unwrap();
+        let lines: Vec<&str> = journal.lines().collect();
+        assert_eq!(lines.len(), 3, "row (f): three intent lines: {journal}");
+        assert!(lines[2].contains(&format!("\"item\":\"i-3\",\"src_hex\":\"{}\"", hex(b"t1/tree"))), "row (f): the third line names the tree's source: {journal}");
+        assert!(!f.tree().exists(), "row (f): the tree path left the root");
+        assert!(f.worktrees().contains(&format!("worktree {}\n", run_1.join("i-3").display())), "row (f): git names the shelved tree: {}", f.worktrees());
+        let mut froms = fields(&f.quarantined(), "from");
+        froms.sort();
+        assert_eq!(froms, vec!["t1/extra".to_string(), "t1/tmp".to_string()], "row (f): two events, for `extra` and `tmp`");
+        assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "row (f): the worktree entry alone is still listed");
+        rerun_line(&f, "row (f)", &done(0, 1));
+        assert_eq!(f.batches(T1), vec![run_1.clone()], "row (f): the batch of run 1 alone");
+        let tos = settled_twice(&f, &worktrees);
+        assert_eq!(f.q.join(&tos[2]), run_1.join("i-3"), "row (f): the tree's event names item i-3 of run 1's batch: {tos:?}");
     }
 }
 
@@ -1681,7 +1709,8 @@ fn reap_journal_reader_refusals() {
 // ---------------------------------------------------------------- p2c-reap-b2b: the work tree
 
 /// ac03 (p2c-reap-b2b): a link at the tree path stops reap at the plan step, ahead of the batch, and the git call
-/// runs no command named by the repo's config. The fixture lists `tmp` (item i-1) and the work tree (item i-2),
+/// runs no command named by the repo's config (row (3)). Row (4): a regular file and a fifo at the tree path are
+/// refused the same way, at the plan step. The fixture lists `tmp` (item i-1) and the work tree (item i-2),
 /// holds `scratch.txt` in `tmp`, and has the lane claimed and released; one fixture per row.
 #[test]
 fn reap_tree_path_fence() {
@@ -1747,5 +1776,182 @@ fn reap_tree_path_fence() {
         assert_eq!(batches.len(), 1, "row (3): one batch");
         assert_eq!(names(&batches[0]), vec!["i-1/scratch.txt".to_string(), "i-2/.git".to_string(), "i-2/f.txt".to_string(), "journal.jsonl".to_string()], "row (3): `tmp`, then the tree with its git record");
         assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string(), "t1/tree".to_string()], "row (3): one event for `tmp` and one for the tree");
+    }
+    // (4) a non-folder that is no link at the tree path, refused at the plan step ahead of the batch: the tree
+    // removed by git, then (4a) a regular file and (4b) a fifo made at the tree path
+    for fifo in [false, true] {
+        let f = fixture();
+        let what = if fifo { "row (4b), a fifo" } else { "row (4a), a regular file" };
+        git(&f.repo, &["worktree", "remove", &s(&f.tree())]);
+        assert!(!f.tree().exists(), "{what}: the tree path is free");
+        if fifo {
+            let o = Command::new("mkfifo").arg(f.tree()).stdin(Stdio::null()).output().unwrap();
+            assert!(o.status.success(), "{what}: mkfifo: {}", String::from_utf8_lossy(&o.stderr));
+        } else {
+            fs::write(f.tree(), b"a plain file").unwrap();
+        }
+        let root = f.root();
+        let dirs = [root.as_path(), f.q.as_path()];
+        let ahead = f.snapshot(&dirs);
+        assert_eq!(ahead.iter().filter(|(rel, _, _)| rel == &format!("W/{T1}/tree")).count(), 1, "{what}: the non-folder is on the snapshot: {ahead:?}");
+        let worktrees = f.worktrees();
+        let o = f.reap();
+        refused(&o, 3, what);
+        assert!(f.no_batch(), "{what}: no `r-` batch was made");
+        assert!(err(&o).contains("work tree"), "{what}: the refusal names the work tree: {}", err(&o));
+        no_folder(&f.d, &o);
+        assert_eq!(f.snapshot(&dirs), ahead, "{what}: the ticket root and the quarantine dir hold what they held");
+        assert_eq!(f.worktrees(), worktrees, "{what}: git worktree list is unchanged");
+        assert!(f.tmp().join("scratch.txt").is_file(), "{what}: `tmp` is in place");
+        assert_eq!(
+            f.list(T1),
+            vec![format!("worktree\tworktree\t{}", f.tree().display()), format!("tmp\ttemp_dir\t{}", f.tmp().display())],
+            "{what}: the worktree and tmp entries are still listed"
+        );
+        assert!(f.quarantined().is_empty(), "{what}: no `quarantined` event");
+    }
+}
+
+// ---------------------------------------------------------------- p2c-reap-b2c: a tree git will not move
+
+/// The `reap_tree_git_refuses_exit_3` fixture: the listed `tmp` holding `scratch.txt`, the lane claimed and released.
+/// The move order is `tmp` (i-1) then the work tree (i-2): equal depth, byte order.
+fn git_refuses_fixture() -> Fix {
+    let f = Fix::new(false);
+    fs::write(f.tmp().join("scratch.txt"), b"scratch bytes").unwrap();
+    f.claim(T1);
+    f.release(T1);
+    f
+}
+
+/// What a refused run of `reap_tree_git_refuses_exit_3` leaves: exit 3, one line naming the `worktree` and no folder;
+/// `tmp` on the shelf with its event and its remove line; the tree's intent line with no item; the worktree entry
+/// listed alone.
+fn git_refused(f: &Fix, what: &str) -> Output {
+    let o = f.reap();
+    let text = refused(&o, 3, what);
+    assert!(text.contains("worktree"), "{what}: the refusal names the worktree: {text}");
+    no_folder(&f.d, &o);
+    let batches = f.batches(T1);
+    assert_eq!(batches.len(), 1, "{what}: one batch");
+    let batch = &batches[0];
+    assert_eq!(names(batch), vec!["i-1/scratch.txt".to_string(), "journal.jsonl".to_string()], "{what}: `tmp` alone is on the shelf, the tree's item is not");
+    assert_eq!(fs::read(batch.join("i-1/scratch.txt")).unwrap(), b"scratch bytes", "{what}: `tmp`, whole");
+    let journal = fs::read_to_string(batch.join("journal.jsonl")).unwrap();
+    let lines: Vec<&str> = journal.lines().collect();
+    assert_eq!(lines.len(), 2, "{what}: two intent lines: {journal}");
+    assert!(lines[1].contains(&format!("\"item\":\"i-2\",\"src_hex\":\"{}\"", hex(b"t1/tree"))), "{what}: the second line names the tree's source: {journal}");
+    assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()], "{what}: one event, for `tmp`");
+    assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "{what}: the worktree entry is listed alone");
+    o
+}
+
+/// ac02 (p2c-reap-b2c): a tree git will not move stops reap with the tree in place, and a re-run after a hand fix
+/// finishes it. One fixture per row: (a) a locked tree; (b) a half-made tree, a plain folder with no `.git`; (c) a main
+/// work tree at the tree path.
+#[test]
+fn reap_tree_git_refuses_exit_3() {
+    // (a) a locked tree: git refuses the move; unlocked, a re-run moves the tree in a fresh batch
+    {
+        let f = git_refuses_fixture();
+        let tree = f.tree();
+        git(&f.repo, &["worktree", "lock", &s(&tree)]);
+        let locked = f.worktrees();
+        assert!(locked.ends_with("locked"), "git names the tree locked: {locked}");
+        let tree_ahead = f.snapshot(&[&tree]);
+        git_refused(&f, "row (a)");
+        assert_eq!(f.snapshot(&[&tree]), tree_ahead, "row (a): the tree sits at its path with its files");
+        assert_eq!(f.worktrees(), locked, "row (a): git worktree list is unchanged, the tree still locked");
+        // the hand fix, then the re-run: the intent with no item moves the tree in a fresh batch
+        git(&f.repo, &["worktree", "unlock", &s(&tree)]);
+        let unlocked = f.worktrees();
+        assert!(!unlocked.contains("locked"), "the tree is unlocked: {unlocked}");
+        let events_ahead = f.quarantined().len();
+        assert_eq!(events_ahead, 1, "row (a): one event ahead of the re-run");
+        rerun_line(&f, "row (a), the re-run", "reap=done ticket=t1 moved=1 crossed=0 left=0");
+        let run_1 = f.batches(T1)[0].clone();
+        let batches = f.batches(T1);
+        assert_eq!(batches.len(), 2, "row (a): two batches");
+        let fresh = batches.iter().find(|b| **b != run_1).expect("the batch that is not run 1's");
+        let events = f.quarantined();
+        assert_eq!(events.len(), 2, "row (a): two events in all: {events:?}");
+        let mut froms = fields(&events, "from");
+        froms.sort();
+        assert_eq!(froms, vec!["t1/tmp".to_string(), "t1/tree".to_string()], "{events:?}");
+        assert!(events.iter().all(|l| field(l, "reason") == "orphan"), "{events:?}");
+        let tree_to = field(events.iter().find(|l| field(l, "from") == "t1/tree").unwrap(), "to");
+        let item = f.q.join(&tree_to);
+        assert_eq!(item, fresh.join("i-1"), "row (a): the tree's event names item i-1 of the fresh batch: {tree_to}");
+        assert_eq!(names(&item), vec![".git".to_string(), "f.txt".to_string()], "row (a): the tree, with its git record, is on the shelf");
+        assert!(f.list(T1).is_empty(), "row (a): no entry is listed: {:?}", f.list(T1));
+        assert!(!tree.exists(), "row (a): the tree path left the root");
+        assert_eq!(
+            f.worktrees(),
+            unlocked.replace(&tree.display().to_string(), &item.display().to_string()),
+            "row (a): git names the shelved tree in place of the listed path"
+        );
+    }
+    // (b) a half-made tree: a plain folder with no `.git` at the tree path, holding one file
+    {
+        let f = git_refuses_fixture();
+        let tree = f.tree();
+        git(&f.repo, &["worktree", "remove", &s(&tree)]);
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("half.txt"), b"half-made bytes").unwrap();
+        let ahead = f.snapshot(&[&tree]);
+        git_refused(&f, "row (b)");
+        assert_eq!(f.snapshot(&[&tree]), ahead, "row (b): the folder and its file are unchanged");
+    }
+    // (c) a main work tree at the tree path: a repo with one commit made there
+    {
+        let f = git_refuses_fixture();
+        let tree = f.tree();
+        git(&f.repo, &["worktree", "remove", &s(&tree)]);
+        fs::create_dir_all(&tree).unwrap();
+        git(&tree, &["init", "-q"]);
+        for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0"), ("gc.autoDetach", "false")] {
+            git(&tree, &["config", k, v]);
+        }
+        fs::write(tree.join("main.txt"), b"main bytes").unwrap();
+        git(&tree, &["add", "main.txt"]);
+        git(&tree, &["commit", "-q", "-m", "one"]);
+        let head = git(&tree, &["rev-parse", "HEAD"]);
+        let ahead = f.snapshot(&[&tree]);
+        git_refused(&f, "row (c)");
+        assert_eq!(git(&tree, &["rev-parse", "HEAD"]), head, "row (c): the repo's HEAD is unchanged");
+        assert_eq!(f.snapshot(&[&tree]), ahead, "row (c): the repo's files are unchanged");
+    }
+}
+
+/// ac02 (p2c-reap-b2c): the placement fence of the worktree entries. A second worktree entry is hand-appended to the
+/// manifest with a text the reader takes (a text equal to the listed path is refused by the reader as corrupt: exit 1
+/// at the state step): (1) a path with a `..` segment; (2) the listed tree's path with a trailing `/`, which reads as
+/// the same `Path` as the listed tree's entry. The fence refuses both with exit 2: a worktree entry skips its own
+/// entry by its place in the entry list, not by its path.
+#[test]
+fn reap_tree_entry_fence() {
+    for (what, id, same) in [("row (1), a `..` segment", "tree2", false), ("row (2), the listed path with a trailing slash", "tree-dup", true)] {
+        let f = Fix::new(false);
+        f.claim(T1);
+        f.release(T1);
+        let path = if same { format!("{}/", f.tree().display()) } else { format!("{}/../t1/tree2", f.root().display()) };
+        append_line(&f.md, T1, &format!(r#"{{"v":1,"op":"add","ticket":"t1","id":"{id}","class":"worktree","path":"{path}","ts_ms":1731000000123}}"#));
+        let root = f.root();
+        let dirs = [root.as_path(), f.q.as_path()];
+        let ahead = f.snapshot(&dirs);
+        let worktrees = f.worktrees();
+        let o = f.reap();
+        let text = refused(&o, 2, what);
+        assert!(
+            text.contains(if same { "equals or holds a listed worktree entry" } else { "component" }),
+            "{what}: the refusal names the fence: {text}"
+        );
+        no_folder(&f.d, &o);
+        assert!(f.no_batch(), "{what}: no batch was made");
+        assert_eq!(f.snapshot(&dirs), ahead, "{what}: the ticket root and the quarantine dir hold what they held");
+        assert_eq!(f.worktrees(), worktrees, "{what}: git worktree list is unchanged");
+        assert!(f.tree().is_dir() && f.tree().join("f.txt").is_file() && f.tmp().is_dir(), "{what}: the tree and `tmp` are in place");
+        assert_eq!(f.list(T1).len(), 3, "{what}: the three entries are still listed: {:?}", f.list(T1));
+        assert!(f.quarantined().is_empty(), "{what}: no `quarantined` event");
     }
 }
