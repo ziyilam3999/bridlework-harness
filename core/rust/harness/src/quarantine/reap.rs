@@ -53,8 +53,8 @@
 //! itself goes through the verified parent handle, so nothing outside the roots can be carried off (a work tree is
 //! the exception: git takes its path; a non-folder at that path is refused ahead of the batch, p2c-reap-b2c). A
 //! tree that git refuses to move (locked, a plain folder with no `.git`, a main work tree, a tree holding submodules)
-//! stops reap with exit 3 and the tree in place: the items ahead of it stay moved and its intent line has no item,
-//! so the next run moves the tree in a fresh batch. A same-user swap of the tree path after the plan step is
+//! stops reap with exit 3 and the tree in place: the items ahead of it stay moved and its intent line has no item.
+//! A same-user swap of the tree path after the plan step is
 //! followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
 //! makes git move the tree INTO it. An unlisted linked tree nested inside the tree moves with it, and its git
 //! record goes stale. A crash inside `git worktree move`, after its rename and ahead of git rewriting its own
