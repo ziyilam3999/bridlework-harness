@@ -674,7 +674,7 @@ fn unmake_write_ahead(dir: &Path, ticket: &str, added: &[String], run_dir: &Path
 /// What a liveness probe of ONE pid (`kill -0 <pid>`, never its group) answered. `Unknown` covers both a
 /// helper that could not RUN and a failure that proves nothing about the pid: unknown is NEVER turned into
 /// a success-shaped answer ("gone", "empty", "already dead") — stop refuses with 2 and keeps the entry.
-enum Liveness {
+pub(crate) enum Liveness {
     /// The pid answers the probe.
     Alive,
     /// The helper ran and PROVED no such process exists (its stderr names it) — the only "gone" there is.
@@ -688,7 +688,7 @@ enum Liveness {
 /// Probe one pid through the kill helper at `helper` (an ABSOLUTE path, so PATH never decides liveness).
 /// The path is a parameter so the not-runnable case is unit-testable: it must answer Unknown, which stop
 /// maps to refusal 2 with nothing written.
-fn probe_alive_at(helper: &Path, pid: u64) -> Liveness {
+pub(crate) fn probe_alive_at(helper: &Path, pid: u64) -> Liveness {
     match Command::new(helper)
         .arg("-0")
         .arg("--")
@@ -739,7 +739,7 @@ fn same_start(read: u64, recorded: u64) -> bool {
 
 /// The identity answer: Same (this is the process the sheet recorded), Reused (the recorded process must
 /// have exited and the number was re-used), or Unknown (the start time could not be read).
-enum Identity {
+pub(crate) enum Identity {
     Same,
     Reused,
     Unknown(String),
@@ -748,7 +748,7 @@ enum Identity {
 /// Read the live pid's start time and compare it with the recorded one, through the same reader `start`
 /// uses (`manifest::process_start_ms`, absolute-path helpers). An unreadable start time is Unknown: stop
 /// refuses (2, entry kept) rather than signal a pid it cannot identify.
-fn probe_identity(pid: u64, recorded: u64) -> Identity {
+pub(crate) fn probe_identity(pid: u64, recorded: u64) -> Identity {
     match manifest::process_start_ms(pid) {
         Ok(ms) => {
             if same_start(ms, recorded) {

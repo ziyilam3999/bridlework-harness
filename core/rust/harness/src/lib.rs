@@ -70,6 +70,8 @@ pub mod plugin;
 #[cfg(unix)]
 pub mod quarantine;
 pub mod question_class;
+#[cfg(unix)]
+pub mod recover;
 pub mod repo_id;
 #[cfg(unix)]
 pub mod review_cap;

@@ -248,7 +248,7 @@ fn read_small(p: &Path) -> std::io::Result<Vec<u8>> {
 
 /// The upper bound of a legal lane number: the config `lanes.count`, clamped to the largest number a record name can spell (nine digits), so
 /// the count itself is the bound for every real config.
-fn name_cap(cfg: &Config) -> u32 {
+pub(crate) fn name_cap(cfg: &Config) -> u32 {
     cfg.lane_count().min(999_999_999) as u32
 }
 
@@ -968,7 +968,7 @@ fn record_spec<'a>(m: &'a std::collections::HashMap<String, String>, dir: &Path)
     Ok(Some(ReleaseSpec { at, reason, records_dir: rdp }))
 }
 
-fn load_config(m: &std::collections::HashMap<String, String>) -> Result<Config, String> {
+pub(crate) fn load_config(m: &std::collections::HashMap<String, String>) -> Result<Config, String> {
     let c = m.get("config").ok_or("--config is required")?;
     if c.is_empty() {
         return Err("the config source is empty".to_string());
