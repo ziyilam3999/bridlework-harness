@@ -2069,6 +2069,10 @@ mod tests {
             let mdir = t.0.join("man");
             fs::create_dir_all(&root).unwrap();
             crate::manifest::apply(&mdir, "t-1", &crate::manifest::Op::Init { roots: &[root] }, 1).unwrap();
+            // A raw manifest tail too: the manifest step cuts, then the log step's sync fails.
+            let mfile = crate::manifest::manifest_file(&mdir, "t-1");
+            let m_ahead = fs::read(&mfile).unwrap();
+            fs::write(&mfile, [m_ahead.as_slice(), RAW].concat()).unwrap();
             let cfg = t.0.join("config.yaml");
             fs::write(&cfg, "repos:\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\nshadow:\n  p1a_cap: 1\n  p4a_cap: 1\n  d2a_cap: 1\n  p7_cap: 1\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\nlanes:\n  count: 2\nfriction:\n  inbox: /placeholder/friction-inbox.jsonl\nfactory:\n  design_tier: T3\n").unwrap();
             CUT_SEAM.with(|s| {
@@ -2090,6 +2094,8 @@ mod tests {
             assert_eq!(got.code, 2);
             assert_eq!(got.reason, "recover: the log was cut, but its sync failed (other error)");
             assert_eq!(fs::read(t.log()).unwrap(), ahead, "the log is cut");
+            assert_eq!(fs::read(&mfile).unwrap(), m_ahead, "the manifest stays cut");
+            assert_eq!(fs::read(t.0.join("q").join("@recover").join("t-1").join("manifest-1001.frag")).unwrap(), RAW, "the manifest's park file");
         }
     }
 

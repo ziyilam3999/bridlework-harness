@@ -443,10 +443,11 @@ type CutStep<'a> = (&'a str, bool, &'a dyn Fn(&mut events::TailPark) -> Result<C
 ///    a cut.
 /// 4. The state is read again and answers.
 ///
-/// `CutError::Busy` is code 3 with no stdout line (`recover: the manifest is busy; nothing cut`,
-/// `recover: the log is busy; nothing cut`). Other `CutError`s are code 2 with no stdout line. When the
-/// log step fails the manifest stays cut with its park file. A file that reads corrupt under the lock
-/// answers the state read again.
+/// `CutError::Busy` with nothing cut is code 3 with no stdout line (`recover: the manifest is busy; nothing
+/// cut`, `recover: the log is busy; nothing cut`). Other `CutError`s are code 2 with no stdout line. When the
+/// log step fails the manifest stays cut with its park file, and a busy log is then code 2
+/// (`recover: log not cut: a writer holds the lock`). A file that reads corrupt under the lock answers the
+/// state read again.
 pub fn recover_apply_at(
     ticket: &str,
     manifest_dir: &Path,
@@ -473,19 +474,27 @@ pub fn recover_apply_at(
         ("log", lshape == raw, &|park| events::cut_log_tail(&log_folder, log, park, ts_ms)),
     ];
     let mut park = events::TailPark::new(quarantine, ticket);
+    // Set when the manifest step has cut: a failed log step then says `log not cut:` at code 2.
+    let mut after_cut = false;
+    // The read that answers a log or manifest found corrupt or whole under the lock.
+    let reread = |after_cut: bool| {
+        again().or_else(|e| if after_cut { Ok(Applied { line: None, code: 2, reason: format!("recover: log not cut: {e}") }) } else { Err(e) })
+    };
     for (what, torn, cut) in cuts {
         if !torn {
             continue;
         }
-        match next_of(what, cut(&mut park)) {
+        let answer = cut(&mut park);
+        let cut_now = answer == Ok(Cut::Cut);
+        match next_of(what, answer, after_cut) {
             Next::GoOn => {}
-            Next::Again => return again(),
+            Next::Again => return reread(after_cut),
             Next::WholeRecord => {
-                let fresh = read_state(ticket, manifest_dir, lanes_dir, config, log, helper)?.0;
-                return Ok(Applied { line: Some(fresh.line), code: 3, reason: WHOLE_RECORD.to_string() });
+                return reread(after_cut).map(|a| if a.line.is_some() { Applied { code: 3, reason: WHOLE_RECORD.to_string(), ..a } } else { a });
             }
             Next::Stop(code, reason) => return Ok(Applied { line: None, code, reason }),
         }
+        after_cut |= cut_now;
     }
     again()
 }
@@ -504,14 +513,14 @@ enum Next {
 }
 
 /// The step after one cut step of `--apply` (`what` is `manifest` or `log`): a cut or a clean file goes on;
-/// a file corrupt under the lock answers the state read again; a whole-record tail is code 3; busy is code 3;
-/// other `CutError`s are code 2.
-fn next_of(what: &str, r: Result<Cut, CutError>) -> Next {
+/// a file corrupt under the lock answers the state read again; a whole-record tail is code 3; busy is code 3,
+/// or code 2 (`log not cut:`) when `after_cut` says the manifest step has cut; other `CutError`s are code 2.
+fn next_of(what: &str, r: Result<Cut, CutError>, after_cut: bool) -> Next {
     match r {
         Ok(Cut::Cut) | Ok(Cut::Clean) => Next::GoOn,
         Ok(Cut::Corrupt) => Next::Again,
         Ok(Cut::WholeRecord) => Next::WholeRecord,
-        Err(CutError::Busy) => Next::Stop(3, format!("recover: the {what} is busy; nothing cut")),
+        Err(CutError::Busy) if !after_cut => Next::Stop(3, format!("recover: the {what} is busy; nothing cut")),
         Err(CutError::FragmentOnly) => Next::Stop(2, format!("recover: the {what} holds nothing but a fragment; not cut")),
         Err(CutError::SyncAfterCut(m)) => Next::Stop(2, format!("recover: the {what} was cut, but its sync failed ({m})")),
         Err(e) => Next::Stop(2, format!("recover: {what} not cut: {e}")),
@@ -735,9 +744,9 @@ mod tests {
             (copy("the copy read back different from the tail"), stop(2, "recover: manifest not cut: the copy read back different from the tail")),
             (Err(CutError::Invalid("ticket".to_string())), stop(2, "recover: manifest not cut: ticket")),
         ] {
-            assert_eq!(next_of("manifest", r.clone()), want, "{r:?}");
+            assert_eq!(next_of("manifest", r.clone(), false), want, "{r:?}");
         }
-        // The log step names the log: busy is code 3, a failed step is code 2.
+        // The log step names the log: busy with nothing cut is code 3, a failed step is code 2.
         for (r, want) in [
             (Ok(Cut::Cut), Next::GoOn),
             (Ok(Cut::Clean), Next::GoOn),
@@ -748,10 +757,12 @@ mod tests {
             (Err(CutError::SyncAfterCut("other".to_string())), stop(2, "recover: the log was cut, but its sync failed (other)")),
             (copy("the log changed length under the lock"), stop(2, "recover: log not cut: the log changed length under the lock")),
         ] {
-            assert_eq!(next_of("log", r.clone()), want, "{r:?}");
+            assert_eq!(next_of("log", r.clone(), false), want, "{r:?}");
         }
-        // Busy is the one refusal of a cut step at code 3; the lines above put the rest at code 2.
-        assert!(matches!(next_of("manifest", Err(CutError::Busy)), Next::Stop(3, _)), "busy is at code 3");
+        // A busy log after a manifest cut: "nothing cut" would not be true, so code 2 and `log not cut:`.
+        assert_eq!(next_of("log", Err(CutError::Busy), true), stop(2, "recover: log not cut: a writer holds the lock"));
+        // Busy with nothing cut is the one refusal of a cut step at code 3; the lines above put the rest at code 2.
+        assert!(matches!(next_of("manifest", Err(CutError::Busy), false), Next::Stop(3, _)), "busy is at code 3");
         // The fixed stderr line of a whole-record tail names the doc that holds the hand fix.
         assert!(WHOLE_RECORD.starts_with("recover: a whole-record tail is not cut; ") && WHOLE_RECORD.ends_with("see docs/recover.md"));
         // The park file name is built from the kind, the stamp and the `.frag` suffix.

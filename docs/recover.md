@@ -103,14 +103,14 @@ The order of a run with `--apply`:
 The cut of one file:
 
 1. The file is opened with no link follow and the handle is checked to be the regular file a no-follow stat named. A link where the file is expected was refused by the read of step 2.
-2. The exclusive lock a writer of the module takes is taken, with a wait of 10 seconds. A writer holding it longer is exit 3, nothing written, no stdout line, and the stderr line is `recover: the manifest is busy; nothing cut` or `recover: the log is busy; nothing cut`.
+2. The exclusive lock a writer of the module takes is taken, with a wait of 10 seconds. A writer holding it longer is exit 3, no stdout line, and the stderr line is `recover: the manifest is busy; nothing cut` or `recover: the log is busy; nothing cut` (after a manifest cut: exit 2, below).
 3. Under the lock the file is read and classified again, because the log is read with no lock in step 2 and a line still being written can read as torn there and be whole by now. Clean: no cut, the run goes on. Corrupt: exit 2 with the line and stderr line of a read made then. A whole-record tail: exit 3 as above. The cut uses the tail read here, not the one step 2 saw.
 4. The tail is copied to `<quarantine-dir>/@recover/<ticket>/manifest-<ts_ms>.frag` or `log-<ts_ms>.frag`. The file is made with an exclusive create at mode 0600: a file of that name that is there is not overwritten (exit 2, `recover: manifest not cut: a park file of that name is there and is not overwritten`, or the same line naming the log).
 5. The copy is synced with its folder, read back and compared with the tail. A compare that is not equal cuts nothing.
 6. The handle's length is read again and must equal the length read under the lock. A changed length cuts nothing.
 7. The tail is cut: the file is shortened in place, then synced. A compare that wrongly passed could lose a half line, so steps 5 and 6 come ahead of it.
 
-When the manifest cut worked and the log step failed, the manifest stays cut with its park file. When the manifest step failed the log is not touched.
+When the manifest cut worked and the log step failed, the manifest stays cut with its park file; a log held past the wait is then exit 2 with `recover: log not cut: a writer holds the lock`. When the manifest step failed the log is not touched.
 
 The park folder: `@recover` and `@recover/<ticket>` are made with mode 0700 when missing and opened with no link follow. A link or a non-folder at one of them is exit 2 (`recover: manifest not cut: @recover is a link`, `... @recover/<ticket> is a link`, `... is not a folder`). A folder that cannot be made (a quarantine dir the user may not write) is exit 2 the same way. The park files stay: no step moves or removes them.
 
@@ -122,7 +122,7 @@ A second run right after a cut reads both files clean and adds no park file. A p
 | --- | --- |
 | 0 | the state is `active`, `held`, `parked` or `inactive` |
 | 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr (led by the verb's usage line when the ticket is missing or given twice, or an option is unknown, repeated or has no value; with `--apply` a bad `--quarantine-dir` is one too); the state is `unknown` because the manifest or the log is corrupt (the line is printed); or, with `--apply`, a cut step that failed (nothing on stdout, one `recover:` stderr line) |
-| 3 | the state is `unknown` because a file is torn or an entry could not be classified (the line is printed and the stderr line names the torn tail or the entry count); with `--apply`, a whole-record tail (the line is printed, the stderr line is the fixed one above) or a writer holding the lock past 10 seconds (nothing on stdout) |
+| 3 | the state is `unknown` because a file is torn or an entry could not be classified (the line is printed and the stderr line names the torn tail or the entry count); with `--apply`, a whole-record tail (the line is printed, the stderr line is the fixed one above) or a writer holding the lock past 10 seconds with nothing cut (nothing on stdout) |
 
 ## Refused with no stdout line
 

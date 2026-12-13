@@ -984,6 +984,132 @@ fn recover_apply_log_step_fails_after_manifest_cut() {
     assert_eq!((f["manifest"].as_str(), f["log"].as_str()), ("clean", "torn"));
 }
 
+/// The stderr line of a whole-record tail.
+const WHOLE_RECORD_LINE: &str = "recover: a whole-record tail is not cut; see docs/recover.md\n";
+
+/// Both tails raw, and the test holds the log's writer lock while `--apply` runs. When the manifest is cut,
+/// `change` gets the log's bytes ahead of its tail and rewrites the log; the lock is then dropped, or with
+/// `keep_held` held until the run ends. Checks the manifest stays cut with its park file as the one file in
+/// the park folder; gives the run and the log's bytes ahead of its tail.
+fn apply_with_log_held(seat: &Seat, q: &Path, keep_held: bool, change: impl FnOnce(&Path, &[u8])) -> (Output, Vec<u8>) {
+    let m_ahead = plant(seat, true, RAW_MANIFEST);
+    let l_ahead = plant(seat, false, RAW_LOG);
+    let held = fs::OpenOptions::new().read(true).write(true).open(&seat.log).unwrap();
+    held.lock().unwrap();
+    let child = Command::new(BIN)
+        .args(["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(q), "--apply", "--ts-ms", "1000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mfile = seat.md.join("t.jsonl");
+    assert!(poll(8000, || fs::read(&mfile).unwrap() == m_ahead), "the manifest was not cut while the log was held");
+    change(&seat.log, &l_ahead);
+    let held = keep_held.then_some(held);
+    let o = child.wait_with_output().unwrap();
+    drop(held);
+    assert_eq!(fs::read(&mfile).unwrap(), m_ahead, "the manifest stays cut");
+    assert_eq!(names(&park(q)), vec!["manifest-1000.frag".to_string()], "the manifest's park file, and no log park file");
+    assert_eq!(fs::read(park(q).join("manifest-1000.frag")).unwrap(), RAW_MANIFEST);
+    (o, l_ahead)
+}
+
+/// A writer holds the log past the 10 s wait after the manifest was cut: code 2 and `log not cut:`, not
+/// "nothing cut". This test takes those 10 s.
+#[test]
+fn recover_apply_busy_log_after_manifest_cut() {
+    let seat = seat("apply-busy-log", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let (o, l_ahead) = apply_with_log_held(&seat, &q, true, |_, _| {});
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: log not cut: a writer holds the lock\n");
+    assert_eq!(fs::read(&seat.log).unwrap(), [l_ahead.as_slice(), RAW_LOG].concat(), "the log is not cut");
+}
+
+#[test]
+fn recover_apply_log_whole_record_under_lock_after_manifest_cut() {
+    let seat = seat("apply-late-whole", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let whole = b"{\"v\":2,\"kind\":\"escalation\",\"ts_ms\":9,\"run_id\":\"r\",\"ticket\":\"t\",\"repo\":\"r\",\"reason\":\"x\",\"role\":\"builder\",\"model\":\"m\"}";
+    let (o, l_ahead) = apply_with_log_held(&seat, &q, false, |log, ahead| fs::write(log, [ahead, whole].concat()).unwrap());
+    assert_eq!(code(&o), 3, "{}", err(&o));
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["log"].as_str(), f["logfrag"].as_str()), ("clean", "torn", "parsable"));
+    assert_eq!(err(&o), WHOLE_RECORD_LINE);
+    assert_eq!(fs::read(&seat.log).unwrap(), [l_ahead.as_slice(), whole].concat(), "the log is not cut");
+}
+
+#[test]
+fn recover_apply_log_corrupt_under_lock_after_manifest_cut() {
+    let seat = seat("apply-late-corrupt", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let (o, l_ahead) = apply_with_log_held(&seat, &q, false, |log, ahead| fs::write(log, [ahead, b"{not json}\n"].concat()).unwrap());
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["log"].as_str()), ("clean", "corrupt"));
+    assert!(err(&o).starts_with("recover: log is corrupt at line "), "{}", err(&o));
+    assert_eq!(fs::read(&seat.log).unwrap(), [l_ahead.as_slice(), b"{not json}\n"].concat(), "the log is not cut");
+}
+
+/// The log reads clean under the lock: no log cut, and the line read then.
+#[test]
+fn recover_apply_log_clean_under_lock_after_manifest_cut() {
+    let seat = seat("apply-late-clean", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let (o, l_ahead) = apply_with_log_held(&seat, &q, false, |log, ahead| fs::write(log, ahead).unwrap());
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["log"].as_str()), ("clean", "clean"));
+    assert_eq!(err(&o), "");
+    assert_eq!(fs::read(&seat.log).unwrap(), l_ahead);
+}
+
+/// The log grows past its read cap under the lock: the cut step answers corrupt and the read that follows
+/// refuses the log, so the run says `log not cut:` with the reader's reason.
+#[test]
+fn recover_apply_log_over_cap_under_lock_after_manifest_cut() {
+    let seat = seat("apply-late-cap", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let cap = harness::events::LOG_READ_CAP;
+    let (o, _) = apply_with_log_held(&seat, &q, false, |log, _| fs::OpenOptions::new().write(true).open(log).unwrap().set_len(cap + 1).unwrap());
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert!(err(&o).starts_with("recover: log not cut: "), "{}", err(&o));
+    assert_eq!(err(&o).lines().count(), 1, "{}", err(&o));
+    assert_eq!(fs::metadata(&seat.log).unwrap().len(), cap + 1, "the log is not cut");
+}
+
+/// A log the user may read and not write: the manifest is cut, then the log step cannot open the log.
+#[test]
+fn recover_apply_log_not_writable_after_manifest_cut() {
+    if is_root() {
+        eprintln!("skipped: running as root, mode 0400 does not stop the log from being opened");
+        return;
+    }
+    let seat = seat("apply-log-mode", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let m_ahead = plant(&seat, true, RAW_MANIFEST);
+    plant(&seat, false, RAW_LOG);
+    let log_planted = fs::read(&seat.log).unwrap();
+    fs::set_permissions(&seat.log, fs::Permissions::from_mode(0o400)).unwrap();
+    let o = apply(&seat, &q, 1000);
+    fs::set_permissions(&seat.log, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: log not cut: the log file cannot be opened for the cut\n");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), m_ahead, "the manifest stays cut");
+    assert_eq!(names(&park(&q)), vec!["manifest-1000.frag".to_string()]);
+    assert_eq!(fs::read(&seat.log).unwrap(), log_planted, "the log is not cut");
+}
+
 #[test]
 fn recover_apply_twice() {
     let seat = seat("apply-twice", 4);
