@@ -266,7 +266,7 @@ const QUARANTINED_DEF: KindDef = KindDef {
         FieldDef { key: "repo", shape: Shape::Token },
         FieldDef { key: "from", shape: Shape::RelPath },
         FieldDef { key: "to", shape: Shape::RelPath },
-        FieldDef { key: "reason", shape: Shape::OneOf(&["unmanifested", "retention"]) },
+        FieldDef { key: "reason", shape: Shape::OneOf(&["unmanifested", "retention", "orphan"]) },
     ],
     v: SCHEMA_VERSION,
     cross: Cross::None,
@@ -2887,6 +2887,39 @@ mod tests {
         std::os::unix::fs::symlink("events.jsonl", &link2).unwrap();
         append_impl(&t2.0, &link2, &second, true, l + n).unwrap();
         assert_eq!(read_log(&t2.log()).unwrap().events.len(), 2, "the bytes reached the target");
+    }
+
+    // ------------------------------------------------------------ the quarantined reasons
+
+    #[test]
+    fn quarantined_reason_orphan_round_trips() {
+        let pairs = |reason: &str| {
+            [
+                ("ticket", Field::Str("t-1".to_string())),
+                ("repo", Field::Str("r-1".to_string())),
+                ("from", Field::Str("tmp/a".to_string())),
+                ("to", Field::Str("t-1/r-1-1-1/i-1".to_string())),
+                ("reason", Field::Str(reason.to_string())),
+            ]
+        };
+        let t = Tmp::new();
+        let rec = Record::build(Kind::Quarantined, 1, &pairs("orphan")).unwrap();
+        append_record(&t.0, &t.log(), &rec).unwrap();
+        let bytes = fs::read(t.log()).unwrap();
+        assert_eq!(
+            bytes,
+            b"{\"v\":2,\"kind\":\"quarantined\",\"ts_ms\":1,\"ticket\":\"t-1\",\"repo\":\"r-1\",\"from\":\"tmp/a\",\"to\":\"t-1/r-1-1-1/i-1\",\"reason\":\"orphan\"}\n"
+        );
+        let r = read_log(&t.log()).unwrap();
+        assert!(r.is_clean(), "{:?}", r.corrupt);
+        assert_eq!(r.events, vec![rec]);
+        assert_eq!(r.events[0].encode().unwrap().as_bytes(), &bytes[..]);
+        // A reason outside the list is refused by the builder and by the reader, naming the key.
+        let e = Record::build(Kind::Quarantined, 1, &pairs("bogus")).unwrap_err();
+        assert!(e.starts_with("reason must be one of "), "{e}");
+        let line = String::from_utf8(bytes).unwrap().replace("orphan", "bogus");
+        let e = Record::decode(line.trim_end()).unwrap_err();
+        assert!(e.starts_with("reason must be one of "), "{e}");
     }
 
     // ------------------------------------------------------------ the once-only record writer

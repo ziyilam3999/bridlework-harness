@@ -636,6 +636,59 @@ fn recover_bad_lanes_dir_exit_2() {
     assert_eq!(out(&o), "");
 }
 
+// ---------------------------------------------------------------- the library door: the state field
+
+/// `recover_at` through the kill helper the command passes: `state` is the expected variant and the `state=`
+/// field of the line; the code is the one of that row.
+fn verdict_is(seat: &Seat, want: recover::State, code: i32, what: &str) -> recover::Verdict {
+    let helper = Path::new(recover::KILL_HELPER);
+    let v = recover::recover_at("t", &seat.md, &seat.lanes, &path_text(&seat.cfg), &seat.log, helper).unwrap();
+    assert_eq!(v.state, want, "{what}: {}", v.line);
+    assert_eq!(fields(&v.line)["state"], v.state.as_str(), "{what}: {}", v.line);
+    assert_eq!(v.code, code, "{what}: {}", v.line);
+    v
+}
+
+#[test]
+fn recover_verdict_carries_state() {
+    assert_eq!(recover::KILL_HELPER, "/bin/kill");
+    let fresh = |tag: &str| {
+        let s = seat(tag, 4);
+        init(&s, "t");
+        s
+    };
+
+    let s = fresh("state-inactive");
+    verdict_is(&s, recover::State::Inactive, 0, "no lane");
+
+    let s = fresh("state-no-log");
+    fs::remove_file(&s.log).unwrap();
+    let v = verdict_is(&s, recover::State::Inactive, 0, "no lane and no log file");
+    assert_eq!(fields(&v.line)["log"], "missing", "{}", v.line);
+
+    let s = fresh("state-held");
+    claim(&s, "t");
+    verdict_is(&s, recover::State::Held, 0, "claimed");
+
+    let s = fresh("state-parked");
+    claim(&s, "t");
+    let p = run(&["lane", "park", "t", "--lanes-dir", &path_text(&s.lanes), "--config", &path_text(&s.cfg)]);
+    assert_eq!(code(&p), 0, "park: {}", err(&p));
+    verdict_is(&s, recover::State::Parked, 0, "parked");
+
+    let (s, g, _) = live_seat("state-active");
+    verdict_is(&s, recover::State::Active, 0, "a live pid");
+    drop(g);
+
+    let s = fresh("state-torn");
+    plant(&s, true, RAW_MANIFEST);
+    verdict_is(&s, recover::State::Unknown, 3, "a torn manifest tail");
+
+    let s = fresh("state-corrupt");
+    plant(&s, true, b"{not json}\n");
+    verdict_is(&s, recover::State::Unknown, 2, "a corrupt manifest line");
+}
+
 // ---------------------------------------------------------------- AC 4: pid reuse and empty files
 
 #[test]

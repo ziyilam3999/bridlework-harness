@@ -200,7 +200,7 @@
         "repo": { "type": "string", "pattern": "^[a-z0-9._-]+$", "not": { "enum": [".", ".."] }, "description": "The repository." },
         "from": { "type": "string", "pattern": "^[a-z0-9._-]+(/[a-z0-9._-]+)*$", "not": { "anyOf": [ { "pattern": "(^|/)\\.\\.(/|$)" }, { "pattern": "(^|/)\\.(/|$)" } ] }, "description": "Where the item was (the under-harness-root bound is the writer's rule; the loader checks the relpath shape)." },
         "to": { "type": "string", "pattern": "^[a-z0-9._-]+(/[a-z0-9._-]+)*$", "not": { "anyOf": [ { "pattern": "(^|/)\\.\\.(/|$)" }, { "pattern": "(^|/)\\.(/|$)" } ] }, "description": "Where it was moved to, under the quarantine folder (the bound is the writer's rule; the loader checks the relpath shape)." },
-        "reason": { "enum": ["unmanifested", "retention"], "description": "An unmanifested planted item, or evidence moved past its retention." }
+        "reason": { "enum": ["unmanifested", "retention", "orphan"], "description": "An unmanifested planted item, evidence moved past its retention, or a manifest-listed leftover of an inactive crashed ticket, moved by the orphan reaper (P2-rest c)." }
       }
     },
     {
