@@ -1,0 +1,453 @@
+//! `harness quarantine reap <ticket>` (P2-rest part (c), ticket p2c-reap-b1): the orphan reaper's half that moves
+//! no work tree. What the manifest of a CRASHED ticket lists, its `temp_dir`, `log` and `evidence` entries, is
+//! carried whole and untouched to `<quarantine-dir>/<ticket>/r-<ts_ms>-<pid>-<seq>/i-<n>`; a dead `process` entry,
+//! its `port` entry and a listed path that is not there are crossed off the manifest with a remove line. A listed
+//! `worktree` entry stays listed and in place: the tree move is ticket p2c-reap-b2. The sweep carries what the
+//! manifest does NOT list; reap carries what it DOES list and it walks nothing, so a path the manifest does not name
+//! is not looked at. Reap moves. The module holds no delete call, runs no git and sends nothing to a process (the
+//! state rule probes with `kill -0` through `recover::KILL_HELPER`).
+//!
+//! Options:
+//! - `--manifest-dir <abs>`: the folder holding `<ticket>.jsonl`; the state rule and the entry list read it.
+//! - `--lanes-dir <abs>`: the lanes dir the state rule reads.
+//! - `--config <file>`: the config the lane verbs read.
+//! - `--log <abs>`: the event log the state rule reads and the `quarantined` events go to; it must resolve
+//!   outside the roots.
+//! - `--quarantine-dir <abs>`: the folder that holds the `<ticket>/` shelf; the `@recover/` folder of
+//!   `harness recover --apply` sits beside it.
+//! - `--workspace-root <abs>`: the folder the journal source and the event `from` are taken against.
+//! - `--repo <token>`: the `repo` field of the `quarantined` event.
+//! - `--ts-ms <n>`: the stamp of the batch name, the events and the remove lines; the wall clock in ms when not
+//!   given.
+//!
+//! Order of one run. (1) parse. (2) The state through `recover::recover_at`: a state other than `inactive` is
+//! exit 1 (`reap refused state=<s>`), so a live process, a held or parked lane, a torn tail and a corrupt line
+//! stop reap ahead of the entry list. (3) The entry list: a manifest that cannot be read, or does not read clean,
+//! is exit 2. (4) The sweep's placement fences (exit 2) and the device fence (exit 3). (5) The parent chain of
+//! the items, opened folder by folder with no link follow; a link or a non-folder in a chain is exit 3 and no
+//! batch is made. (6) One `r-` batch, minted when at least one item is to move; the sweep's reconcile skips the
+//! `r-` name (it reads `b-` names alone). (7) Per item, deepest listed path ahead, ties in byte order of the
+//! path: the state again, the chain again, the journal intent, the rename relative to the verified parent
+//! handle, the `quarantined` event with reason `orphan`, the remove line. (8) The cross-offs: the state again,
+//! then one remove line per entry.
+//!
+//! Known limits. The state is read again ahead of a move and ahead of a cross-off remove line, so a claim that
+//! lands between a re-check and its act is not seen; a claim lost in a crash reads `lane=none`. Two reaps of one
+//! ticket at the same time take no lock: the rename of a path that the other run already moved fails, so that run
+//! stops with exit 3 and nothing is lost (a lock is B2's or a later ticket's call). B1 writes the journal intent
+//! ahead of a move and reads no journal back: a crash between a move and its event leaves the item on the shelf
+//! with its intent, and a re-run crosses the absent path with no event, so the log is one `quarantined` event
+//! short until B2's reconcile. A path that vanishes between its intent line and its rename stops the run with
+//! exit 3 and leaves an intent with an empty item; a re-run crosses the path. The entry is stat-ed by its full
+//! path right after its chain was opened and matched, and std has no dirfd-relative stat: a same-user swap of a
+//! chain folder in that gap can misreport the entry as present or absent, but the move itself goes through the
+//! verified parent handle, so nothing outside the roots can be carried off.
+
+use super::{
+    append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, real_device, rename_verified,
+    resolve_base_dir, usage_err, verified_parent, Stop, MAX_BATCH_SEQ,
+};
+use crate::events::{self, token_ok, Field, Kind, Record};
+use crate::manifest::{self, Class, Op, Target};
+use crate::recover::{self, State};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FLAGS: [&str; 8] =
+    ["--manifest-dir", "--lanes-dir", "--config", "--log", "--quarantine-dir", "--workspace-root", "--repo", "--ts-ms"];
+/// The places in `FLAGS` whose value is an absolute path with no `..` component.
+const PATH_FLAGS: [usize; 5] = [0, 1, 3, 4, 5];
+/// The reason of the journal intent lines and of the `quarantined` events reap writes.
+const REASON: &str = "orphan";
+
+/// One parsed `quarantine reap` command line. The values are checked for shape here; folders and files are
+/// examined when the verb runs.
+pub struct ReapArgs {
+    pub ticket: String,
+    pub manifest_dir: PathBuf,
+    pub lanes_dir: PathBuf,
+    pub config: String,
+    pub log: PathBuf,
+    pub quarantine_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub repo: String,
+    pub ts_ms: u64,
+}
+
+/// The points where a test step runs (a library test seam; no product caller).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Point {
+    /// After the state read of step (2), ahead of the entry list of step (3).
+    AfterState,
+    /// At the start of one item to move (its 0-based place in the move order), ahead of its state re-check.
+    Item(usize),
+    /// Ahead of one cross-off remove line (its 0-based place in the cross-off order).
+    Cross(usize),
+}
+
+/// One canonical root with the identity its folder had when it was validated.
+struct Root {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+/// One listed path of a class reap moves.
+struct Item {
+    id: String,
+    path: PathBuf,
+    /// The listed path relative to the canonical workspace root, raw bytes (the journal holds them hex-encoded).
+    rel: Vec<u8>,
+    name: OsString,
+    /// The root and the folders between it and the item's parent, with the (dev, ino) of the open handles.
+    chain: Vec<(PathBuf, u64, u64)>,
+    absent: bool,
+}
+
+/// Parse the argument list that follows `reap` (no filesystem access). The sweep's `--role` and `--model` are
+/// not options here: the event holds ticket, repo, from, to and reason.
+pub fn parse_reap(a: &[String]) -> Result<ReapArgs, Stop> {
+    let mut ticket: Option<&str> = None;
+    let mut v: [Option<&str>; 8] = [None; 8];
+    let mut it = a.iter();
+    while let Some(arg) = it.next() {
+        if let Some(i) = FLAGS.iter().position(|f| *f == arg.as_str()) {
+            let val = it.next().ok_or_else(|| usage_err("an option is missing its value"))?;
+            if v[i].replace(val.as_str()).is_some() {
+                return Err(usage_err("an option was given twice"));
+            }
+        } else if arg.starts_with("--") {
+            return Err(usage_err("unknown option"));
+        } else if ticket.replace(arg.as_str()).is_some() {
+            return Err(usage_err("more than one ticket given"));
+        }
+    }
+    let need = |i: usize| v[i].ok_or_else(|| usage_err(&format!("{} is required", FLAGS[i])));
+    let ticket = ticket.ok_or_else(|| usage_err("no ticket given"))?;
+    if !token_ok(ticket) {
+        return Err(usage_err("ticket must be a plain token (lowercase letters, digits, '-', '_', '.'; not empty, not '.' or '..')"));
+    }
+    for i in PATH_FLAGS {
+        if !dir_arg_ok(need(i)?) {
+            return Err(usage_err(&format!("{} must be an absolute path with no `..` component", FLAGS[i])));
+        }
+    }
+    let repo = need(6)?;
+    if !token_ok(repo) {
+        return Err(usage_err("--repo must be a plain token (lowercase letters, digits, '-', '_', '.')"));
+    }
+    if need(2)?.is_empty() {
+        return Err(usage_err("--config must not be empty"));
+    }
+    let ts_ms = match v[7] {
+        Some(s) => {
+            if !num_ok(s) {
+                return Err(usage_err("--ts-ms must be a non-negative integer"));
+            }
+            s.parse::<u64>().map_err(|_| usage_err("--ts-ms out of range"))?
+        }
+        None => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).map_err(|_| err2("the clock is before the epoch"))?,
+    };
+    Ok(ReapArgs {
+        ticket: ticket.to_string(),
+        manifest_dir: PathBuf::from(need(0)?),
+        lanes_dir: PathBuf::from(need(1)?),
+        config: need(2)?.to_string(),
+        log: PathBuf::from(need(3)?),
+        quarantine_dir: PathBuf::from(need(4)?),
+        workspace_root: PathBuf::from(need(5)?),
+        repo: repo.to_string(),
+        ts_ms,
+    })
+}
+
+/// `harness quarantine reap` with the real device probe.
+pub fn reap(a: &ReapArgs) -> Result<String, Stop> {
+    reap_with_step(a, &real_device, &|_| {})
+}
+
+/// TEST SEAM, like `sweep_with_device_probe`: the device ids come from `device_of` instead of the filesystem, so
+/// the cross-device refusal runs in CI without a second file system.
+pub fn reap_with_device_probe(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>) -> Result<String, Stop> {
+    reap_with_step(a, device_of, &|_| {})
+}
+
+/// TEST SEAM (no product caller): `step` runs at the `Point`s of one run, on the production code path.
+pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, step: &dyn Fn(Point)) -> Result<String, Stop> {
+    // (2) The state rule, read through the library door; reap goes on for `inactive` alone. The reader's own
+    // message is not echoed: it can hold a folder.
+    let helper = Path::new(recover::KILL_HELPER);
+    let state_now = || recover::recover_at(&a.ticket, &a.manifest_dir, &a.lanes_dir, &a.config, &a.log, helper);
+    match state_now() {
+        Ok(v) if v.state == State::Inactive => {}
+        Ok(v) => return Err(Stop(1, format!("harness: error: reap refused state={}", v.state.as_str()))),
+        Err(_) => {
+            return Err(err2(
+                "the ticket state could not be read (the lanes dir, the config, the manifest file or the log is missing or unusable); nothing was moved",
+            ))
+        }
+    }
+    let ws = resolve_base_dir("--workspace-root", &a.workspace_root)?;
+    let qd = resolve_base_dir("--quarantine-dir", &a.quarantine_dir)?;
+    let md = resolve_base_dir("--manifest-dir", &a.manifest_dir)?;
+    step(Point::AfterState);
+    // (3) The entry list. A damaged manifest owns nothing.
+    let read = manifest::read_manifest(&md, &a.ticket)
+        .map_err(|_| err2("the manifest could not be read (missing or unreadable); nothing was moved"))?;
+    if !read.is_clean() {
+        return Err(err2("the manifest is damaged (torn tail or corrupt); nothing was moved"));
+    }
+    if read.roots.is_empty() {
+        return Err(err2("the manifest holds no root; nothing was moved"));
+    }
+    // (4) The fences, ahead of anything written: the sweep's block.
+    if qd.starts_with(&md) || md.starts_with(&qd) {
+        return Err(err2("the quarantine dir and the manifest dir must lie outside each other"));
+    }
+    let mut roots: Vec<Root> = Vec::new();
+    for r in &read.roots {
+        let p = Path::new(r.as_str());
+        let meta = fs::symlink_metadata(p).map_err(|_| err2("a manifest root is missing; nothing was moved"))?;
+        if meta.file_type().is_symlink() {
+            return Err(err2("a manifest root is a symlink; nothing was moved"));
+        }
+        if !meta.is_dir() {
+            return Err(err2("a manifest root is not a directory; nothing was moved"));
+        }
+        let canon = p.canonicalize().map_err(|_| err2("a manifest root cannot be resolved; nothing was moved"))?;
+        if canon == ws || !canon.starts_with(&ws) {
+            return Err(err2("a manifest root resolves outside the workspace root; nothing was moved"));
+        }
+        if qd.starts_with(&canon) || canon.starts_with(&qd) {
+            return Err(err2("the quarantine dir must lie outside every root (equality counts as inside)"));
+        }
+        roots.push(Root { path: canon, dev: meta.dev(), ino: meta.ino() });
+    }
+    match manifest::resolve_for_manifest(&a.log) {
+        Ok(lp) => {
+            if roots.iter().any(|r| lp.starts_with(&r.path)) {
+                return Err(err2("the event log must lie outside every root; nothing was moved"));
+            }
+        }
+        Err(_) => return Err(err2("the event log path does not resolve; nothing was moved")),
+    }
+    // The entries, in manifest order. A worktree entry is counted and left; process and port entries are
+    // crossed off; the three move classes are listed for the placement fence, which runs once the worktree
+    // entries are known whatever their place in the manifest.
+    let mut left = 0usize;
+    let mut trees: Vec<PathBuf> = Vec::new();
+    let mut crossed: Vec<String> = Vec::new();
+    let mut listed: Vec<(String, PathBuf)> = Vec::new();
+    for e in &read.live {
+        match (&e.class, &e.target) {
+            (Class::Worktree, Target::Path(p)) => {
+                trees.push(PathBuf::from(p));
+                left += 1;
+            }
+            (Class::Process, Target::Process { .. }) | (Class::Port, Target::Port(_)) => crossed.push(e.id.clone()),
+            (Class::TempDir | Class::Log | Class::Evidence, Target::Path(p)) => listed.push((e.id.clone(), PathBuf::from(p))),
+            _ => return Err(err2("the manifest holds an entry whose class and target do not match; nothing was moved")),
+        }
+    }
+    let mut placed: Vec<(String, PathBuf, usize)> = Vec::new();
+    for (id, path) in &listed {
+        placed.push((id.clone(), path.clone(), fenced(path, &ws, &roots, &trees)?));
+    }
+    // Cross-device, ahead of the shelf: there is NO copy fallback (copy-then-delete would be a delete).
+    let q_dev = device_of(&qd).ok_or_else(|| err3("the quarantine dir cannot be examined; nothing was moved"))?;
+    for r in &roots {
+        let dev = device_of(&r.path).ok_or_else(|| err3("a root cannot be examined; nothing was moved"))?;
+        if dev != q_dev {
+            return Err(err3("cross-device: a root and the quarantine dir are on different filesystems; nothing was moved"));
+        }
+    }
+    // The shelf is examined with a no-follow stat ahead of the batch make: a link there would carry the batch,
+    // journal and items out of the quarantine dir.
+    let shelf = qd.join(&a.ticket);
+    match fs::symlink_metadata(&shelf) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(err2("the quarantine shelf cannot be examined; nothing was moved")),
+        Ok(m) if m.file_type().is_symlink() => return Err(err2("the quarantine shelf is a symlink; nothing was moved")),
+        Ok(m) if !m.is_dir() => return Err(err2("the quarantine shelf is not a directory; nothing was moved")),
+        Ok(_) => {}
+    }
+    // (5) The chains and the presence of the items, complete ahead of the batch.
+    let mut plan: Vec<Item> = Vec::new();
+    for (id, path, root) in &placed {
+        plan.push(chained(id, path, &roots[*root], &ws)?);
+    }
+    // Deepest listed path ahead (a link or a folder inside the tree leaves it as its own item), ties in byte
+    // order of the path.
+    plan.sort_by(|x, y| {
+        let depth = |p: &Path| p.components().count();
+        depth(&y.path).cmp(&depth(&x.path)).then_with(|| x.path.as_os_str().as_encoded_bytes().cmp(y.path.as_os_str().as_encoded_bytes()))
+    });
+    let moving: Vec<&Item> = plan.iter().filter(|i| !i.absent).collect();
+    for it in plan.iter().filter(|i| i.absent) {
+        crossed.push(it.id.clone());
+    }
+    // (6) One batch, minted when at least one item is to move (none when nothing moves). The handle is opened
+    // with the same no-follow, non-blocking directory open as the chain.
+    let mut batch_name = String::new();
+    let mut batch_path = PathBuf::new();
+    let mut batch: Option<File> = None;
+    if !moving.is_empty() {
+        let (name, path) = make_reap_batch(&shelf, a.ts_ms)?;
+        batch = Some(open_dir_no_follow(&path).ok_or_else(|| err3("a quarantine batch could not be examined"))?);
+        batch_name = name;
+        batch_path = path;
+    }
+    // (7) The moves. The state and the chain are read again per item, ahead of the intent line.
+    let mut moved = 0usize;
+    for (n, it) in moving.iter().enumerate() {
+        let item = format!("i-{}", n + 1);
+        step(Point::Item(n));
+        still_inactive(&state_now)?;
+        let Some(parent) = verified_parent(&it.chain) else {
+            return Err(err3("a listed path's parent chain changed mid-run; nothing was moved for it, items moved ahead of it stay moved"));
+        };
+        let batch = batch.as_ref().expect("a batch is minted when an item is to move");
+        append_intent(&batch_path, &item, &it.rel, REASON)?;
+        if fs::symlink_metadata(batch_path.join(&item)).is_ok() {
+            return Err(err3("a quarantine item name is already taken; nothing further was moved"));
+        }
+        rename_verified(&parent, &it.name, batch, &item)
+            .map_err(|_| err3("a move failed mid-run; already-moved items stay moved"))?;
+        let from = from_rel(&a.ticket, &item, &it.rel);
+        let to = format!("{}/{}/{}", a.ticket, batch_name, item);
+        write_quarantined(a, &from, &to)?;
+        manifest::apply(&md, &a.ticket, &Op::Remove { id: &it.id }, a.ts_ms)
+            .map_err(|_| err3("the manifest remove line could not be written; the item is on the shelf and journalled"))?;
+        moved += 1;
+    }
+    // (8) The cross-offs: the state again, then the remove line. No event: nothing moved.
+    for (n, id) in crossed.iter().enumerate() {
+        step(Point::Cross(n));
+        still_inactive(&state_now)?;
+        manifest::apply(&md, &a.ticket, &Op::Remove { id: id.as_str() }, a.ts_ms)
+            .map_err(|_| err3("the manifest remove line could not be written; the run stopped"))?;
+    }
+    Ok(format!("reap=done ticket={} moved={} crossed={} left={}", a.ticket, moved, crossed.len(), left))
+}
+
+/// The state read again ahead of a move or a remove line: a state other than `inactive` stops reap with exit 3.
+fn still_inactive(state_now: &dyn Fn() -> Result<recover::Verdict, String>) -> Result<(), Stop> {
+    match state_now() {
+        Ok(v) if v.state == State::Inactive => Ok(()),
+        Ok(v) => Err(Stop(3, format!("harness: error: reap state changed to {}; stopped", v.state.as_str()))),
+        Err(_) => Err(Stop(3, "harness: error: reap state cannot be read again; stopped".to_string())),
+    }
+}
+
+/// The placement fence of one listed path (exit 2): its raw text holds no `.` or `..` segment (`Path` hides an
+/// interior `.`), it lies inside the workspace root and at a canonical root's spelling, it is not a root itself
+/// (equal counts as inside), and it neither equals nor holds a listed worktree entry. Gives the place of the root
+/// that holds it.
+fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf]) -> Result<usize, Stop> {
+    if path.as_os_str().as_encoded_bytes().split(|b| *b == b'/').any(|seg| seg == b"." || seg == b"..") {
+        return Err(err2("a listed path holds a `..` or `.` component; nothing was moved"));
+    }
+    if !path.starts_with(ws) {
+        return Err(err2("a listed path lies outside the workspace root; nothing was moved"));
+    }
+    let Some(place) = roots.iter().position(|r| path.starts_with(r.path.as_path())) else {
+        return Err(err2("a listed path does not resolve inside a root; nothing was moved"));
+    };
+    if path == roots[place].path {
+        return Err(err2("a listed entry is a root itself (equal counts as inside); nothing was moved"));
+    }
+    if trees.iter().any(|t| path == t || t.starts_with(path)) {
+        return Err(err2("a listed entry equals or holds a listed worktree entry; nothing was moved"));
+    }
+    Ok(place)
+}
+
+/// The parent chain of one listed path, from its root down to its parent: one no-follow, non-blocking open per
+/// folder, the handle's (dev, ino) recorded. A link, a non-folder or an unreadable folder in the chain is exit 3
+/// (nothing is moved and no batch is made at this step); a folder of the chain that is not there means the entry
+/// is not there. Then the entry itself: a no-follow stat of its full path, taken right after its chain was
+/// opened and matched. NotFound is absent (the entry is crossed off); another stat error is exit 3.
+fn chained(id: &str, path: &Path, root: &Root, ws: &Path) -> Result<Item, Stop> {
+    let not_folder = || err3("a parent of a listed path is not a real folder (a link or a non-folder); nothing was moved");
+    let gone = |chain: Vec<(PathBuf, u64, u64)>| Item {
+        id: id.to_string(),
+        path: path.to_path_buf(),
+        rel: Vec::new(),
+        name: OsString::new(),
+        chain,
+        absent: true,
+    };
+    let mut chain: Vec<(PathBuf, u64, u64)> = Vec::new();
+    let mut cur = root.path.clone();
+    let opened = open_dir_no_follow(&cur).ok_or_else(|| err3("a manifest root cannot be examined; nothing was moved"))?;
+    let m = opened.metadata().map_err(|_| err3("a manifest root cannot be examined; nothing was moved"))?;
+    if !m.is_dir() || m.dev() != root.dev || m.ino() != root.ino {
+        return Err(err3("a manifest root cannot be examined; nothing was moved"));
+    }
+    chain.push((cur.clone(), root.dev, root.ino));
+    let inner = path.parent().expect("the fence refused a root as an entry").strip_prefix(&root.path).expect("the fence placed the path inside the root");
+    for c in inner.components() {
+        let Component::Normal(name) = c else { return Err(not_folder()) };
+        cur.push(name);
+        let Some(f) = open_dir_no_follow(&cur) else {
+            return match fs::symlink_metadata(&cur) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(gone(chain)),
+                _ => Err(not_folder()),
+            };
+        };
+        let m = f.metadata().map_err(|_| not_folder())?;
+        if !m.is_dir() {
+            return Err(not_folder());
+        }
+        chain.push((cur.clone(), m.dev(), m.ino()));
+    }
+    let absent = match fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return Err(err3("a listed path cannot be examined; nothing was moved")),
+    };
+    let name = path.file_name().expect("the fence refused a root as an entry").to_os_string();
+    let rel = path.strip_prefix(ws).expect("the fence placed the path inside the workspace root").as_os_str().as_encoded_bytes().to_vec();
+    Ok(Item { id: id.to_string(), path: path.to_path_buf(), rel, name, chain, absent })
+}
+
+/// Mint one fresh batch directory `<shelf>/r-<ts_ms>-<pid>-<seq>` with an EXCLUSIVE create (exists → next seq,
+/// a name is not reused) at mode 0700; the shelf is made when missing.
+fn make_reap_batch(shelf: &Path, ts_ms: u64) -> Result<(String, PathBuf), Stop> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true).mode(0o700);
+    b.create(shelf).map_err(|_| err3("the quarantine shelf could not be made"))?;
+    for seq in 0..MAX_BATCH_SEQ {
+        let name = format!("r-{}-{}-{}", ts_ms, std::process::id(), seq);
+        let dir = shelf.join(&name);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok((name, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(err3("a quarantine batch could not be created")),
+        }
+    }
+    Err(err3("a quarantine batch could not be created"))
+}
+
+/// One `quarantined` event through the library record writer, written AFTER the move it
+/// describes. A failure here is a stop (exit 3) with the item on the shelf and journalled.
+fn write_quarantined(a: &ReapArgs, from: &str, to: &str) -> Result<(), Stop> {
+    let rec = Record::build(
+        Kind::Quarantined,
+        a.ts_ms,
+        &[
+            ("ticket", Field::Str(a.ticket.clone())),
+            ("repo", Field::Str(a.repo.clone())),
+            ("from", Field::Str(from.to_string())),
+            ("to", Field::Str(to.to_string())),
+            ("reason", Field::Str(REASON.to_string())),
+        ],
+    )
+    .map_err(|_| err3("the quarantined event could not be built; the item is on the shelf and journalled"))?;
+    let root = a.log.parent().unwrap_or(Path::new("."));
+    events::append_record(root, &a.log, &rec)
+        .map_err(|_| err3("the quarantined event could not be written; the item is on the shelf and journalled"))
+}
