@@ -1226,7 +1226,7 @@ pub enum Cut {
     WholeRecord,
 }
 
-/// Why a cut step cut nothing.
+/// Why a cut step failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CutError {
     /// The ticket id is not a plain token.
@@ -1239,8 +1239,10 @@ pub enum CutError {
     Taken,
     /// `@recover` or `@recover/<ticket>` is a link or not a folder, or could not be made or opened.
     Park(String),
-    /// The copy step failed, the copy read back different from the tail, or the file changed length under the lock.
+    /// A failure on the target file or the tail copy; the string holds the cause.
     Copy(String),
+    /// The tail was cut, then the file sync failed.
+    SyncAfterCut(String),
 }
 
 impl fmt::Display for CutError {
@@ -1250,6 +1252,7 @@ impl fmt::Display for CutError {
             CutError::Busy => write!(f, "a writer holds the lock"),
             CutError::FragmentOnly => write!(f, "the manifest holds nothing but a fragment"),
             CutError::Taken => write!(f, "a park file of that name is there and is not overwritten"),
+            CutError::SyncAfterCut(m) => write!(f, "was cut, but its sync failed ({m})"),
         }
     }
 }
@@ -1337,6 +1340,10 @@ pub(crate) fn open_for_cut(path: &Path, what: &str) -> Result<File, CutError> {
     if !seen.is_file() {
         return Err(bad("is not a regular file"));
     }
+    #[cfg(test)]
+    if let Some(hook) = CUT_SEAM.with(|s| s.borrow_mut().before_open.take()) {
+        hook(path);
+    }
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1362,6 +1369,10 @@ pub(crate) fn lock_for_cut(f: &File, wait_ms: u64) -> Result<(), CutError> {
                 return Ok(());
             }
             Err(std::fs::TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                if let Some(hook) = CUT_SEAM.with(|s| s.borrow_mut().on_lock_wait.take()) {
+                    hook();
+                }
                 if std::time::Instant::now() >= deadline {
                     return Err(CutError::Busy);
                 }
@@ -1447,12 +1458,31 @@ pub(crate) fn cut_lock_takes() -> usize {
 type BeforeCut = Box<dyn FnOnce(&Path) + Send>;
 
 #[cfg(test)]
+type LockWait = Box<dyn FnOnce() + Send>;
+
+/// Arm the one-shot hook `lock_for_cut` runs on `WouldBlock` (for tests in this module and `manifest.rs`).
+#[cfg(test)]
+pub(crate) fn set_on_lock_wait(f: LockWait) {
+    CUT_SEAM.with(|s| s.borrow_mut().on_lock_wait = Some(f));
+}
+
+/// Whether the `lock_for_cut` wait hook is still armed (not yet run).
+#[cfg(test)]
+pub(crate) fn on_lock_wait_pending() -> bool {
+    CUT_SEAM.with(|s| s.borrow().on_lock_wait.is_some())
+}
+
+#[cfg(test)]
 #[derive(Default)]
 struct CutSeamState {
     /// Make the read-back of the park file differ from the tail.
     wrong_readback: bool,
     /// Run under the lock, between the compare and the cut.
     before_cut: Option<BeforeCut>,
+    /// Run in `open_for_cut` between the no-follow stat and the open.
+    before_open: Option<BeforeCut>,
+    /// Run in `lock_for_cut` on `WouldBlock`.
+    on_lock_wait: Option<LockWait>,
 }
 
 /// The test build's hooks; see `CUT_SEAM`.
@@ -1521,7 +1551,7 @@ fn cut_log_tail_wait(root: &Path, log: &Path, park: &mut TailPark, ts_ms: u64, w
         return Err(CutError::Copy("the log changed length under the lock".to_string()));
     }
     f.set_len((bytes.len() - t.bytes) as u64).map_err(|e| io("could not be cut", e))?;
-    sync(&f).map_err(|e| io("cut, but its sync failed", e))?;
+    sync(&f).map_err(|e| CutError::SyncAfterCut(e.kind().to_string()))?;
     Ok(Cut::Cut)
 }
 
@@ -1840,9 +1870,9 @@ mod tests {
         assert_eq!(fs::read(t.log()).unwrap(), planted, "the log is not shortened");
     }
 
-    /// (b) The lock taken for the read is held to the cut: a second handle opened between the compare and the
-    /// cut gets would-block, and the step took the lock once (a step that lets it go and takes it again in
-    /// that gap counts two).
+    /// (b) The lock is held to the cut: a second handle opened between the compare and the cut gets
+    /// would-block, and the step took the lock once (a step that lets it go and takes it again in that
+    /// gap counts two).
     #[test]
     fn cut_holds_lock_to_the_cut() {
         let t = Tmp::new();
@@ -1859,6 +1889,59 @@ mod tests {
         assert!(CUT_SEAM.with(|s| s.borrow().before_cut.is_none()), "the hook ran");
         assert_eq!(cut_lock_takes(), takes + 1, "the step took the lock once");
         assert_eq!(r.unwrap(), Cut::Cut);
+    }
+
+    /// The log is read under the writer lock: while another handle holds the lock with an in-flight
+    /// half line, `cut_log_tail` waits on the lock and reads after the writer finishes the line and
+    /// drops the lock, seeing a clean log. Moving the read ahead of `lock_for_cut` reads the half line
+    /// and fails.
+    #[test]
+    fn cut_reads_under_the_writer_lock() {
+        let t = Tmp::new();
+        let ahead = three(&t);
+        let full = ev(Kind::Escalation, 9).encode().unwrap();
+        let (head, rest) = full.as_bytes().split_at(full.len() / 2);
+        let mut holder = OpenOptions::new().append(true).open(t.log()).unwrap();
+        holder.lock().unwrap();
+        holder.write_all(head).unwrap();
+        let rest_owned = rest.to_vec();
+        set_on_lock_wait(Box::new(move || {
+            holder.write_all(&rest_owned).unwrap();
+            drop(holder);
+        }));
+        let mut p = park(&t);
+        let r = cut_log_tail(&t.0, &t.log(), &mut p, 1000);
+        assert!(!on_lock_wait_pending(), "the lock-wait hook ran");
+        assert_eq!(r.unwrap(), Cut::Clean);
+        let want = [ahead.as_slice(), full.as_bytes()].concat();
+        assert_eq!(fs::read(t.log()).unwrap(), want, "the completed line stayed intact");
+        assert!(!t.0.join("q").join("@recover").exists(), "no park folder was made");
+    }
+
+    /// `open_for_cut` checks the opened handle's dev and ino against its no-follow stat: swapping
+    /// another regular file in between the stat and the open is refused and cuts nothing.
+    #[test]
+    fn open_for_cut_refuses_a_swapped_file() {
+        let t = Tmp::new();
+        let ahead = torn(&t);
+        let other = t.0.join("other.jsonl");
+        let swapped = [ahead.as_slice(), RAW].concat();
+        fs::write(&other, &swapped).unwrap();
+        let other_clone = other.clone();
+        CUT_SEAM.with(|s| {
+            s.borrow_mut().before_open = Some(Box::new(move |path: &Path| {
+                fs::rename(&other_clone, path).unwrap();
+            }));
+        });
+        let mut p = park(&t);
+        let e = cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap_err();
+        assert!(CUT_SEAM.with(|s| s.borrow().before_open.is_none()), "the swap hook ran");
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("changed between the check and the open")), "{e}");
+        assert_eq!(fs::read(t.log()).unwrap(), swapped, "the swapped-in file was not cut");
+        assert!(!t.0.join("q").join("@recover").exists(), "no park folder was made");
+        // Twin: with no swap, the same file cuts cleanly.
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::Cut);
+        assert_eq!(fs::read(t.log()).unwrap(), ahead);
     }
 
     /// (c) A clean log and a log whose tail decodes as a whole record: no park file, the bytes unchanged.

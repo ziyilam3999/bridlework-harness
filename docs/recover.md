@@ -4,12 +4,12 @@
 
 Without `--apply` the verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The locks it takes are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held while reading. With `--apply` it writes (the section `--apply` below).
 
-A corrupt file is reported (`state=unknown`, exit 2) and left as it is, with or without `--apply`. A torn tail is reported; `--apply` cuts it when it does not decode as a whole line of its file. The orphan reaper (not built) is to call the state rule.
+A corrupt file is reported (`state=unknown`, exit 2) and left as it is, with or without `--apply`. A torn tail is reported; `--apply` is the repair step (below). The orphan reaper (not built) is to call the state rule.
 
 ## Usage
 
 ```
-harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> --apply [--ts-ms <n>]]
+harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]
 ```
 
 ## Options
@@ -121,7 +121,7 @@ A second run right after a cut reads both files clean and adds no park file. A p
 | code | meaning |
 | --- | --- |
 | 0 | the state is `active`, `held`, `parked` or `inactive` |
-| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr (led by the verb's usage line when the ticket is missing or given twice, or an option is unknown, repeated or has no value; with `--apply` a bad `--quarantine-dir` is one too); the state is `unknown` because the manifest or the log is corrupt (the line is printed); or, with `--apply`, a cut step that failed (nothing on stdout, the stderr line starts `recover: manifest not cut:` or `recover: log not cut:`, and a manifest that holds nothing but a fragment has its own line) |
+| 2 | a refusal: nothing on stdout and one `harness: error: ` line on stderr (led by the verb's usage line when the ticket is missing or given twice, or an option is unknown, repeated or has no value; with `--apply` a bad `--quarantine-dir` is one too); the state is `unknown` because the manifest or the log is corrupt (the line is printed); or, with `--apply`, a cut step that failed (nothing on stdout, one `recover:` stderr line) |
 | 3 | the state is `unknown` because a file is torn or an entry could not be classified (the line is printed and the stderr line names the torn tail or the entry count); with `--apply`, a whole-record tail (the line is printed, the stderr line is the fixed one above) or a writer holding the lock past 10 seconds (nothing on stdout) |
 
 ## Refused with no stdout line

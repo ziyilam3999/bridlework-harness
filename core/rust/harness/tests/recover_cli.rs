@@ -846,8 +846,11 @@ fn recover_quarantine_dir_without_apply_writes_nothing() {
     let o = run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(&q)]);
     assert_eq!(code(&o), 3, "{}", err(&o));
     assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
-    // `--ts-ms` alone cuts nothing too.
+    // `--ts-ms` without `--apply` (with or without `--quarantine-dir`) cuts nothing too.
     let o = run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(&q), "--ts-ms", "1000"]);
+    assert_eq!(code(&o), 3, "{}", err(&o));
+    assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
+    let o = run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--ts-ms", "1000"]);
     assert_eq!(code(&o), 3, "{}", err(&o));
     assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
 }
@@ -1279,7 +1282,7 @@ fn recover_usage_names_the_options() {
     assert_eq!(code(&o), 2);
     assert_eq!(out(&o), "");
     let e = err(&o);
-    assert!(e.starts_with("usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> --apply [--ts-ms <n>]]\n"), "{e}");
+    assert!(e.starts_with("usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]\n"), "{e}");
     assert_eq!(e.trim_end().lines().count(), 2, "{e}");
     assert!(e.trim_end().lines().last().unwrap() == "harness: error: a ticket is required", "{e}");
     // A second word after the ticket is a second ticket, not a sub-command; missing --manifest-dir and --lanes-dir are named.

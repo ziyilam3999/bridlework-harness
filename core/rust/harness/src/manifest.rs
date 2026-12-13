@@ -1987,9 +1987,9 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// (b) The lock taken for the read is held to the cut: a second handle opened between the compare and the
-    /// cut gets would-block, and the step took the lock once (a step that lets it go and takes it again in
-    /// that gap counts two).
+    /// (b) The lock is held to the cut: a second handle opened between the compare and the cut gets
+    /// would-block, and the step took the lock once (a step that lets it go and takes it again in that
+    /// gap counts two).
     #[test]
     fn cut_holds_lock_to_the_cut() {
         let (base, dir, mut park) = cut_base("cut-lock");
@@ -2004,6 +2004,36 @@ mod tests {
         assert!(SEAM.with(|s| s.borrow().before_cut.is_none()), "the hook ran");
         assert_eq!(crate::events::cut_lock_takes(), takes + 1, "the step took the lock once");
         assert_eq!(r.unwrap(), Cut::Cut);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The manifest is read under the writer lock: while another handle holds the lock with an in-flight
+    /// half line, `cut_manifest_tail` waits on the lock and reads after the writer finishes the line and
+    /// drops the lock, seeing a clean manifest. Moving the read ahead of `lock_for_cut` reads the half
+    /// line and fails.
+    #[test]
+    fn cut_reads_under_the_writer_lock() {
+        let (base, dir) = fault_base("cut-read-lock");
+        fs::create_dir_all(base.join("q")).unwrap();
+        let file = manifest_file(&dir, "t-1");
+        let ahead = fs::read(&file).unwrap();
+        let full = Line::AddPort { ticket: "t-1".to_string(), id: "n".to_string(), port: 8080, ts_ms: 5 }.encode().unwrap();
+        let (head, rest) = full.as_bytes().split_at(full.len() / 2);
+        let mut holder = OpenOptions::new().append(true).open(&file).unwrap();
+        holder.lock().unwrap();
+        holder.write_all(head).unwrap();
+        let rest_owned = rest.to_vec();
+        crate::events::set_on_lock_wait(Box::new(move || {
+            holder.write_all(&rest_owned).unwrap();
+            drop(holder);
+        }));
+        let mut park = TailPark::new(base.join("q"), "t-1");
+        let r = cut_manifest_tail(&dir, "t-1", &mut park, 1000);
+        assert!(!crate::events::on_lock_wait_pending(), "the lock-wait hook ran");
+        assert_eq!(r.unwrap(), Cut::Clean);
+        let want = [ahead.as_slice(), full.as_bytes()].concat();
+        assert_eq!(fs::read(&file).unwrap(), want, "the completed line stayed intact");
+        assert!(!base.join("q").join("@recover").exists(), "no park folder was made");
         let _ = fs::remove_dir_all(&base);
     }
 

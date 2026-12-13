@@ -11,10 +11,9 @@
 //! held on handles opened for reading and released when the read ends. A torn tail is reported here. A
 //! corrupt file is reported (`state=unknown`, exit 2) with or without `--apply`, and is not repaired.
 //!
-//! With `--apply` a torn tail that does not decode as a whole line of its file is repaired: read under the
-//! writer lock, copied to `<quarantine-dir>/@recover/<ticket>/`, read back and compared, then cut, the
-//! manifest tail then the log tail (`recover_apply_at`; the two cuts are `manifest::cut_manifest_tail` and
-//! `events::cut_log_tail`).
+//! With `--apply` (`recover_apply_at`), a raw torn tail may be cut (`manifest::cut_manifest_tail`, then
+//! `events::cut_log_tail`): read under the writer lock, copied to `<quarantine-dir>/@recover/<ticket>/`,
+//! read back and compared, then cut (see `docs/recover.md`).
 //!
 //! The state rule, in order: a corrupt manifest or log gives `unknown` and exit 2; a torn manifest or log
 //! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run or failed
@@ -34,7 +33,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> --apply [--ts-ms <n>]]";
+pub const USAGE: &str = "usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]";
 
 /// The absolute-path kill helper the supervisor's probes use (never through PATH).
 const KILL_HELPER: &str = "/bin/kill";
@@ -444,12 +443,10 @@ type CutStep<'a> = (&'a str, bool, &'a dyn Fn(&mut events::TailPark) -> Result<C
 ///    a cut.
 /// 4. The state is read again and answers.
 ///
-/// A cut step that stops the run answers no stdout line. A writer holding the lock past the wait is code 3
-/// (`recover: the manifest is busy; nothing cut`, `recover: the log is busy; nothing cut`). A failed step is
-/// code 2 (`recover: manifest not cut: <why>`, `recover: log not cut: <why>`), and so is a manifest that
-/// holds nothing but a fragment (`recover: the manifest holds nothing but a fragment; not cut`). When the
+/// `CutError::Busy` is code 3 with no stdout line (`recover: the manifest is busy; nothing cut`,
+/// `recover: the log is busy; nothing cut`). Other `CutError`s are code 2 with no stdout line. When the
 /// log step fails the manifest stays cut with its park file. A file that reads corrupt under the lock
-/// answers the state read again (code 2, its line and stderr line).
+/// answers the state read again.
 pub fn recover_apply_at(
     ticket: &str,
     manifest_dir: &Path,
@@ -464,7 +461,7 @@ pub fn recover_apply_at(
     let (seen, mshape, lshape) = read_state(ticket, manifest_dir, lanes_dir, config, log, helper)?;
     let again = || read_state(ticket, manifest_dir, lanes_dir, config, log, helper).map(|(v, _, _)| Applied::from(v));
     if seen.code == 2 {
-        return again();
+        return Ok(Applied::from(seen));
     }
     let (whole, raw) = (Shape::Torn { parsable: true }, Shape::Torn { parsable: false });
     if mshape == whole || lshape == whole {
@@ -483,7 +480,10 @@ pub fn recover_apply_at(
         match next_of(what, cut(&mut park)) {
             Next::GoOn => {}
             Next::Again => return again(),
-            Next::WholeRecord => return Ok(Applied { line: Some(seen.line), code: 3, reason: WHOLE_RECORD.to_string() }),
+            Next::WholeRecord => {
+                let fresh = read_state(ticket, manifest_dir, lanes_dir, config, log, helper)?.0;
+                return Ok(Applied { line: Some(fresh.line), code: 3, reason: WHOLE_RECORD.to_string() });
+            }
             Next::Stop(code, reason) => return Ok(Applied { line: None, code, reason }),
         }
     }
@@ -497,7 +497,7 @@ enum Next {
     GoOn,
     /// The file reads corrupt under the lock: the state is read again and answers.
     Again,
-    /// The tail decodes as a whole line of its file under the lock: the line seen, code 3, `WHOLE_RECORD`.
+    /// The tail decodes as a whole line of its file under the lock: the state read again, code 3, `WHOLE_RECORD`.
     WholeRecord,
     /// The run stops with no stdout line.
     Stop(i32, String),
@@ -505,8 +505,7 @@ enum Next {
 
 /// The step after one cut step of `--apply` (`what` is `manifest` or `log`): a cut or a clean file goes on;
 /// a file corrupt under the lock answers the state read again; a whole-record tail is code 3; busy is code 3;
-/// a failed copy, a taken park file, a bad park folder, a file that changed length, and a manifest that holds
-/// nothing but a fragment are code 2.
+/// other `CutError`s are code 2.
 fn next_of(what: &str, r: Result<Cut, CutError>) -> Next {
     match r {
         Ok(Cut::Cut) | Ok(Cut::Clean) => Next::GoOn,
@@ -514,6 +513,7 @@ fn next_of(what: &str, r: Result<Cut, CutError>) -> Next {
         Ok(Cut::WholeRecord) => Next::WholeRecord,
         Err(CutError::Busy) => Next::Stop(3, format!("recover: the {what} is busy; nothing cut")),
         Err(CutError::FragmentOnly) => Next::Stop(2, format!("recover: the {what} holds nothing but a fragment; not cut")),
+        Err(CutError::SyncAfterCut(m)) => Next::Stop(2, format!("recover: the {what} was cut, but its sync failed ({m})")),
         Err(e) => Next::Stop(2, format!("recover: {what} not cut: {e}")),
     }
 }
@@ -589,7 +589,7 @@ fn ts_ms(m: &std::collections::HashMap<String, String>) -> Result<u64, String> {
 }
 
 /// `harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>
-/// [--quarantine-dir <absolute-dir> --apply [--ts-ms <n>]]`.
+/// [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]`.
 /// Exit 0 for `active`, `held`, `parked` and `inactive`. Writes nothing without `--apply`.
 pub fn recover_cmd(a: &[String]) -> i32 {
     let fail = |m: &str| {
@@ -745,6 +745,7 @@ mod tests {
             (Ok(Cut::WholeRecord), Next::WholeRecord),
             (Err(CutError::Busy), stop(3, "recover: the log is busy; nothing cut")),
             (Err(CutError::Taken), stop(2, "recover: log not cut: a park file of that name is there and is not overwritten")),
+            (Err(CutError::SyncAfterCut("other".to_string())), stop(2, "recover: the log was cut, but its sync failed (other)")),
             (copy("the log changed length under the lock"), stop(2, "recover: log not cut: the log changed length under the lock")),
         ] {
             assert_eq!(next_of("log", r.clone()), want, "{r:?}");
