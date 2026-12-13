@@ -2,9 +2,10 @@
 //! `put` moves one item onto the shelf with a label written first; it removes nothing.
 //! `reap` (child module `reap.rs`) reads the manifest the other way round: for a crashed ticket whose state is
 //! `inactive` it carries what the manifest DOES list (a listed work tree stays for a later ticket) and crosses the
-//! entries off; a path the manifest does not name is not looked at. Reap reads its own `r-` journals back at the
-//! start of a run, with its own reason rule; the sweep's reconcile reads `b-` names alone, so the two readers stay
-//! apart (both take a line's shape from `parse_intent_shape`).
+//! entries off; a path the manifest does not name is not looked at. Reap reads its own `r-` journals back in step
+//! (5), after the state check, the manifest and the fences, ahead of the chains, with its own reason rule; the
+//! sweep's reconcile reads `b-` names alone, so the two readers stay apart (both take a line's shape from
+//! `parse_intent_shape`).
 //! The sweep NEVER deletes: anything left in the ticket's roots that the manifest does not own is carried, whole and
 //! untouched, to the quarantine shelf — `<quarantine-dir>/<ticket>/<batch>/<item>`, generated token names only, an
 //! original name is never reused as a quarantine name — with one journal line written BEFORE each move (the crash

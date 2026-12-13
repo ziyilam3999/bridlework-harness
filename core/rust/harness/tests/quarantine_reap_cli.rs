@@ -1507,7 +1507,7 @@ fn reap_journal_reader_refusals() {
         assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "nothing moved, nothing written");
         no_folder(&f.d, &o);
     }
-    // (c) a source that does not sit inside the workspace root: a parent segment, a leading slash, an empty one
+    // (c) a source that does not sit inside the workspace root: a parent segment, a leading slash, a dot segment
     for (what, rel) in [("a parent segment", b"../W/t1/tmp".as_slice()), ("a leading slash", b"/t1/tmp".as_slice()), ("a dot segment", b"./t1/tmp".as_slice())] {
         let f = Fix::new(false);
         plant(&f, T1, "r-1-1-0", intent_line("i-1", rel, "orphan").as_bytes(), Some(b"on the shelf"));
@@ -1626,5 +1626,18 @@ fn reap_journal_reader_refusals() {
         let mut froms = fields(&f.quarantined(), "from");
         froms.sort();
         assert_eq!(froms, vec!["t1/gone".to_string(), "t1/tmp".to_string()], "the event of the settled item and the event of `tmp`");
+    }
+    // (j) a source whose parent is a regular file (stat error other than not-found): exit 3, nothing moved, no event
+    {
+        let f = Fix::new(false);
+        fs::write(f.root().join("blocker"), b"not a folder").unwrap();
+        plant(&f, T1, "r-1-1-0", intent_line("i-1", b"t1/blocker/leaf", "orphan").as_bytes(), Some(b"on the shelf"));
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        let text = refused(&o, 3, "a source under a file");
+        assert!(text.contains("a path a journal names cannot be examined; nothing was moved"), "the refusal names the stat error: {text}");
+        assert!(f.quarantined().is_empty(), "no `quarantined` event");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "nothing moved, nothing written");
+        no_folder(&f.d, &o);
     }
 }

@@ -34,9 +34,9 @@
 //! then one remove line per entry.
 //!
 //! Known limits. The state is read again ahead of a move and ahead of a cross-off remove line, so a claim that
-//! lands between a re-check and its act is not seen; a claim lost in a crash reads `lane=none`. Two reaps of one
-//! ticket at the same time take no lock: the rename of a path that the other run already moved fails, so that run
-//! stops with exit 3 and nothing is lost (a lock is B2's or a later ticket's call). A run that stops between an
+//! lands between a re-check and its act is not seen; a claim lost in a crash reads `lane=none`. Overlapping reaps of
+//! one ticket take no lock: nothing is lost on disk, but an item in flight can get two `quarantined` events and the
+//! other run may stop with exit 3 (a lock is a later ticket's call). A run that stops between an
 //! intent line and its event is finished by the next run's journal read: an item on the shelf with no event gets
 //! its event and then its remove line from the absent rule; an intent with no item moves in a fresh batch, or is
 //! crossed with no event when its path is gone too (an item taken off the shelf by hand reads the same, and its
