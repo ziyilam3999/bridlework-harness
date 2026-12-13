@@ -34,8 +34,9 @@
 //! no link follow; a link or a non-folder in a chain is exit 3 and no batch is made, and so is a non-folder at a
 //! listed work tree path. (7) One `r-` batch, minted when at least one item is to move; the sweep's reconcile
 //! skips the `r-` name (it reads `b-` names alone). (8) Per item, deepest listed path ahead, ties in byte order
-//! of the path: the state again, the chain again, the journal intent, the item-name check, the rename relative to
-//! the verified parent handle (a work tree: ONE `git worktree move` call to the item's name), the `quarantined`
+//! of the path: the state again, the chain again, for a work tree its path again (a no-follow stat matched
+//! against the (dev, ino) the plan step recorded), the journal intent, the item-name check, the rename relative
+//! to the verified parent handle (a work tree: ONE `git worktree move` call to the item's name), the `quarantined`
 //! event with reason `orphan`, the remove line. (9) The cross-offs: the state again, then one remove line per
 //! entry.
 //!
@@ -54,12 +55,12 @@
 //! the exception: git takes its path; a non-folder at that path is refused ahead of the batch, p2c-reap-b2c). A
 //! tree that git refuses to move (locked, a plain folder with no `.git`, a main work tree, a tree holding submodules)
 //! stops reap with exit 3 and the tree in place: the items ahead of it stay moved and its intent line has no item.
-//! A same-user swap of the tree path after the plan step is
-//! followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
-//! makes git move the tree INTO it. An unlisted linked tree nested inside the tree moves with it, and its git
-//! record goes stale. A crash inside `git worktree move`, after its rename and ahead of git rewriting its own
-//! record, leaves the shelved tree with a stale git record; a hand `git worktree repair` fixes it and is outside
-//! reap.
+//! A same-user swap of the tree path between the re-check of step (8) and the git call is followed by git; one
+//! that lands ahead of that re-check is exit 3 with no intent line for the tree. A folder made at the item name
+//! after the item-name check makes git move the tree INTO it. An unlisted linked tree nested inside the tree
+//! moves with it, and its git record goes stale. A crash inside `git worktree move`, after its rename and ahead
+//! of git rewriting its own record, leaves the shelved tree with a stale git record; a hand `git worktree
+//! repair` fixes it and is outside reap.
 
 use super::{
     append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, parse_intent_shape, quarantined_tos,
@@ -136,6 +137,9 @@ struct Item {
     absent: bool,
     /// A listed `worktree` entry: moved by `git worktree move`, not by a rename.
     tree: bool,
+    /// The (dev, ino) of a listed work tree's folder, read by the plan step's stat; `None` for the other items
+    /// and for an absent entry.
+    ident: Option<(u64, u64)>,
 }
 
 /// Parse the argument list that follows `reap` (no filesystem access). The sweep's `--role` and `--model` are
@@ -358,6 +362,7 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
         let Some(parent) = verified_parent(&it.chain) else {
             return Err(err3("a listed path's parent chain changed mid-run; nothing was moved for it, items moved ahead of it stay moved"));
         };
+        tree_same(&it.path, it.tree, it.ident)?;
         let batch = batch.as_ref().expect("a batch is minted when an item is to move");
         append_intent(&batch_path, &item, &it.rel, REASON)?;
         at(Point::Intent(n))?;
@@ -413,6 +418,20 @@ fn still_inactive(state_now: &dyn Fn() -> Result<recover::Verdict, String>) -> R
         Ok(v) if v.state == State::Inactive => Ok(()),
         Ok(v) => Err(Stop(3, format!("harness: error: reap state changed to {}; stopped", v.state.as_str()))),
         Err(_) => Err(Stop(3, "harness: error: reap state cannot be read again; stopped".to_string())),
+    }
+}
+
+/// The re-check of a listed work tree's path ahead of its intent line: the plan step's no-follow stat again, the
+/// (dev, ino) matched. A link, a non-folder, NotFound, another stat error or another folder is exit 3: git
+/// follows a link, and it takes the path as spelled while the other items move through the parent handle. The
+/// stat and the git call are two calls, so a swap between them is followed (the head comment names it).
+fn tree_same(path: &Path, tree: bool, ident: Option<(u64, u64)>) -> Result<(), Stop> {
+    if !tree {
+        return Ok(());
+    }
+    match (ident, fs::symlink_metadata(path)) {
+        (Some((dev, ino)), Ok(m)) if m.is_dir() && m.dev() == dev && m.ino() == ino => Ok(()),
+        _ => Err(err3("the path of a listed work tree changed mid-run (a link, a non-folder, gone or another folder); nothing was moved for it, items moved ahead of it stay moved")),
     }
 }
 
@@ -578,7 +597,7 @@ fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf], own: Option
 /// opened and matched. NotFound is absent (the entry is crossed off); another stat error is exit 3. A listed work
 /// tree (`tree`) whose path is no folder is exit 3 at that stat, ahead of the batch: git follows a link at the tree
 /// path, and a tree it cannot move fails after the items ahead of it moved, so a non-folder there is stopped ahead
-/// of the git call.
+/// of the git call. For a tree the stat's (dev, ino) is recorded on the item, for the re-check of step (8).
 fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<Item, Stop> {
     let not_folder = || err3("a parent of a listed path is not a real folder (a link or a non-folder); nothing was moved");
     let gone = |chain: Vec<(PathBuf, u64, u64)>| Item {
@@ -589,6 +608,7 @@ fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<
         chain,
         absent: true,
         tree: false,
+        ident: None,
     };
     let mut chain: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut cur = root.path.clone();
@@ -614,17 +634,19 @@ fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<
         }
         chain.push((cur.clone(), m.dev(), m.ino()));
     }
-    let absent = match fs::symlink_metadata(path) {
-        Ok(m) if tree && !m.is_dir() => {
-            return Err(err3("the path of a listed work tree is not a folder (a link, a file or another non-folder); nothing was moved"));
+    let (absent, ident) = match fs::symlink_metadata(path) {
+        Ok(m) => {
+            if tree && !m.is_dir() {
+                return Err(err3("the path of a listed work tree is not a folder (a link, a file or another non-folder); nothing was moved"));
+            }
+            (false, tree.then(|| (m.dev(), m.ino())))
         }
-        Ok(_) => false,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
         Err(_) => return Err(err3("a listed path cannot be examined; nothing was moved")),
     };
     let name = path.file_name().expect("the fence refused a root as an entry").to_os_string();
     let rel = path.strip_prefix(ws).expect("the fence placed the path inside the workspace root").as_os_str().as_encoded_bytes().to_vec();
-    Ok(Item { id: id.to_string(), path: path.to_path_buf(), rel, name, chain, absent, tree })
+    Ok(Item { id: id.to_string(), path: path.to_path_buf(), rel, name, chain, absent, tree, ident })
 }
 
 /// Mint one fresh batch directory `<shelf>/r-<ts_ms>-<pid>-<seq>` with an EXCLUSIVE create (exists → next seq,

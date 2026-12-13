@@ -1712,6 +1712,9 @@ fn reap_journal_reader_refusals() {
 /// runs no command named by the repo's config (row (3)). Row (4): a regular file and a fifo at the tree path are
 /// refused the same way, at the plan step. The fixture lists `tmp` (item i-1) and the work tree (item i-2),
 /// holds `scratch.txt` in `tmp`, and has the lane claimed and released; one fixture per row.
+/// Rows (5) to (7) (p2c-reap-b2d): the tree path is swapped at the step seam after `tmp` moved (the tree moved
+/// by git to the outside folder, then a link, a plain folder or nothing made at the tree path); the re-check ahead
+/// of the tree's intent line stops the run with exit 3: reap's git call does not run.
 #[test]
 fn reap_tree_path_fence() {
     let fixture = || {
@@ -1809,6 +1812,67 @@ fn reap_tree_path_fence() {
             "{what}: the worktree and tmp entries are still listed"
         );
         assert!(f.quarantined().is_empty(), "{what}: no `quarantined` event");
+    }
+    // (5) to (7) (p2c-reap-b2d): at the step seam of the tree (item i-2, after `tmp` moved) the tree is moved by git
+    // to `<O>/tree`, then a link to it (5), a plain folder (6) or nothing (7) sits at the tree path. The re-check
+    // ahead of the intent line stops the run: `tmp` stays on the shelf with its event and its remove line.
+    for (row, swap) in [(5usize, "a link to the moved tree"), (6, "a plain folder"), (7, "nothing")] {
+        let f = fixture();
+        let what = format!("row ({row}), {swap}");
+        let moved = f.outside.join("tree");
+        let tree = f.tree();
+        let repo = f.repo.clone();
+        let base = f.d.clone();
+        let outside = f.outside.clone();
+        let ran = std::rc::Rc::new(Cell::new(false));
+        let shot = std::rc::Rc::new(std::cell::RefCell::new((Vec::new(), String::new())));
+        let (what_step, tree_step, moved_step, ran_step, shot_step) =
+            (what.clone(), tree.clone(), moved.clone(), ran.clone(), shot.clone());
+        let step = move |p: Point| {
+            if p != Point::Item(1) {
+                return;
+            }
+            assert!(!ran_step.replace(true), "{what_step}: the step ran twice");
+            git(&repo, &["worktree", "move", &s(&tree_step), &s(&moved_step)]);
+            assert!(!tree_step.exists(), "{what_step}: the tree path is free");
+            if row == 5 {
+                symlink(&moved_step, &tree_step).unwrap();
+            } else if row == 6 {
+                fs::create_dir_all(&tree_step).unwrap();
+            }
+            let mut v = Vec::new();
+            if outside.exists() {
+                walk(&outside, &base, &mut v);
+            }
+            *shot_step.borrow_mut() = (v, git(&repo, &["worktree", "list", "--porcelain"]));
+        };
+        match reap::reap_with_step(&f.args(), &dev_of, &step) {
+            Err(Stop(3, line)) => {
+                assert!(line.contains("work tree") && line.contains("changed mid-run"), "{what}: the refusal names the work tree: {line}");
+                assert_eq!(line.trim_end().lines().count(), 1, "{what}: one stderr line: {line}");
+                assert!(!line.contains(&f.d.to_string_lossy().to_string()), "{what}: no folder path on the line: {line}");
+            }
+            other => panic!("{what}: expected exit 3, got {:?}", other.map_err(|st| st.1)),
+        }
+        assert!(ran.get(), "{what}: the step ran");
+        let batches = f.batches(T1);
+        assert_eq!(batches.len(), 1, "{what}: one batch");
+        assert_eq!(names(&batches[0]), vec!["i-1/scratch.txt".to_string(), "journal.jsonl".to_string()], "{what}: `tmp` alone is on the shelf");
+        let journal = fs::read_to_string(batches[0].join("journal.jsonl")).unwrap();
+        let want = intent_line("i-1", b"t1/tmp", "orphan");
+        assert_eq!(journal.lines().collect::<Vec<&str>>(), vec![want.trim_end()], "{what}: one intent line, for `tmp`: {journal}");
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()], "{what}: one event, for `tmp`");
+        assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", tree.display())], "{what}: the worktree entry is listed alone");
+        assert_eq!(f.snapshot(&[&f.outside]), shot.borrow().0, "{what}: the outside folder holds what the step left");
+        assert_eq!(f.worktrees(), shot.borrow().1, "{what}: git worktree list is what the step recorded");
+        match row {
+            5 => {
+                let meta = fs::symlink_metadata(&tree).unwrap();
+                assert!(meta.file_type().is_symlink() && fs::read_link(&tree).unwrap() == moved, "{what}: the link is still at the tree path");
+            }
+            6 => assert!(fs::symlink_metadata(&tree).unwrap().is_dir(), "{what}: the plain folder is still at the tree path"),
+            _ => assert!(matches!(fs::symlink_metadata(&tree).unwrap_err().kind(), std::io::ErrorKind::NotFound), "{what}: nothing is at the tree path"),
+        }
     }
 }
 

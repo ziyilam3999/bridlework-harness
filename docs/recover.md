@@ -4,7 +4,7 @@
 
 Without `--apply` the verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The locks it takes are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held while reading. With `--apply` it writes (the section `--apply` below).
 
-A corrupt file is reported (`state=unknown`, exit 2) and left as it is, with or without `--apply`. A torn tail is reported; `--apply` is the repair step (below). The orphan reaper (not built) is to call the state rule.
+A corrupt file is reported (`state=unknown`, exit 2) and left as it is, with or without `--apply`. A torn tail is reported; `--apply` is the repair step (below). `harness quarantine reap` (`docs/quarantine.md`) calls the state rule.
 
 ## Usage
 
@@ -140,11 +140,11 @@ Each of these is exit 2 before a line is printed:
 
 `recover::recover_at(ticket, manifest_dir, lanes_dir, config, log, helper)` in `core/rust/harness/src/recover.rs` is the verb without its command line: it returns the line, the exit code and the stderr line. Its last parameter is the ABSOLUTE path of the kill helper the probes run; the command passes `/bin/kill`. A path where nothing exists makes every live `process` entry of a clean manifest `unknown`, which is how the unknown rule is tested without a flag or an environment variable. `recover::count_pid(helper, pid, recorded)` is the probe of one entry.
 
-`recover_at` takes no `--apply` and writes nothing. `recover::recover_apply_at(ticket, manifest_dir, lanes_dir, config, log, helper, options)` is the `--apply` run (`options` is a `recover::ApplyOptions`: the quarantine dir and the `ts_ms` of the park file names): it returns the stdout line (absent when the run stops with none), the exit code and the stderr line. `manifest::cut_manifest_tail(dir, ticket, park, ts_ms)` and `events::cut_log_tail(root, log, park, ts_ms)` cut one raw torn tail of one file under the writer lock; they take no tail and no length from their caller. `events::TailPark` is the park folder. The orphan reaper is to call `recover_at`.
+`recover_at` takes no `--apply` and writes nothing. `recover::recover_apply_at(ticket, manifest_dir, lanes_dir, config, log, helper, options)` is the `--apply` run (`options` is a `recover::ApplyOptions`: the quarantine dir and the `ts_ms` of the park file names): it returns the stdout line (absent when the run stops with none), the exit code and the stderr line. `manifest::cut_manifest_tail(dir, ticket, park, ts_ms)` and `events::cut_log_tail(root, log, park, ts_ms)` cut one raw torn tail of one file under the writer lock; they take no tail and no length from their caller. `events::TailPark` is the park folder. `harness quarantine reap` calls `recover_at`.
 
 ## What this version does not do
 
-- It does not move a manifest entry or clean anything. The reaper (ticket `p2c-orphan-reaper`, not built) is to call the state rule.
+- It does not move a manifest entry or clean anything. `harness quarantine reap` (`docs/quarantine.md`) does: for a ticket whose state is `inactive` it moves the manifest's entries to the quarantine shelf, calling the state rule ahead of the entry list and again ahead of a move and a remove line.
 - `--apply` cuts a torn tail and does nothing else. A corrupt file, a whole-record tail and a manifest that holds nothing but a fragment are left for the hand fixes above, and no step removes a park file.
 - A pid of 1 can never be a `process` entry: the manifest reader refuses it on a line, so a line planted with it reads as corruption.
 - The start time is exact on Linux; elsewhere it is read from `ps` in whole seconds and compared within 2000 ms, so outside Linux a re-used pid whose start time reads within 2000 ms of the recorded one is not told apart.
