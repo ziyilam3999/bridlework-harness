@@ -57,8 +57,8 @@
 //! step is followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
 //! makes git move the tree INTO it. An unlisted linked tree nested inside the tree moves with it, and its git
 //! record goes stale. A crash inside `git worktree move`, after its rename and ahead of git rewriting its own
-//! record, leaves the shelved tree with a stale record, which `harness scratch clean --quarantine` no longer
-//! keeps as a live linked work tree (a hand `git worktree repair` is outside reap).
+//! record, leaves the shelved tree with a stale git record; a hand `git worktree repair` fixes it and is outside
+//! reap.
 
 use super::{
     append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, parse_intent_shape, quarantined_tos,
@@ -365,10 +365,10 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
         }
         if it.tree {
             // The tree goes to the shelf by git, so git keeps naming it: its branch and its uncommitted files stay.
-            // A refused call leaves the entry listed, with an intent and no item: the next run moves it in a fresh
-            // batch (`settle_journals`).
+            // A refused call leaves the entry listed, with an intent and no item: the next run tries it again in a
+            // fresh batch (`settle_journals`).
             if move_worktree(&it.path, &batch_path, &item).is_none() {
-                return Err(err3("the listed work tree could not be moved by git; nothing further was moved, items moved ahead of it stay moved"));
+                return Err(err3("the listed worktree could not be moved by git; nothing further was moved, items moved ahead of it stay moved"));
             }
         } else {
             rename_verified(&parent, &it.name, batch, &item)

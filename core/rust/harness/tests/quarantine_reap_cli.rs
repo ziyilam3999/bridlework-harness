@@ -1739,7 +1739,7 @@ fn reap_tree_path_fence() {
         assert_eq!(code(&o), 0, "row (3): exit {} with stderr {}", code(&o), err(&o));
         assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
         no_folder(&f.d, &o);
-        // ahead of any later git call: the script did not run
+        // ahead of the later git calls: the script did not run
         assert!(!mark.exists(), "row (3): the fsmonitor script ran");
         assert!(f.list(T1).is_empty(), "row (3): no entry is listed: {:?}", f.list(T1));
         assert!(!f.tree().exists(), "row (3): the tree path left the root");
