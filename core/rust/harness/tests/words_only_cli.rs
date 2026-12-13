@@ -4,7 +4,7 @@
 #![cfg(unix)]
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,10 +30,12 @@ impl Drop for Tmp {
     }
 }
 
+/// No host config is read (the global and the system file), so a scratch repo does not depend on the machine.
 fn gitcmd(dir: &Path, args: &[&str]) -> Command {
     let contact = format!("user.email=t{}scratch", '@');
     let mut c = Command::new("git");
     c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", contact.as_str(), "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]).args(args);
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
         c.env_remove(k);
     }
@@ -812,4 +814,40 @@ fn a_tree_sha_exits_2() {
     let c = rs_case("a\n", "b\n");
     let tree = g(&c.dir, &["rev-parse", &format!("{}^{{tree}}", c.from)]);
     check_exit2(&run_with(&args_of(&c.dir, &tree, &c.to), None, &[]), "harness: error: --from is not a commit of the repo");
+}
+
+// ---- a planted fsmonitor runs nothing ----
+
+/// A marker-making fsmonitor, planted the way a builder can plant it: written into the repo's shared config from
+/// inside one of its linked trees. A linked tree shares that config, so the value reaches every git call the engine
+/// makes in the repo, and git runs the program on a call that reads the index. Returns the marker's path, which
+/// exists once the planted program ran.
+fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
+    let script = home.join("fsmonitor.sh");
+    let marker = home.join("fsmonitor-ran");
+    let linked = home.join("linked");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    g(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    g(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+    // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
+    let _ = Command::new("git").arg("-C").arg(&linked).args(["status", "--porcelain"]).stdin(Stdio::null()).output().unwrap();
+    assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
+    fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// `ticket words-only` over a repo whose shared config names a marker-making fsmonitor: exit code, stdout and
+/// stderr are the ones the same diff gets without the planted config, and the marker is never made (without the
+/// switch-off in the engine's git call, the tree compare runs the planted program).
+#[test]
+fn fsmonitor_planted_words_only_runs_nothing_and_answers_the_same() {
+    let c = rs_case(FN_BODY, "fn f() {\n    // two\n    x();\n}\n");
+    // Twin: the same call with nothing planted.
+    let before = c.run();
+    check_pass(&before, &c.from, &c.to, 1);
+    let marker = plant_fsmonitor(&c.dir, &c.t.0);
+    let after = c.run();
+    assert!(!marker.exists(), "the planted fsmonitor ran during ticket words-only");
+    assert_eq!((code(&after), out(&after), err(&after)), (code(&before), out(&before), err(&before)));
 }

@@ -2,8 +2,10 @@
 //! helpers are local because each integration test file is its own crate (the `workspace_cli.rs` fixtures, reduced).
 //! Every spawned sleeper is killed by a guard on drop, so a failed run leaves nothing behind.
 
+use std::cell::Cell;
 use std::fs;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,10 +32,13 @@ impl Drop for Tmp {
     }
 }
 
+/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity, and
+/// no host config (the global and the system file are not read), so the scratch repo does not depend on the machine.
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     let contact = format!("user.email=t{}scratch", '@');
     c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", contact.as_str()]).args(args);
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         c.env_remove(k);
     }
@@ -95,6 +100,12 @@ struct Fx {
 
 impl Fx {
     fn new(with_nm: bool) -> Fx {
+        Fx::new_before_create(with_nm, None)
+    }
+
+    /// Like `new`, with `before_create` run on the canonical repo folder after the repo is made and before the
+    /// engine makes the workspace.
+    fn new_before_create(with_nm: bool, before_create: Option<&dyn Fn(&Path)>) -> Fx {
         let t = Tmp::new();
         let repo = t.p.join("R");
         fs::create_dir_all(&repo).unwrap();
@@ -116,6 +127,9 @@ impl Fx {
             fs::create_dir_all(d).unwrap();
         }
         let repo = repo.canonicalize().unwrap();
+        if let Some(f) = before_create {
+            f(&repo);
+        }
         let fx = Fx { log: logd.join("events.jsonl"), t, repo, ws, md, ticket: "t1" };
         let base = git(&fx.repo, &["rev-parse", "HEAD"]);
         let tf = fx.t.p.join("t1.json");
@@ -339,4 +353,43 @@ fn teardown_log_entry_left() {
     assert!(lp.is_file(), "a log file was deleted");
     let cl = fx.cleanup_lines();
     assert!(cl.len() == 1 && has_cleanup(&cl[0], "fail", 1), "{:?}", cl);
+}
+
+/// A marker-making fsmonitor, planted the way a builder can plant it: written into the repo's shared config from
+/// inside one of its linked trees. A linked tree shares that config, so the value reaches every git call the engine
+/// makes in the repo, and git runs the program on a call that reads the index. Returns the marker's path, which
+/// exists once the planted program ran.
+fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
+    let script = home.join("fsmonitor.sh");
+    let marker = home.join("fsmonitor-ran");
+    let linked = home.join("linked");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    git(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+    // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
+    let _ = Command::new("git").arg("-C").arg(&linked).args(["status", "--porcelain"]).stdin(Stdio::null()).output().unwrap();
+    assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
+    fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// A workspace made and then torn down by the engine over a repo whose shared config names a marker-making fsmonitor
+/// (planted before the workspace is made): both calls exit 0 and neither leaves the marker (`git worktree add` and
+/// `git worktree remove` read an index and would run the planted program).
+#[test]
+fn fsmonitor_planted_workspace_is_made_and_torn_down_without_running_it() {
+    let planted = Cell::new(None);
+    let fx = Fx::new_before_create(false, Some(&|repo: &Path| planted.set(Some(plant_fsmonitor(repo, repo.parent().unwrap())))));
+    let marker = planted.into_inner().expect("the fsmonitor was planted before the workspace was made");
+    assert!(!marker.exists(), "the planted fsmonitor ran during workspace create");
+    let o = fx.teardown();
+    assert!(!marker.exists(), "the planted fsmonitor ran during teardown: exit {}", code(&o));
+    assert_eq!(code(&o), 0, "teardown: {}", err(&o));
+    assert_eq!(out(&o).trim(), "teardown=pass ticket=t1 manifest_left=0");
+    assert!(fx.list().is_empty(), "manifest not empty: {:?}", fx.list());
+    assert!(!fx.root().join("tree").exists());
+    assert!(!fx.worktrees().contains("/tree"), "tree still listed:\n{}", fx.worktrees());
+    let cl = fx.cleanup_lines();
+    assert!(cl.len() == 1 && has_cleanup(&cl[0], "pass", 0), "{:?}", cl);
 }

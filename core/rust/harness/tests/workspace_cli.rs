@@ -42,11 +42,13 @@ impl Drop for Tmp {
     }
 }
 
-/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity.
+/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity,
+/// and no host config (the global and the system file are not read), so the scratch repo does not depend on the machine.
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     let contact = format!("user.email=t{}scratch", '@');
     c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", contact.as_str()]).args(args);
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         c.env_remove(k);
     }
@@ -868,4 +870,46 @@ fn p1b04_heldout_refusal_and_acceptance_variants() {
     assert!(fs::symlink_metadata(tree3.join("node_modules")).unwrap().file_type().is_symlink(), "no link for the old-base ticket");
     let l = run(&["manifest".into(), "list".into(), "h3".into(), "--dir".into(), m.to_str().unwrap().into()], None);
     assert_eq!(out(&l).lines().count(), 3, "the old-base ticket's manifest:\n{}", out(&l));
+}
+
+// ================================================================ a planted fsmonitor runs nothing
+
+/// A marker-making fsmonitor, planted the way a builder can plant it: written into the repo's shared config from
+/// inside one of its linked trees. A linked tree shares that config, so the value reaches every git call the engine
+/// makes in the repo, and git runs the program on a call that reads the index. Returns the marker's path, which
+/// exists once the planted program ran.
+fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
+    let script = home.join("fsmonitor.sh");
+    let marker = home.join("fsmonitor-ran");
+    let linked = home.join("linked");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    git(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+    // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
+    let _ = Command::new("git").arg("-C").arg(&linked).args(["status", "--porcelain"]).stdin(Stdio::null()).output().unwrap();
+    assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
+    fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// A workspace made over a repo whose shared config names a marker-making fsmonitor: exit 0, and the marker is
+/// never made (`git worktree add` reads an index and would run the planted program).
+#[test]
+fn fsmonitor_planted_workspace_create_runs_nothing() {
+    let t = Tmp::new();
+    let (r_raw, _) = t.both("R");
+    let r = repo(&t, "R", "one");
+    let s = head(&r);
+    ticket(&t, "t1", "r");
+    for d in ["W", "M"] {
+        let (p, _) = t.both(d);
+        fs::create_dir_all(&p).unwrap();
+    }
+    let marker = plant_fsmonitor(&r, &t.raw);
+    let o = run(&create_args(&t, "t1.json", &r_raw, &s, "W", "M"), None);
+    assert!(!marker.exists(), "the planted fsmonitor ran during workspace create: exit {}", code(&o));
+    assert_eq!(code(&o), 0, "create: {}", err(&o));
+    assert_eq!(out(&o), format!("workspace=created ticket=t1 repo_id=r base={s} branch=ws/t1\n"));
+    assert_no_folder("fsmonitor", &o, &t, &r);
 }

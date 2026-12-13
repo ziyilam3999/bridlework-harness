@@ -41,9 +41,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_CHECK_BYTES: usize = 4 * 1024 * 1024;
 
 /// One git call: no hooks, no inherited `GIT_*` name, no stdin.
+/// fsmonitor off: a builder's linked tree shares this repo's config, and git runs the program named there on a call that reads the index.
 fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
+    let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]).args(args);
+    c.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]).arg("-c").arg(fsmonitor).args(args);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             c.env_remove(k);
