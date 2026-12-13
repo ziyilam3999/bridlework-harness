@@ -36,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const USAGE: &str = "usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]";
 
 /// The absolute-path kill helper the supervisor's probes use (never through PATH).
-const KILL_HELPER: &str = "/bin/kill";
+pub const KILL_HELPER: &str = "/bin/kill";
 
 /// The options of `harness recover` that take a value, in the order `USAGE` prints them:
 /// - `--manifest-dir <absolute-dir>`: the folder holding `<ticket>.jsonl`.
@@ -129,6 +129,8 @@ pub struct Verdict {
     pub line: String,
     pub code: i32,
     pub reason: Option<String>,
+    /// The run state, the value the `state=` field of `line` prints.
+    pub state: State,
 }
 
 // ---------------------------------------------------------------- pid liveness
@@ -372,7 +374,7 @@ fn read_state(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &str,
         counts.unknown,
         state.as_str()
     );
-    Ok((Verdict { line, code, reason }, mshape, lshape))
+    Ok((Verdict { line, code, reason, state }, mshape, lshape))
 }
 
 /// Read the state of `ticket` and build its line, writing nothing. `helper` is the ABSOLUTE path of the kill
