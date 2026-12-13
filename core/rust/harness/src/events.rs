@@ -1012,7 +1012,12 @@ thread_local! {
 
 fn sync(f: &File) -> std::io::Result<()> {
     #[cfg(test)]
-    SYNC_CALLS.with(|c| c.set(c.get() + 1));
+    {
+        if CUT_SEAM.with(|s| std::mem::take(&mut s.borrow_mut().fail_sync)) {
+            return Err(std::io::Error::other("sync failed (test seam)"));
+        }
+        SYNC_CALLS.with(|c| c.set(c.get() + 1));
+    }
     f.sync_all()
 }
 
@@ -1483,6 +1488,8 @@ struct CutSeamState {
     before_open: Option<BeforeCut>,
     /// Run in `lock_for_cut` on `WouldBlock`.
     on_lock_wait: Option<LockWait>,
+    /// Make the next `sync` fail.
+    fail_sync: bool,
 }
 
 /// The test build's hooks; see `CUT_SEAM`.
@@ -2034,6 +2041,56 @@ mod tests {
         assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::Corrupt);
         assert_eq!(fs::read(t.log()).unwrap(), bytes, "corruption is reported, not repaired");
         assert!(!t.0.join("q").join("@recover").exists());
+    }
+
+    /// A failed sync after `set_len` answers `CutError::SyncAfterCut` and prints that the log was cut
+    /// and its sync failed.
+    #[test]
+    fn cut_reports_sync_failure_after_cut() {
+        let t = Tmp::new();
+        let ahead = torn(&t);
+        let planted = fs::read(t.log()).unwrap();
+        let mut p = park(&t);
+        CUT_SEAM.with(|s| {
+            s.borrow_mut().before_cut = Some(Box::new(|_| {
+                CUT_SEAM.with(|s| s.borrow_mut().fail_sync = true);
+            }));
+        });
+        let e = cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap_err();
+        assert!(CUT_SEAM.with(|s| s.borrow().before_cut.is_none() && !s.borrow().fail_sync), "the sync fault fired");
+        assert_eq!(e, CutError::SyncAfterCut("other error".to_string()));
+        assert_eq!(fs::read(t.log()).unwrap(), ahead, "the log is cut");
+        assert_eq!(fs::read(t.0.join("q").join("@recover").join("t-1").join("log-1000.frag")).unwrap(), RAW, "the park file holds the tail");
+
+        #[cfg(unix)]
+        {
+            fs::write(t.log(), &planted).unwrap();
+            let root = t.0.join("root");
+            let mdir = t.0.join("man");
+            fs::create_dir_all(&root).unwrap();
+            crate::manifest::apply(&mdir, "t-1", &crate::manifest::Op::Init { roots: &[root] }, 1).unwrap();
+            let cfg = t.0.join("config.yaml");
+            fs::write(&cfg, "repos:\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\nshadow:\n  p1a_cap: 1\n  p4a_cap: 1\n  d2a_cap: 1\n  p7_cap: 1\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\nlanes:\n  count: 2\nfriction:\n  inbox: /placeholder/friction-inbox.jsonl\nfactory:\n  design_tier: T3\n").unwrap();
+            CUT_SEAM.with(|s| {
+                s.borrow_mut().before_cut = Some(Box::new(|_| {
+                    CUT_SEAM.with(|s| s.borrow_mut().fail_sync = true);
+                }));
+            });
+            let got = crate::recover::recover_apply_at(
+                "t-1",
+                &mdir,
+                &t.0.join("lanes"),
+                cfg.to_str().unwrap(),
+                &t.log(),
+                Path::new("/bin/kill"),
+                crate::recover::ApplyOptions { quarantine_dir: &t.0.join("q"), ts_ms: 1001 },
+            )
+            .unwrap();
+            assert_eq!(got.line, None);
+            assert_eq!(got.code, 2);
+            assert_eq!(got.reason, "recover: the log was cut, but its sync failed (other error)");
+            assert_eq!(fs::read(t.log()).unwrap(), ahead, "the log is cut");
+        }
     }
 
     #[test]

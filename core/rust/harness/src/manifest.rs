@@ -1069,19 +1069,24 @@ fn sync_dir(p: &Path) -> std::io::Result<()> {
     File::open(p)?.sync_all()
 }
 
+/// Which step of `cut_back_locked` failed: the `set_len` itself (`Cut`), or the `sync` after it (`SyncAfterCut`).
+enum CutBackError {
+    Cut(String),
+    SyncAfterCut(String),
+}
+
 /// Cut the file back to `keep` bytes: the length it held when this call's lock was taken, before this
 /// call wrote. Runs before the lock is released and removes only bytes this call wrote, so when it succeeds what later
 /// writers and readers see is either the whole new line or the bytes that were there before.
-fn cut_back_locked(f: &mut File, keep: u64) -> Result<(), ManifestError> {
+fn cut_back_locked(f: &mut File, keep: u64) -> Result<(), CutBackError> {
     #[cfg(test)]
     {
         if SEAM.with(|s| std::mem::take(&mut s.borrow_mut().fail_cut_back)) {
-            return Err(ManifestError::Io("cut back failed (test seam)".to_string()));
+            return Err(CutBackError::Cut("cut back failed (test seam)".to_string()));
         }
     }
-    let io = |e: std::io::Error| ManifestError::Io(e.kind().to_string());
-    f.set_len(keep).map_err(io)?;
-    sync(f).map_err(io)?;
+    f.set_len(keep).map_err(|e| CutBackError::Cut(e.kind().to_string()))?;
+    sync(f).map_err(|e| CutBackError::SyncAfterCut(e.kind().to_string()))?;
     Ok(())
 }
 
@@ -1526,7 +1531,10 @@ fn cut_manifest_tail_wait(dir: &Path, ticket: &str, park: &mut TailPark, ts_ms: 
     if f.metadata().map_err(|e| io("cannot be measured under the lock", e))?.len() != bytes.len() as u64 {
         return Err(CutError::Copy("the manifest changed length under the lock".to_string()));
     }
-    cut_back_locked(&mut f, (bytes.len() - t.bytes) as u64).map_err(|e| CutError::Copy(e.to_string()))?;
+    cut_back_locked(&mut f, (bytes.len() - t.bytes) as u64).map_err(|e| match e {
+        CutBackError::Cut(m) => CutError::Copy(format!("the manifest could not be cut ({m})")),
+        CutBackError::SyncAfterCut(m) => CutError::SyncAfterCut(m),
+    })?;
     Ok(Cut::Cut)
 }
 
@@ -2154,6 +2162,64 @@ mod tests {
         let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
         assert!(matches!(e, CutError::Copy(ref m) if m.contains("symbolic link")), "{e}");
         assert_eq!(fs::read(&real).unwrap(), planted, "the link target is not cut");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A failed sync after `set_len` answers `CutError::SyncAfterCut` and prints that the manifest was
+    /// cut and its sync failed; a failed `set_len` leaves the file uncut and answers `CutError::Copy`.
+    #[test]
+    fn cut_reports_sync_failure_after_cut() {
+        let (base, dir, mut park) = cut_base("cut-sync");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        let ahead = planted[..planted.len() - RAW.len()].to_vec();
+        SEAM.with(|s| s.borrow_mut().fail_sync = true);
+        let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
+        assert!(SEAM.with(|s| !s.borrow().fail_sync), "the sync fault fired");
+        assert_eq!(e, CutError::SyncAfterCut("other error".to_string()));
+        assert_eq!(fs::read(&file).unwrap(), ahead, "the manifest is cut");
+        assert_eq!(fs::read(park_dir(&base).join("manifest-1000.frag")).unwrap(), RAW, "the park file holds the tail");
+
+        #[cfg(unix)]
+        {
+            fs::write(&file, &planted).unwrap();
+            let base_c = base.canonicalize().unwrap();
+            let cfg = base_c.join("config.yaml");
+            fs::write(&cfg, "repos:\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\nshadow:\n  p1a_cap: 1\n  p4a_cap: 1\n  d2a_cap: 1\n  p7_cap: 1\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\nlanes:\n  count: 2\nfriction:\n  inbox: /placeholder/friction-inbox.jsonl\nfactory:\n  design_tier: T3\n").unwrap();
+            SEAM.with(|s| s.borrow_mut().fail_sync = true);
+            let got = crate::recover::recover_apply_at(
+                "t-1",
+                &base_c.join("man"),
+                &base_c.join("lanes"),
+                cfg.to_str().unwrap(),
+                &base_c.join("events.jsonl"),
+                Path::new("/bin/kill"),
+                crate::recover::ApplyOptions { quarantine_dir: &base_c.join("q"), ts_ms: 1001 },
+            )
+            .unwrap();
+            assert_eq!(got.line, None);
+            assert_eq!(got.code, 2);
+            assert_eq!(got.reason, "recover: the manifest was cut, but its sync failed (other error)");
+            assert_eq!(fs::read(&file).unwrap(), ahead, "the manifest is cut");
+
+            // Twin: a failed `set_len` leaves the file uncut and prints `manifest not cut`.
+            fs::write(&file, &planted).unwrap();
+            SEAM.with(|s| s.borrow_mut().fail_cut_back = true);
+            let got = crate::recover::recover_apply_at(
+                "t-1",
+                &base_c.join("man"),
+                &base_c.join("lanes"),
+                cfg.to_str().unwrap(),
+                &base_c.join("events.jsonl"),
+                Path::new("/bin/kill"),
+                crate::recover::ApplyOptions { quarantine_dir: &base_c.join("q"), ts_ms: 1002 },
+            )
+            .unwrap();
+            assert_eq!(got.line, None);
+            assert_eq!(got.code, 2);
+            assert!(got.reason.starts_with("recover: manifest not cut: "), "{}", got.reason);
+            assert_eq!(fs::read(&file).unwrap(), planted, "the manifest is not cut");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

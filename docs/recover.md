@@ -110,7 +110,7 @@ The cut of one file:
 6. The handle's length is read again and must equal the length read under the lock. A changed length cuts nothing.
 7. The tail is cut: the file is shortened in place, then synced. A compare that wrongly passed could lose a half line, so steps 5 and 6 come ahead of it.
 
-When the manifest cut worked and the log step failed, the manifest stays cut with its park file, the log is unchanged. When the manifest step failed the log is not touched.
+When the manifest cut worked and the log step failed, the manifest stays cut with its park file. When the manifest step failed the log is not touched.
 
 The park folder: `@recover` and `@recover/<ticket>` are made with mode 0700 when missing and opened with no link follow. A link or a non-folder at one of them is exit 2 (`recover: manifest not cut: @recover is a link`, `... @recover/<ticket> is a link`, `... is not a folder`). A folder that cannot be made (a quarantine dir the user may not write) is exit 2 the same way. The park files stay: no step moves or removes them.
 
