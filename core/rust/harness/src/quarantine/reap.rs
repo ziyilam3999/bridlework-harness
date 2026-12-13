@@ -1,11 +1,14 @@
-//! `harness quarantine reap <ticket>` (P2-rest part (c), ticket p2c-reap-b1): the orphan reaper's half that moves
-//! no work tree. What the manifest of a CRASHED ticket lists, its `temp_dir`, `log` and `evidence` entries, is
-//! carried whole and untouched to `<quarantine-dir>/<ticket>/r-<ts_ms>-<pid>-<seq>/i-<n>`; a dead `process` entry,
-//! its `port` entry and a listed path that is not there are crossed off the manifest with a remove line. A listed
-//! `worktree` entry stays listed and in place: the tree move is ticket p2c-reap-b2. The sweep carries what the
-//! manifest does NOT list; reap carries what it DOES list and it walks nothing, so a path the manifest does not name
-//! is not looked at. Reap moves. The module holds no delete call, runs no git and sends nothing to a process (the
-//! state rule probes with `kill -0` through `recover::KILL_HELPER`).
+//! `harness quarantine reap <ticket>` (P2-rest part (c), tickets p2c-reap-b1, p2c-reap-b2a and p2c-reap-b2b): the
+//! orphan reaper's half that moves. What the manifest of a CRASHED ticket lists is carried to
+//! `<quarantine-dir>/<ticket>/r-<ts_ms>-<pid>-<seq>/i-<n>`: its `temp_dir`, `log` and `evidence` entries by a rename,
+//! whole and untouched; its listed `worktree` entry by `git worktree move`, so git keeps naming the tree, its branch
+//! and its uncommitted files. A dead `process` entry, its `port` entry and a listed path that is not there are crossed
+//! off the manifest with a remove line. The sweep carries what the manifest does NOT list; reap carries what it DOES
+//! list and it walks nothing, so a path the manifest does not name is not looked at. Reap moves. The module holds no
+//! delete call and sends nothing to a process (the state rule probes with `kill -0` through `recover::KILL_HELPER`);
+//! its one git call is `worktree move`. The content of a listed work tree and the config of the repo it reads are
+//! UNTRUSTED (a crashed builder left them): the call runs with hooks and the fsmonitor command off, and a link at
+//! the tree path is refused ahead of the batch, since git would follow it and move a tree from outside the roots.
 //!
 //! Options:
 //! - `--manifest-dir <abs>`: the folder holding `<ticket>.jsonl`; the state rule and the entry list read it.
@@ -23,15 +26,17 @@
 //! Order of one run. (1) parse. (2) The state through `recover::recover_at`: a state other than `inactive` is
 //! exit 1 (`reap refused state=<s>`), so a live process, a held or parked lane, a torn tail and a corrupt line
 //! stop reap ahead of the entry list. (3) The entry list: a manifest that cannot be read, or does not read clean,
-//! is exit 2. (4) The sweep's placement fences (exit 2) and the device fence (exit 3). (5) The journal read: the
-//! `r-` batches of the shelf are read back (`settle_journals`), so what a stopped run left between an intent
-//! line and its event is settled ahead of the chains and the absent rule sees the result. (6) The parent chain of
-//! the items, opened folder by folder with no link follow; a link or a non-folder in a chain is exit 3 and no
-//! batch is made. (7) One `r-` batch, minted when at least one item is to move; the sweep's reconcile skips the
-//! `r-` name (it reads `b-` names alone). (8) Per item, deepest listed path ahead, ties in byte order of the
-//! path: the state again, the chain again, the journal intent, the rename relative to the verified parent
-//! handle, the `quarantined` event with reason `orphan`, the remove line. (9) The cross-offs: the state again,
-//! then one remove line per entry.
+//! is exit 2. (4) The sweep's placement fences (exit 2), for the listed paths and the listed work trees alike, and
+//! the device fence (exit 3). (5) The journal read: the `r-` batches of the shelf are read back
+//! (`settle_journals`), so what a stopped run left between an intent line and its event is settled ahead of the
+//! chains and the absent rule sees the result. (6) The parent chain of the items, opened folder by folder with
+//! no link follow; a link or a non-folder in a chain is exit 3 and no batch is made, and so is a link at a
+//! listed work tree path. (7) One `r-` batch, minted when at least one item is to move; the sweep's reconcile
+//! skips the `r-` name (it reads `b-` names alone). (8) Per item, deepest listed path ahead, ties in byte order
+//! of the path: the state again, the chain again, the journal intent, the item-name check, the rename relative to
+//! the verified parent handle (a work tree: ONE `git worktree move` call to the item's name), the `quarantined`
+//! event with reason `orphan`, the remove line. (9) The cross-offs: the state again, then one remove line per
+//! entry.
 //!
 //! Known limits. The state is read again ahead of a move and ahead of a cross-off remove line, so a claim that
 //! lands between a re-check and its act is not seen; a claim lost in a crash reads `lane=none`. Overlapping reaps of
@@ -44,7 +49,16 @@
 //! its intent line and its rename stops the run with exit 3 and leaves an intent with no item. The entry is
 //! stat-ed by its full path right after its chain was opened and matched, and std has no dirfd-relative stat: a
 //! same-user swap of a chain folder in that gap can misreport the entry as present or absent, but the move
-//! itself goes through the verified parent handle, so nothing outside the roots can be carried off.
+//! itself goes through the verified parent handle, so nothing outside the roots can be carried off (a work tree is
+//! the exception: git takes its path). Reap does not yet refuse a non-folder at the tree path (p2c-reap-b2c): a
+//! regular file or another non-link, non-folder there is handed to git, which fails: exit 3 after the items ahead
+//! of it moved, leaving an intent with no item. A locked tree, a plain folder with no `.git`, a main work tree and
+//! a tree holding submodules are refused by git the same way. A same-user swap of the tree path after the plan
+//! step is followed by git (narrowed by p2c-reap-b2d). A folder made at the item name after the item-name check
+//! makes git move the tree INTO it. An unlisted linked tree nested inside the tree moves with it, and its git
+//! record goes stale. A crash inside `git worktree move`, after its rename and ahead of git rewriting its own
+//! record, leaves the shelved tree with a stale git record; a hand `git worktree repair` fixes it and is outside
+//! reap.
 
 use super::{
     append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, parse_intent_shape, quarantined_tos,
@@ -119,6 +133,8 @@ struct Item {
     /// The root and the folders between it and the item's parent, with the (dev, ino) of the open handles.
     chain: Vec<(PathBuf, u64, u64)>,
     absent: bool,
+    /// A listed `worktree` entry: moved by `git worktree move`, not by a rename.
+    tree: bool,
 }
 
 /// Parse the argument list that follows `reap` (no filesystem access). The sweep's `--role` and `--model` are
@@ -263,27 +279,27 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
         }
         Err(_) => return Err(err2("the event log path does not resolve; nothing was moved")),
     }
-    // The entries, in manifest order. A worktree entry is counted and left; process and port entries are
-    // crossed off; the three move classes are listed for the placement fence, which runs once the worktree
+    // The entries, in manifest order. A worktree entry is a listed path too and keeps the place of its own entry
+    // in `trees` (the fence skips that one alone, not its path; the three move classes carry `None`); process and
+    // port entries are crossed off; the listed paths go through the placement fence, which runs once the worktree
     // entries are known whatever their place in the manifest.
-    let mut left = 0usize;
     let mut trees: Vec<PathBuf> = Vec::new();
     let mut crossed: Vec<String> = Vec::new();
-    let mut listed: Vec<(String, PathBuf)> = Vec::new();
+    let mut listed: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
     for e in &read.live {
         match (&e.class, &e.target) {
             (Class::Worktree, Target::Path(p)) => {
                 trees.push(PathBuf::from(p));
-                left += 1;
+                listed.push((e.id.clone(), PathBuf::from(p), Some(trees.len() - 1)));
             }
             (Class::Process, Target::Process { .. }) | (Class::Port, Target::Port(_)) => crossed.push(e.id.clone()),
-            (Class::TempDir | Class::Log | Class::Evidence, Target::Path(p)) => listed.push((e.id.clone(), PathBuf::from(p))),
+            (Class::TempDir | Class::Log | Class::Evidence, Target::Path(p)) => listed.push((e.id.clone(), PathBuf::from(p), None)),
             _ => return Err(err2("the manifest holds an entry whose class and target do not match; nothing was moved")),
         }
     }
-    let mut placed: Vec<(String, PathBuf, usize)> = Vec::new();
-    for (id, path) in &listed {
-        placed.push((id.clone(), path.clone(), fenced(path, &ws, &roots, &trees)?));
+    let mut placed: Vec<(String, PathBuf, usize, Option<usize>)> = Vec::new();
+    for (id, path, own) in &listed {
+        placed.push((id.clone(), path.clone(), fenced(path, &ws, &roots, &trees, *own)?, *own));
     }
     // Cross-device, ahead of the shelf: there is NO copy fallback (copy-then-delete would be a delete).
     let q_dev = device_of(&qd).ok_or_else(|| err3("the quarantine dir cannot be examined; nothing was moved"))?;
@@ -305,10 +321,11 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
     }
     // (5) The journal read, ahead of the chains: an item the journals settle is absent for the rule below.
     settle_journals(a, &shelf, &ws)?;
-    // (6) The chains and the presence of the items, complete ahead of the batch.
+    // (6) The chains and the presence of the items, complete ahead of the batch. A listed work tree is one more
+    // item through the parent chain, and a link at its path is refused here (`chained`).
     let mut plan: Vec<Item> = Vec::new();
-    for (id, path, root) in &placed {
-        plan.push(chained(id, path, &roots[*root], &ws)?);
+    for (id, path, root, own) in &placed {
+        plan.push(chained(id, path, &roots[*root], &ws, own.is_some())?);
     }
     // Deepest listed path ahead (a link or a folder inside the tree leaves it as its own item), ties in byte
     // order of the path.
@@ -346,8 +363,17 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
         if fs::symlink_metadata(batch_path.join(&item)).is_ok() {
             return Err(err3("a quarantine item name is already taken; nothing further was moved"));
         }
-        rename_verified(&parent, &it.name, batch, &item)
-            .map_err(|_| err3("a move failed mid-run; already-moved items stay moved"))?;
+        if it.tree {
+            // The tree goes to the shelf by git, so git keeps naming it: its branch and its uncommitted files stay.
+            // A refused call leaves the entry listed, with an intent and no item: the next run tries it again in a
+            // fresh batch (`settle_journals`).
+            if move_worktree(&it.path, &batch_path, &item).is_none() {
+                return Err(err3("the listed worktree could not be moved by git; nothing further was moved, items moved ahead of it stay moved"));
+            }
+        } else {
+            rename_verified(&parent, &it.name, batch, &item)
+                .map_err(|_| err3("a move failed mid-run; already-moved items stay moved"))?;
+        }
         at(Point::Move(n))?;
         let from = from_rel(&a.ticket, &item, &it.rel);
         let to = format!("{}/{}/{}", a.ticket, batch_name, item);
@@ -364,7 +390,20 @@ fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn F
         manifest::apply(&md, &a.ticket, &Op::Remove { id: id.as_str() }, a.ts_ms)
             .map_err(|_| err3("the manifest remove line could not be written; the run stopped"))?;
     }
-    Ok(format!("reap=done ticket={} moved={} crossed={} left={}", a.ticket, moved, crossed.len(), left))
+    // `left` keeps its field on the line and reads 0: a listed work tree moves or is crossed off, nothing is left.
+    Ok(format!("reap=done ticket={} moved={} crossed={} left=0", a.ticket, moved, crossed.len()))
+}
+
+/// The move of one listed work tree to `<batch>/<item>`: ONE `git worktree move` through the workspace git-call
+/// rule (`workspace::git`: no hooks, no inherited `GIT_*` name, no stdin, stderr dropped, a failed call is
+/// `None`). The call runs with the tree as its folder, and hooks and the fsmonitor command are turned off in the
+/// args themselves, ahead of the subcommand: `git worktree move` reads the index, so a `core.fsmonitor` of the
+/// config the tree reads (untrusted: a crashed builder could have planted it) would run a command even with
+/// hooks off. The destination is the item name, whose parent is the batch folder.
+fn move_worktree(tree: &Path, batch: &Path, item: &str) -> Option<()> {
+    let dest = batch.join(item);
+    let (tree, dest) = (tree.to_str()?, dest.to_str()?);
+    crate::workspace::git(Path::new(tree), &["-c", "core.fsmonitor=false", "worktree", "move", tree, dest]).map(|_| ())
 }
 
 /// The state read again ahead of a move or a remove line: a state other than `inactive` stops reap with exit 3.
@@ -509,9 +548,10 @@ fn settle_journals(a: &ReapArgs, shelf: &Path, ws: &Path) -> Result<(), Stop> {
 
 /// The placement fence of one listed path (exit 2): its raw text holds no `.` or `..` segment (`Path` hides an
 /// interior `.`), it lies inside the workspace root and at a canonical root's spelling, it is not a root itself
-/// (equal counts as inside), and it neither equals nor holds a listed worktree entry. Gives the place of the root
-/// that holds it.
-fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf]) -> Result<usize, Stop> {
+/// (equal counts as inside), and it neither equals nor holds a listed worktree entry other than its own: a
+/// worktree entry skips by its place in the entry list, not by its path, so two entries of one path do not hide
+/// one another. Gives the place of the root that holds it. `own` is the entry's own place in `trees`.
+fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf], own: Option<usize>) -> Result<usize, Stop> {
     if path.as_os_str().as_encoded_bytes().split(|b| *b == b'/').any(|seg| seg == b"." || seg == b"..") {
         return Err(err2("a listed path holds a `..` or `.` component; nothing was moved"));
     }
@@ -524,7 +564,7 @@ fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf]) -> Result<u
     if path == roots[place].path {
         return Err(err2("a listed entry is a root itself (equal counts as inside); nothing was moved"));
     }
-    if trees.iter().any(|t| path == t || t.starts_with(path)) {
+    if trees.iter().enumerate().any(|(i, t)| Some(i) != own && (path == t.as_path() || t.starts_with(path))) {
         return Err(err2("a listed entry equals or holds a listed worktree entry; nothing was moved"));
     }
     Ok(place)
@@ -534,8 +574,10 @@ fn fenced(path: &Path, ws: &Path, roots: &[Root], trees: &[PathBuf]) -> Result<u
 /// folder, the handle's (dev, ino) recorded. A link, a non-folder or an unreadable folder in the chain is exit 3
 /// (nothing is moved and no batch is made at this step); a folder of the chain that is not there means the entry
 /// is not there. Then the entry itself: a no-follow stat of its full path, taken right after its chain was
-/// opened and matched. NotFound is absent (the entry is crossed off); another stat error is exit 3.
-fn chained(id: &str, path: &Path, root: &Root, ws: &Path) -> Result<Item, Stop> {
+/// opened and matched. NotFound is absent (the entry is crossed off); another stat error is exit 3. A listed work
+/// tree (`tree`) whose path is a link is exit 3 at that stat, ahead of the batch: git follows a link at the tree
+/// path, so a link there must not reach the git call (a non-folder that is no link is not refused here yet).
+fn chained(id: &str, path: &Path, root: &Root, ws: &Path, tree: bool) -> Result<Item, Stop> {
     let not_folder = || err3("a parent of a listed path is not a real folder (a link or a non-folder); nothing was moved");
     let gone = |chain: Vec<(PathBuf, u64, u64)>| Item {
         id: id.to_string(),
@@ -544,6 +586,7 @@ fn chained(id: &str, path: &Path, root: &Root, ws: &Path) -> Result<Item, Stop> 
         name: OsString::new(),
         chain,
         absent: true,
+        tree: false,
     };
     let mut chain: Vec<(PathBuf, u64, u64)> = Vec::new();
     let mut cur = root.path.clone();
@@ -570,13 +613,16 @@ fn chained(id: &str, path: &Path, root: &Root, ws: &Path) -> Result<Item, Stop> 
         chain.push((cur.clone(), m.dev(), m.ino()));
     }
     let absent = match fs::symlink_metadata(path) {
+        Ok(m) if tree && m.file_type().is_symlink() => {
+            return Err(err3("the path of a listed work tree is a link; nothing was moved"));
+        }
         Ok(_) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => return Err(err3("a listed path cannot be examined; nothing was moved")),
     };
     let name = path.file_name().expect("the fence refused a root as an entry").to_os_string();
     let rel = path.strip_prefix(ws).expect("the fence placed the path inside the workspace root").as_os_str().as_encoded_bytes().to_vec();
-    Ok(Item { id: id.to_string(), path: path.to_path_buf(), rel, name, chain, absent })
+    Ok(Item { id: id.to_string(), path: path.to_path_buf(), rel, name, chain, absent, tree })
 }
 
 /// Mint one fresh batch directory `<shelf>/r-<ts_ms>-<pid>-<seq>` with an EXCLUSIVE create (exists → next seq,
