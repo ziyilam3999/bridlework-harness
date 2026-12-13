@@ -1,5 +1,8 @@
 //! `harness quarantine sweep`, `delete-listed`, `drop-build` and `put` (std only, Unix): P1B-13, ticket #156; drop-build: build-output-drop; put: quarantine-put.
 //! `put` moves one item onto the shelf with a label written first; it removes nothing.
+//! `reap` (child module `reap.rs`) reads the manifest the other way round: for a crashed ticket whose state is
+//! `inactive` it carries what the manifest DOES list (a listed work tree stays for a later ticket) and crosses the
+//! entries off; a path the manifest does not name is not looked at.
 //! The sweep NEVER deletes: anything left in the ticket's roots that the manifest does not own is carried, whole and
 //! untouched, to the quarantine shelf — `<quarantine-dir>/<ticket>/<batch>/<item>`, generated token names only, an
 //! original name is never reused as a quarantine name — with one journal line written BEFORE each move (the crash
@@ -29,9 +32,10 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: harness quarantine sweep <ticket> --manifest-dir <abs> --workspace-root <abs> --quarantine-dir <abs> --log <abs> --repo <token> --role <token> --model <token> [--max-items <n>] [--ts-ms <n>] | quarantine delete-listed <ticket> --id <id> --manifest-dir <abs> [--ts-ms <n>] | quarantine drop-build <ticket> --root <abs> [--root <abs> ...] --manifest-dir <abs> --caps-dir <abs> [--dry-run] | quarantine put <path> --quarantine-dir <abs> --manifest-dir <abs> --kind <k> --why <text> --by <token> [--ticket <token>] [--repo <token>] [--ts-ms <n>]";
+pub const USAGE: &str = "usage: harness quarantine sweep <ticket> --manifest-dir <abs> --workspace-root <abs> --quarantine-dir <abs> --log <abs> --repo <token> --role <token> --model <token> [--max-items <n>] [--ts-ms <n>] | quarantine delete-listed <ticket> --id <id> --manifest-dir <abs> [--ts-ms <n>] | quarantine drop-build <ticket> --root <abs> [--root <abs> ...] --manifest-dir <abs> --caps-dir <abs> [--dry-run] | quarantine put <path> --quarantine-dir <abs> --manifest-dir <abs> --kind <k> --why <text> --by <token> [--ticket <token>] [--repo <token>] [--ts-ms <n>] | quarantine reap <ticket> --manifest-dir <abs> --lanes-dir <abs> --config <file> --log <abs> --quarantine-dir <abs> --workspace-root <abs> --repo <token> [--ts-ms <n>]";
 
 pub mod put;
+pub mod reap;
 
 /// Default cap on leftovers moved by one sweep. Over it the sweep fails closed: exit 3, nothing moved.
 pub const DEFAULT_MAX_ITEMS: u64 = 1000;
@@ -1468,7 +1472,8 @@ pub fn drop_build(a: &DropArgs) -> Result<String, Stop> {
 /// done (one stdout line of fixed fields, no folder); 2 refused (usage, bad or misplaced folders, a root that is a
 /// symlink or outside the base, a damaged manifest, wrong class or id); 3 cannot proceed (cross-device, over a cap,
 /// an undecidable journal intent, an event log that cannot be read whole by reconcile, a rename/journal/event write
-/// failure mid-run).
+/// failure mid-run). `reap` (child module `reap.rs`) adds exit 1: the ticket state is not `inactive`; a state that
+/// changes while it runs is exit 3.
 pub fn quarantine_cmd(a: &[String]) -> i32 {
     let Some((sub, rest)) = a.split_first() else {
         eprintln!("{}", USAGE);
@@ -1479,6 +1484,7 @@ pub fn quarantine_cmd(a: &[String]) -> i32 {
         "delete-listed" => parse_delete(rest).and_then(|args| delete_listed(&args)),
         "drop-build" => parse_drop(rest).and_then(|args| drop_build(&args)),
         "put" => put::parse_put(rest).and_then(|args| put::put(&args)),
+        "reap" => reap::parse_reap(rest).and_then(|args| reap::reap(&args)),
         _ => Err(err2("unknown quarantine subcommand")),
     };
     match r {
