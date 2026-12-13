@@ -2,7 +2,9 @@
 //! `put` moves one item onto the shelf with a label written first; it removes nothing.
 //! `reap` (child module `reap.rs`) reads the manifest the other way round: for a crashed ticket whose state is
 //! `inactive` it carries what the manifest DOES list (a listed work tree stays for a later ticket) and crosses the
-//! entries off; a path the manifest does not name is not looked at.
+//! entries off; a path the manifest does not name is not looked at. Reap reads its own `r-` journals back at the
+//! start of a run, with its own reason rule; the sweep's reconcile reads `b-` names alone, so the two readers stay
+//! apart (both take a line's shape from `parse_intent_shape`).
 //! The sweep NEVER deletes: anything left in the ticket's roots that the manifest does not own is carried, whole and
 //! untouched, to the quarantine shelf — `<quarantine-dir>/<ticket>/<batch>/<item>`, generated token names only, an
 //! original name is never reused as a quarantine name — with one journal line written BEFORE each move (the crash
@@ -274,16 +276,22 @@ struct Intent {
 /// Strict decode of one COMPLETE journal line. Anything else — wrong shape, non-token item, non-hex or odd-length
 /// hex, a reason outside the two declared — is undecidable, and the caller fails closed.
 fn parse_intent(line: &str) -> Result<Intent, ()> {
+    let it = parse_intent_shape(line)?;
+    if it.reason != "unmanifested" && it.reason != "retention" {
+        return Err(());
+    }
+    Ok(it)
+}
+
+/// The shape of one COMPLETE journal line, shared by the two readers: `item` a token, `src_hex` non-empty lowercase
+/// hex of even length. The reason is handed back as written; which reasons a reader takes is its own rule (the
+/// sweep's `parse_intent` above, reap's in `reap.rs`), so a change here widens neither.
+fn parse_intent_shape(line: &str) -> Result<Intent, ()> {
     let rest = line.strip_prefix("{\"item\":\"").ok_or(())?;
     let (item, rest) = rest.split_once("\",\"src_hex\":\"").ok_or(())?;
     let (src_hex, rest) = rest.split_once("\",\"reason\":\"").ok_or(())?;
     let reason = rest.strip_suffix("\"}").ok_or(())?;
-    if !token_ok(item)
-        || src_hex.is_empty()
-        || !src_hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || src_hex.len() % 2 != 0
-        || (reason != "unmanifested" && reason != "retention")
-    {
+    if !token_ok(item) || src_hex.is_empty() || !src_hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || src_hex.len() % 2 != 0 {
         return Err(());
     }
     Ok(Intent { item: item.to_string(), src_hex: src_hex.to_string(), reason: reason.to_string() })

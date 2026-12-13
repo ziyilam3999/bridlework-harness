@@ -23,35 +23,39 @@
 //! Order of one run. (1) parse. (2) The state through `recover::recover_at`: a state other than `inactive` is
 //! exit 1 (`reap refused state=<s>`), so a live process, a held or parked lane, a torn tail and a corrupt line
 //! stop reap ahead of the entry list. (3) The entry list: a manifest that cannot be read, or does not read clean,
-//! is exit 2. (4) The sweep's placement fences (exit 2) and the device fence (exit 3). (5) The parent chain of
+//! is exit 2. (4) The sweep's placement fences (exit 2) and the device fence (exit 3). (5) The journal read: the
+//! `r-` batches of the shelf are read back (`settle_journals`), so what a stopped run left between an intent
+//! line and its event is settled ahead of the chains and the absent rule sees the result. (6) The parent chain of
 //! the items, opened folder by folder with no link follow; a link or a non-folder in a chain is exit 3 and no
-//! batch is made. (6) One `r-` batch, minted when at least one item is to move; the sweep's reconcile skips the
-//! `r-` name (it reads `b-` names alone). (7) Per item, deepest listed path ahead, ties in byte order of the
+//! batch is made. (7) One `r-` batch, minted when at least one item is to move; the sweep's reconcile skips the
+//! `r-` name (it reads `b-` names alone). (8) Per item, deepest listed path ahead, ties in byte order of the
 //! path: the state again, the chain again, the journal intent, the rename relative to the verified parent
-//! handle, the `quarantined` event with reason `orphan`, the remove line. (8) The cross-offs: the state again,
+//! handle, the `quarantined` event with reason `orphan`, the remove line. (9) The cross-offs: the state again,
 //! then one remove line per entry.
 //!
 //! Known limits. The state is read again ahead of a move and ahead of a cross-off remove line, so a claim that
 //! lands between a re-check and its act is not seen; a claim lost in a crash reads `lane=none`. Two reaps of one
 //! ticket at the same time take no lock: the rename of a path that the other run already moved fails, so that run
-//! stops with exit 3 and nothing is lost (a lock is B2's or a later ticket's call). B1 writes the journal intent
-//! ahead of a move and reads no journal back: a crash between a move and its event leaves the item on the shelf
-//! with its intent, and a re-run crosses the absent path with no event, so the log is one `quarantined` event
-//! short until B2's reconcile. A path that vanishes between its intent line and its rename stops the run with
-//! exit 3 and leaves an intent with an empty item; a re-run crosses the path. The entry is stat-ed by its full
-//! path right after its chain was opened and matched, and std has no dirfd-relative stat: a same-user swap of a
-//! chain folder in that gap can misreport the entry as present or absent, but the move itself goes through the
-//! verified parent handle, so nothing outside the roots can be carried off.
+//! stops with exit 3 and nothing is lost (a lock is B2's or a later ticket's call). A run that stops between an
+//! intent line and its event is finished by the next run's journal read: an item on the shelf with no event gets
+//! its event and then its remove line from the absent rule; an intent with no item moves in a fresh batch, or is
+//! crossed with no event when its path is gone too (an item taken off the shelf by hand reads the same, and its
+//! event is not written). A source and an item both present is exit 3: a hand fix. A path that vanishes between
+//! its intent line and its rename stops the run with exit 3 and leaves an intent with no item. The entry is
+//! stat-ed by its full path right after its chain was opened and matched, and std has no dirfd-relative stat: a
+//! same-user swap of a chain folder in that gap can misreport the entry as present or absent, but the move
+//! itself goes through the verified parent handle, so nothing outside the roots can be carried off.
 
 use super::{
-    append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, real_device, rename_verified,
-    resolve_base_dir, usage_err, verified_parent, Stop, MAX_BATCH_SEQ,
+    append_intent, dir_arg_ok, err2, err3, from_rel, num_ok, open_dir_no_follow, parse_intent_shape, quarantined_tos,
+    real_device, rename_verified, resolve_base_dir, unhex, usage_err, verified_parent, Stop, MAX_BATCH_SEQ,
 };
 use crate::events::{self, token_ok, Field, Kind, Record};
 use crate::manifest::{self, Class, Op, Target};
 use crate::recover::{self, State};
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -60,8 +64,11 @@ const FLAGS: [&str; 8] =
     ["--manifest-dir", "--lanes-dir", "--config", "--log", "--quarantine-dir", "--workspace-root", "--repo", "--ts-ms"];
 /// The places in `FLAGS` whose value is an absolute path with no `..` component.
 const PATH_FLAGS: [usize; 5] = [0, 1, 3, 4, 5];
-/// The reason of the journal intent lines and of the `quarantined` events reap writes.
+/// The reason of the journal intent lines and of the `quarantined` events reap writes, and the one reason its
+/// journal reader takes.
 const REASON: &str = "orphan";
+/// The stderr line of a run stopped by the `reap_with_halt` seam.
+const HALTED: &str = "harness: error: reap halted at a test seam";
 
 /// One parsed `quarantine reap` command line. The values are checked for shape here; folders and files are
 /// examined when the verb runs.
@@ -84,6 +91,13 @@ pub enum Point {
     AfterState,
     /// At the start of one item to move (its 0-based place in the move order), ahead of its state re-check.
     Item(usize),
+    /// After the journal intent line of one item to move (its 0-based place in the move order).
+    Intent(usize),
+    /// After the move of one item to move (its 0-based place in the move order).
+    Move(usize),
+    /// After the `quarantined` event of one item to move (its 0-based place in the move order), ahead of its
+    /// remove line.
+    Event(usize),
     /// Ahead of one cross-off remove line (its 0-based place in the cross-off order).
     Cross(usize),
 }
@@ -166,17 +180,32 @@ pub fn parse_reap(a: &[String]) -> Result<ReapArgs, Stop> {
 
 /// `harness quarantine reap` with the real device probe.
 pub fn reap(a: &ReapArgs) -> Result<String, Stop> {
-    reap_with_step(a, &real_device, &|_| {})
+    reap_run(a, &real_device, &|_| false)
 }
 
 /// TEST SEAM, like `sweep_with_device_probe`: the device ids come from `device_of` instead of the filesystem, so
 /// the cross-device refusal runs in CI without a second file system.
 pub fn reap_with_device_probe(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>) -> Result<String, Stop> {
-    reap_with_step(a, device_of, &|_| {})
+    reap_run(a, device_of, &|_| false)
 }
 
 /// TEST SEAM (no product caller): `step` runs at the `Point`s of one run, on the production code path.
 pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, step: &dyn Fn(Point)) -> Result<String, Stop> {
+    reap_run(a, device_of, &|p| {
+        step(p);
+        false
+    })
+}
+
+/// TEST SEAM (no product caller): like `reap_with_step`, and the run stops with `HALTED` at the `Point` where
+/// `halt` answers true, after that point's write and ahead of the next one: the model of a crash between two
+/// writes of the item loop.
+pub fn reap_with_halt(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, halt: &dyn Fn(Point) -> bool) -> Result<String, Stop> {
+    reap_run(a, device_of, halt)
+}
+
+fn reap_run(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, hook: &dyn Fn(Point) -> bool) -> Result<String, Stop> {
+    let at = |p: Point| if hook(p) { Err(Stop(3, HALTED.to_string())) } else { Ok(()) };
     // (2) The state rule, read through the library door; reap goes on for `inactive` alone. The reader's own
     // message is not echoed: it can hold a folder.
     let helper = Path::new(recover::KILL_HELPER);
@@ -193,7 +222,7 @@ pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, st
     let ws = resolve_base_dir("--workspace-root", &a.workspace_root)?;
     let qd = resolve_base_dir("--quarantine-dir", &a.quarantine_dir)?;
     let md = resolve_base_dir("--manifest-dir", &a.manifest_dir)?;
-    step(Point::AfterState);
+    at(Point::AfterState)?;
     // (3) The entry list. A damaged manifest owns nothing.
     let read = manifest::read_manifest(&md, &a.ticket)
         .map_err(|_| err2("the manifest could not be read (missing or unreadable); nothing was moved"))?;
@@ -274,7 +303,9 @@ pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, st
         Ok(m) if !m.is_dir() => return Err(err2("the quarantine shelf is not a directory; nothing was moved")),
         Ok(_) => {}
     }
-    // (5) The chains and the presence of the items, complete ahead of the batch.
+    // (5) The journal read, ahead of the chains: an item the journals settle is absent for the rule below.
+    settle_journals(a, &shelf, &ws)?;
+    // (6) The chains and the presence of the items, complete ahead of the batch.
     let mut plan: Vec<Item> = Vec::new();
     for (id, path, root) in &placed {
         plan.push(chained(id, path, &roots[*root], &ws)?);
@@ -289,7 +320,7 @@ pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, st
     for it in plan.iter().filter(|i| i.absent) {
         crossed.push(it.id.clone());
     }
-    // (6) One batch, minted when at least one item is to move (none when nothing moves). The handle is opened
+    // (7) One batch, minted when at least one item is to move (none when nothing moves). The handle is opened
     // with the same no-follow, non-blocking directory open as the chain.
     let mut batch_name = String::new();
     let mut batch_path = PathBuf::new();
@@ -300,32 +331,35 @@ pub fn reap_with_step(a: &ReapArgs, device_of: &dyn Fn(&Path) -> Option<u64>, st
         batch_name = name;
         batch_path = path;
     }
-    // (7) The moves. The state and the chain are read again per item, ahead of the intent line.
+    // (8) The moves. The state and the chain are read again per item, ahead of the intent line.
     let mut moved = 0usize;
     for (n, it) in moving.iter().enumerate() {
         let item = format!("i-{}", n + 1);
-        step(Point::Item(n));
+        at(Point::Item(n))?;
         still_inactive(&state_now)?;
         let Some(parent) = verified_parent(&it.chain) else {
             return Err(err3("a listed path's parent chain changed mid-run; nothing was moved for it, items moved ahead of it stay moved"));
         };
         let batch = batch.as_ref().expect("a batch is minted when an item is to move");
         append_intent(&batch_path, &item, &it.rel, REASON)?;
+        at(Point::Intent(n))?;
         if fs::symlink_metadata(batch_path.join(&item)).is_ok() {
             return Err(err3("a quarantine item name is already taken; nothing further was moved"));
         }
         rename_verified(&parent, &it.name, batch, &item)
             .map_err(|_| err3("a move failed mid-run; already-moved items stay moved"))?;
+        at(Point::Move(n))?;
         let from = from_rel(&a.ticket, &item, &it.rel);
         let to = format!("{}/{}/{}", a.ticket, batch_name, item);
         write_quarantined(a, &from, &to)?;
+        at(Point::Event(n))?;
         manifest::apply(&md, &a.ticket, &Op::Remove { id: &it.id }, a.ts_ms)
             .map_err(|_| err3("the manifest remove line could not be written; the item is on the shelf and journalled"))?;
         moved += 1;
     }
-    // (8) The cross-offs: the state again, then the remove line. No event: nothing moved.
+    // (9) The cross-offs: the state again, then the remove line. No event: nothing moved.
     for (n, id) in crossed.iter().enumerate() {
-        step(Point::Cross(n));
+        at(Point::Cross(n))?;
         still_inactive(&state_now)?;
         manifest::apply(&md, &a.ticket, &Op::Remove { id: id.as_str() }, a.ts_ms)
             .map_err(|_| err3("the manifest remove line could not be written; the run stopped"))?;
@@ -340,6 +374,137 @@ fn still_inactive(state_now: &dyn Fn() -> Result<recover::Verdict, String>) -> R
         Ok(v) => Err(Stop(3, format!("harness: error: reap state changed to {}; stopped", v.state.as_str()))),
         Err(_) => Err(Stop(3, "harness: error: reap state cannot be read again; stopped".to_string())),
     }
+}
+
+/// One intent line of an `r-` journal of the shelf, decoded: the `to` of its event, its item, its raw source bytes
+/// and its batch folder.
+struct Pending {
+    to: String,
+    item: String,
+    rel: Vec<u8>,
+    batch: PathBuf,
+}
+
+/// A batch folder name of reap: `r-<digits>-<digits>-<digits>` (ts_ms, pid, seq).
+fn reap_batch_name_ok(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("r-") else { return false };
+    let parts: Vec<&str> = rest.split('-').collect();
+    parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The decoded source of a journal line, by segments: not empty, no leading `/`, no `.` or `..` segment, so the
+/// path it names sits inside the workspace root once joined to it.
+fn inside_ws(rel: &[u8]) -> bool {
+    !rel.is_empty() && rel[0] != b'/' && rel.split(|b| *b == b'/').all(|seg| seg != b"." && seg != b"..")
+}
+
+/// A no-follow stat as a yes or no: `Ok` is there, NotFound is not there, another error is a stop (exit 3).
+fn there(p: &Path) -> Result<bool, Stop> {
+    match fs::symlink_metadata(p) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(err3("a path a journal names cannot be examined; nothing was moved")),
+    }
+}
+
+fn undecidable() -> Stop {
+    err3("a reap journal holds a line this reader cannot decide (wrong shape, or a reason other than `orphan`); nothing was moved")
+}
+
+/// The journal read of step (5): the `r-` batches of `<quarantine-dir>/<ticket>/` are read back and what a
+/// stopped run left between an intent line and its event is settled, whole, ahead of the chains of step (6), so
+/// the absent rule of that step sees the outcome.
+///
+/// Read. An `r-` name that is not a real folder, a `journal.jsonl` that is not a regular file or cannot be read,
+/// is exit 3. A batch with no journal is skipped, and so is a final fragment with no newline: it is not parsed,
+/// since the mover renames after the line was synced whole. Other names (the sweep's `b-` batches included) are
+/// not looked at. A complete line is decoded with the sweep's shape (`parse_intent_shape`) and must carry reason
+/// `orphan`: another reason, or one item named by two lines, is exit 3 with nothing moved and nothing written (a
+/// hand fix). The event log is read whole once (`quarantined_tos`: a log it refuses is exit 3), and the lines
+/// are decided ahead of the write at the end.
+///
+/// Decided, per line whose `to` (`<ticket>/<batch>/<item>`) is not in the log. An intent whose `to` is in the log
+/// is settled and skipped. By a no-follow stat of the source (the workspace root joined with the decoded bytes)
+/// and of `<batch>/<item>`:
+/// - item there, source not: the move happened and its event is missing. The `quarantined` event is written
+///   (`from` by `from_rel`, reason `orphan`, `ts_ms` the run's); the absent rule of step (6) then writes the
+///   remove line with no second event.
+/// - source there, item not: the move did not happen. Nothing is written; the entry is found again and moves in
+///   a fresh batch.
+/// - neither: nothing is written; the absent rule crosses the entry with no event. (The sweep's reconcile stops
+///   at this case; reap's source is a listed path and a cross-off deletes nothing.)
+/// - both: exit 3, nothing moved, nothing written (a hand fix).
+fn settle_journals(a: &ReapArgs, shelf: &Path, ws: &Path) -> Result<(), Stop> {
+    let entries = match fs::read_dir(shelf) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(err3("the quarantine shelf cannot be read; nothing was moved")),
+    };
+    let mut pending: Vec<Pending> = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|_| err3("the quarantine shelf cannot be read; nothing was moved"))?;
+        let name = ent.file_name();
+        let Some(bname) = name.to_str() else { continue };
+        if !reap_batch_name_ok(bname) {
+            continue; // not a batch of reap's: the sweep's `b-` batches and other names are left to their readers
+        }
+        let batch = shelf.join(bname);
+        if !ent.file_type().map_err(|_| err3("the quarantine shelf cannot be read; nothing was moved"))?.is_dir() {
+            return Err(err3("an `r-` name on the quarantine shelf is not a real folder; nothing was moved"));
+        }
+        let journal = batch.join("journal.jsonl");
+        let bytes = match fs::symlink_metadata(&journal) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // a batch with no journal
+            Err(_) => return Err(err3("a batch journal cannot be examined; nothing was moved")),
+            Ok(m) if !m.is_file() => return Err(err3("a batch journal is not a regular file; nothing was moved")),
+            Ok(_) => match fs::read(&journal) {
+                Ok(b) => b,
+                Err(_) => return Err(err3("a batch journal cannot be read; nothing was moved")),
+            },
+        };
+        let mut start = 0usize;
+        while let Some(off) = bytes[start..].iter().position(|b| *b == b'\n') {
+            let raw = &bytes[start..start + off];
+            start += off + 1;
+            let line = std::str::from_utf8(raw).map_err(|_| undecidable())?;
+            let it = parse_intent_shape(line).map_err(|_| undecidable())?;
+            if it.reason != REASON {
+                return Err(undecidable());
+            }
+            let rel = unhex(&it.src_hex).ok_or_else(undecidable)?;
+            let to = format!("{}/{}/{}", a.ticket, bname, it.item);
+            if pending.iter().any(|p| p.to == to) {
+                return Err(err3("a reap journal names one item twice; nothing was moved"));
+            }
+            pending.push(Pending { to, item: it.item, rel, batch: batch.clone() });
+        }
+        // a final fragment with no newline is skipped, not parsed: the mover renames after the line synced whole
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let tos = quarantined_tos(&a.log)?;
+    let mut writes: Vec<(String, String)> = Vec::new();
+    for p in &pending {
+        if tos.contains(&p.to) {
+            continue; // settled: the move was recorded
+        }
+        if !inside_ws(&p.rel) {
+            return Err(err3("a reap journal source is not a path inside the workspace root; nothing was moved"));
+        }
+        let src = ws.join(OsString::from_vec(p.rel.clone()));
+        let src_there = there(&src)?;
+        let item_there = there(&p.batch.join(&p.item))?;
+        match (src_there, item_there) {
+            (false, true) => writes.push((from_rel(&a.ticket, &p.item, &p.rel), p.to.clone())),
+            (true, false) | (false, false) => {}
+            (true, true) => return Err(err3("a reap journal intent cannot be decided (source and item both present); nothing was moved")),
+        }
+    }
+    for (from, to) in &writes {
+        write_quarantined(a, from, to)?;
+    }
+    Ok(())
 }
 
 /// The placement fence of one listed path (exit 2): its raw text holds no `.` or `..` segment (`Path` hides an

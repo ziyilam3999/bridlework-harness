@@ -1,6 +1,6 @@
 //! `harness quarantine reap` (P2-rest part (c), ticket p2c-reap-b1): real binary, real git work trees under the
 //! system temp folder, real `sleep` processes the tests start themselves. The seam tests call the library
-//! (`reap_with_step`, `reap_with_device_probe`). A `sleep` a test starts is killed by a guard when the test
+//! (`reap_with_step`, `reap_with_device_probe`, `reap_with_halt`). A `sleep` a test starts is killed by a guard when the test
 //! ends, so a failed run leaves nothing running. No folder path may appear on either stream.
 #![cfg(unix)]
 use harness::quarantine::reap::{self, Point, ReapArgs};
@@ -203,6 +203,18 @@ impl Fix {
 
     fn reap_over(&self, over: &[(&str, String)]) -> Output {
         run_vec(&self.cmd(T1, over))
+    }
+
+    /// One `quarantine sweep <id>` command line: the same manifest dir, workspace root, quarantine dir and log
+    /// as the reap command line.
+    fn sweep(&self, id: &str) -> Output {
+        let mut v: Vec<String> = vec!["quarantine".into(), "sweep".into(), id.into()];
+        for (k, val) in [("--manifest-dir", &self.md), ("--workspace-root", &self.ws), ("--quarantine-dir", &self.q), ("--log", &self.log)] {
+            v.push(k.to_string());
+            v.push(s(val));
+        }
+        v.extend(["--repo".into(), "r-1".into(), "--role".into(), "builder".into(), "--model".into(), "m-1".into(), "--ts-ms".into(), TS.to_string()]);
+        run_vec(&v)
     }
 
     /// The arguments of `reap`, as the parser reads them, for an in-process seam run.
@@ -1162,5 +1174,457 @@ fn reap_crosses_dead_process() {
         let worktrees = f.worktrees();
         check_dead_process_reap(&f, true);
         assert_eq!(f.worktrees(), worktrees, "git worktree list is unchanged");
+    }
+}
+
+// ---------------------------------------------------------------- p2c-reap-b2a: the journal read back
+
+/// One hand-planted journal intent line (newline included).
+fn intent_line(item: &str, rel: &[u8], reason: &str) -> String {
+    format!("{{\"item\":\"{item}\",\"src_hex\":\"{}\",\"reason\":\"{reason}\"}}\n", hex(rel))
+}
+
+/// A hand-planted batch folder `<Q>/<id>/<name>` holding the journal bytes and, when `item` is set, a file `i-1`.
+fn plant(f: &Fix, id: &str, name: &str, journal: &[u8], item: Option<&[u8]>) -> PathBuf {
+    let dir = f.q.join(id).join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("journal.jsonl"), journal).unwrap();
+    if let Some(b) = item {
+        fs::write(dir.join("i-1"), b).unwrap();
+    }
+    dir
+}
+
+/// How many files or folders named `name` sit under `dir` (a folder that is not there holds none).
+fn count_named(dir: &Path, name: &str) -> usize {
+    names(dir).into_iter().filter(|rel| rel.rsplit('/').next() == Some(name)).count()
+}
+
+/// The `reap_rerun_after_stop` fixture: the listed `extra` folder holding `one.txt`, `scratch.txt` in the listed
+/// `tmp`, the lane claimed and released. The move order is `extra` (i-1) then `tmp` (i-2): equal depth, byte order.
+fn rerun_fixture() -> Fix {
+    let f = Fix::new(false);
+    let extra = f.root().join("extra");
+    f.add("extra", "temp_dir", &extra);
+    fs::create_dir_all(&extra).unwrap();
+    fs::write(extra.join("one.txt"), b"extra bytes").unwrap();
+    fs::write(f.tmp().join("scratch.txt"), b"scratch bytes").unwrap();
+    f.claim(T1);
+    f.release(T1);
+    f
+}
+
+/// Run 1, stopped by the seam at `stop` with nothing more written: what is on disk at that point is checked here.
+fn stopped(f: &Fix, stop: Point) {
+    let hit = Cell::new(false);
+    let halt = |p: Point| {
+        let mine = p == stop && !hit.get();
+        if mine {
+            hit.set(true);
+        }
+        mine
+    };
+    match reap::reap_with_halt(&f.args(), &dev_of, &halt) {
+        Err(Stop(3, line)) => assert_eq!(line, "harness: error: reap halted at a test seam"),
+        other => panic!("run 1 did not stop at {stop:?}: {:?}", other.map_err(|st| st.1)),
+    }
+    assert!(hit.get(), "the seam ran at {stop:?}");
+    let batches = f.batches(T1);
+    assert_eq!(batches.len(), 1, "run 1 made one batch");
+    let batch = &batches[0];
+    let still_listed = vec![format!("worktree\tworktree\t{}", f.tree().display()), format!("tmp\ttemp_dir\t{}", f.tmp().display())];
+    let events = f.quarantined().len();
+    match stop {
+        // after the intent line of item 2: the line is on disk, the item is not on the shelf, `tmp` is in place
+        Point::Intent(1) => {
+            assert_eq!(names(batch), vec!["i-1/one.txt", "journal.jsonl"]);
+            assert_eq!(fs::read_to_string(batch.join("journal.jsonl")).unwrap().lines().count(), 2, "two intent lines");
+            assert!(f.tmp().join("scratch.txt").is_file(), "`tmp` was not moved");
+            assert_eq!(events, 1, "one event, for `extra`");
+            assert_eq!(f.list(T1), still_listed, "`extra` was crossed off, `tmp` is still listed");
+        }
+        // after the move of item 2: on the shelf, no event for it, no remove line for it
+        Point::Move(1) => {
+            assert_eq!(names(batch), vec!["i-1/one.txt", "i-2/scratch.txt", "journal.jsonl"]);
+            assert!(!f.tmp().exists(), "`tmp` left the root");
+            assert_eq!(events, 1, "one event, for `extra`");
+            assert_eq!(f.list(T1), still_listed, "`extra` was crossed off, `tmp` is still listed");
+        }
+        // after the event of item 2: the event is on disk, no remove line for it
+        Point::Event(1) => {
+            assert_eq!(names(batch), vec!["i-1/one.txt", "i-2/scratch.txt", "journal.jsonl"]);
+            assert!(!f.tmp().exists(), "`tmp` left the root");
+            assert_eq!(events, 2, "two events");
+            assert_eq!(f.list(T1), still_listed, "`extra` was crossed off, `tmp` is still listed");
+        }
+        _ => {}
+    }
+}
+
+/// What rows (a) to (c) of `reap_rerun_after_stop` hold after the re-run: the worktree entry alone is listed;
+/// two `quarantined` events with reason `orphan` whose `to` values differ and name items on the shelf, one for
+/// the `extra` folder and one for the `tmp` folder; `one.txt` and `scratch.txt` sit once on the shelf,
+/// byte-equal to the originals; the tree is in place and `git worktree list` is unchanged.
+fn settled_twice(f: &Fix, worktrees_ahead: &str) -> Vec<String> {
+    assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "the worktree entry and no other");
+    let events = f.quarantined();
+    assert_eq!(events.len(), 2, "exactly two `quarantined` events: {events:?}");
+    assert!(events.iter().all(|l| field(l, "reason") == "orphan" && field(l, "ticket") == T1 && field(l, "repo") == "r-1"), "{events:?}");
+    let mut froms = fields(&events, "from");
+    froms.sort();
+    assert_eq!(froms, vec!["t1/extra".to_string(), "t1/tmp".to_string()], "{events:?}");
+    let tos = fields(&events, "to");
+    assert_ne!(tos[0], tos[1], "the two events name different items: {events:?}");
+    let extra_to = field(events.iter().find(|l| field(l, "from") == "t1/extra").unwrap(), "to");
+    let tmp_to = field(events.iter().find(|l| field(l, "from") == "t1/tmp").unwrap(), "to");
+    assert_eq!(fs::read(f.q.join(&extra_to).join("one.txt")).unwrap(), b"extra bytes", "the `extra` event names its folder on the shelf");
+    assert!(f.q.join(&tmp_to).join("scratch.txt").is_file(), "the `tmp` event names its folder on the shelf: {tmp_to}");
+    assert_eq!((count_named(&f.q, "one.txt"), count_named(&f.q, "scratch.txt")), (1, 1), "the two files sit once on the shelf");
+    assert_eq!(fs::read(f.q.join(&tmp_to).join("scratch.txt")).unwrap(), b"scratch bytes");
+    assert!(f.tree().is_dir(), "the tree path is in place");
+    assert_eq!(f.worktrees(), worktrees_ahead, "git worktree list is unchanged");
+    tos
+}
+
+/// A re-run that exits 0: the exit code and the stdout line.
+fn rerun_line(f: &Fix, what: &str, line: &str) -> Output {
+    let o = f.reap();
+    assert_eq!(code(&o), 0, "{what}: exit {} with stderr {}", code(&o), err(&o));
+    assert_eq!(out(&o), format!("{line}\n"), "{what}");
+    no_folder(&f.d, &o);
+    o
+}
+
+/// ac01 (p2c-reap-b2a): a reap stopped mid-item finishes on a re-run, with one `quarantined` event per item. Run 1
+/// is stopped by the library seam at one point of item 2 (`tmp`), one fixture per row; the re-run is the binary.
+#[test]
+fn reap_rerun_after_stop() {
+    let done = |moved: usize, crossed: usize| format!("reap=done ticket={T1} moved={moved} crossed={crossed} left=1");
+    // (a) after the intent line of item 2: the move did not happen, `tmp` moves in a fresh batch
+    {
+        let f = rerun_fixture();
+        let worktrees = f.worktrees();
+        stopped(&f, Point::Intent(1));
+        rerun_line(&f, "row (a)", &done(1, 0));
+        assert_eq!(f.batches(T1).len(), 2, "`extra` in the batch of run 1, `tmp` in a fresh batch");
+        let tos = settled_twice(&f, &worktrees);
+        assert!(tos[1].ends_with("/i-1"), "`tmp` is item 1 of a fresh batch: {tos:?}");
+    }
+    // (b) after the move of item 2: the journal read writes the missing event, the absent rule crosses `tmp`
+    {
+        let f = rerun_fixture();
+        let worktrees = f.worktrees();
+        stopped(&f, Point::Move(1));
+        rerun_line(&f, "row (b)", &done(0, 1));
+        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        let tos = settled_twice(&f, &worktrees);
+        assert!(tos[1].ends_with("/i-2"), "the `tmp` event names item 2 of run 1's batch: {tos:?}");
+    }
+    // (c) after the event of item 2: settled, so the absent rule crosses `tmp` and no second event is written
+    {
+        let f = rerun_fixture();
+        let worktrees = f.worktrees();
+        stopped(&f, Point::Event(1));
+        rerun_line(&f, "row (c)", &done(0, 1));
+        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        settled_twice(&f, &worktrees);
+    }
+    // (d) after the intent line of item 2, then `tmp` is gone: source and item both absent, crossed with no event
+    {
+        let f = rerun_fixture();
+        stopped(&f, Point::Intent(1));
+        fs::remove_dir_all(f.tmp()).unwrap();
+        rerun_line(&f, "row (d)", &done(0, 1));
+        assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "the worktree entry and no other");
+        let events = f.quarantined();
+        assert_eq!(fields(&events, "from"), vec!["t1/extra".to_string()], "one event, for `extra`: {events:?}");
+        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+    }
+    // (e) after the move of item 2, then a new `tmp` folder is made: source and item both present, exit 3
+    {
+        let f = rerun_fixture();
+        stopped(&f, Point::Move(1));
+        fs::create_dir_all(f.tmp()).unwrap();
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "row (e)").contains("cannot be decided"), "the refusal names the undecided intent");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "the root, the quarantine dir and the log are unchanged");
+        no_folder(&f.d, &o);
+    }
+}
+
+/// ac02 (p2c-reap-b2a): the two readers stay apart. Reap's reader takes reason `orphan` and `r-` names; the
+/// sweep's keeps its two reasons and its `b-` names.
+#[test]
+fn reap_journal_reasons_apart() {
+    // (1) a hand-planted `r-` journal line with the sweep's reason `unmanifested`: reap refuses it
+    {
+        let f = Fix::new(false);
+        let planted = plant(&f, T1, "r-1-1-0", intent_line("i-1", b"t1/tmp", "unmanifested").as_bytes(), None);
+        let ahead = f.snapshot(&[&f.root(), &f.q]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "row (1)").contains("cannot decide"), "the refusal names the line");
+        assert_eq!(f.batches(T1), vec![planted], "no batch is made");
+        assert!(f.quarantined().is_empty(), "no `quarantined` event");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q]), ahead, "the root and the quarantine dir are unchanged");
+        assert!(f.tmp().is_dir() && f.tree().is_dir(), "nothing moved");
+        no_folder(&f.d, &o);
+    }
+    // (2) a hand-planted `b-` batch with an item and a journal line of reap's reason `orphan`, its source absent:
+    // the sweep refuses the line
+    {
+        let f = Fix::new(false);
+        let planted = plant(&f, T1, "b-1-1-0", intent_line("i-1", b"t1/nothing", "orphan").as_bytes(), Some(b"carried"));
+        let ahead = f.snapshot(&[&f.root(), &f.q]);
+        let o = f.sweep(T1);
+        assert!(refused(&o, 3, "row (2)").contains("cannot decide"), "the sweep's refusal names the line");
+        assert!(f.quarantined().is_empty(), "no `quarantined` event");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q]), ahead, "the root and the quarantine dir are unchanged");
+        assert_eq!(names(&planted), vec!["i-1".to_string(), "journal.jsonl".to_string()], "the planted batch is untouched");
+        assert!(f.tmp().is_dir() && f.tree().is_dir(), "nothing moved");
+        no_folder(&f.d, &o);
+        // the same shelf read by reap: the `b-` batch is not looked at, the reap goes on
+        let o = f.reap();
+        assert_eq!(code(&o), 0, "reap past a `b-` batch: {}", err(&o));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+        assert_eq!(names(&planted), vec!["i-1".to_string(), "journal.jsonl".to_string()], "the planted batch is untouched");
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()]);
+    }
+    // (3) an `r-` journal of a stopped reap run whose last bytes are a fragment with no newline: skipped, unchanged
+    {
+        let f = rerun_fixture();
+        stopped(&f, Point::Intent(1));
+        let journal = f.batches(T1)[0].join("journal.jsonl");
+        let mut bytes = fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"{\"item\":\"i-2\",\"src_hex\":\"74");
+        fs::write(&journal, &bytes).unwrap();
+        rerun_line(&f, "row (3)", "reap=done ticket=t1 moved=1 crossed=0 left=1");
+        assert_eq!(fs::read(&journal).unwrap(), bytes, "the journal's bytes are unchanged");
+        assert_eq!(fields(&f.quarantined(), "from").len(), 2, "one event per item");
+    }
+}
+
+/// ac02 (p2c-reap-b2a): the sweep after a reap, on the same manifest dir, workspace root, quarantine dir and log.
+#[test]
+fn sweep_after_reap() {
+    // (1) after a reap that exits 0: the sweep skips the `r-` batch and carries what the manifest does not name
+    {
+        let f = rerun_fixture();
+        fs::write(f.root().join("stray.txt"), b"a stray file").unwrap();
+        let o = f.reap();
+        assert_eq!(code(&o), 0, "reap: {}", err(&o));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=1\n"));
+        let batches = f.batches(T1);
+        assert_eq!(batches.len(), 1, "one `r-` batch");
+        let reap_events = f.quarantined();
+        let reap_froms = fields(&reap_events, "from");
+        assert_eq!(reap_froms.len(), 2, "{reap_events:?}");
+        let reap_snapshot = f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+        let o = f.sweep(T1);
+        assert_eq!(code(&o), 0, "sweep: {}", err(&o));
+        assert_eq!(out(&o), format!("quarantine=done ticket={T1} moved=1\n"));
+        assert_eq!(f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>()), reap_snapshot, "the `r-` batch is unchanged");
+        assert_eq!(f.batches(T1), batches, "the sweep made no `r-` batch");
+        let events = f.quarantined();
+        let sweep_events: Vec<&String> = events.iter().filter(|l| field(l, "to").starts_with(&format!("{T1}/b-"))).collect();
+        assert_eq!((sweep_events.len(), field(sweep_events[0], "from"), field(sweep_events[0], "reason")), (1, "t1/stray.txt".to_string(), "unmanifested".to_string()), "{events:?}");
+        assert!(sweep_events.iter().all(|l| !reap_froms.contains(&field(l, "from"))), "no sweep event has the `from` of a reap event: {sweep_events:?}");
+        assert_eq!(events.len(), 3, "two reap events, one sweep event, no duplicate: {events:?}");
+        assert_eq!(code(&run(&["events", "verify", "--log", &s(&f.log)])), 0, "the log verifies");
+    }
+    // (2) after a reap stopped by the seam after the move of item 2: the sweep leaves the `r-` batch and the log
+    // alone; then a reap re-run finishes the item
+    {
+        let f = rerun_fixture();
+        stopped(&f, Point::Move(1));
+        let batches = f.batches(T1);
+        let reap_snapshot = f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>());
+        let log_ahead = fs::read(&f.log).unwrap();
+        let o = f.sweep(T1);
+        assert_eq!(code(&o), 0, "sweep: {}", err(&o));
+        assert_eq!(out(&o), format!("quarantine=done ticket={T1} moved=0\n"));
+        assert_eq!(f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>()), reap_snapshot, "the `r-` batch is unchanged");
+        assert_eq!(fs::read(&f.log).unwrap(), log_ahead, "the log gains no event");
+        let worktrees = f.worktrees();
+        rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=0 crossed=1 left=1");
+        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        settled_twice(&f, &worktrees);
+    }
+}
+
+/// ac01 (p2c-reap-b2a): a settled intent is skipped. After a reap that exits 0, a new unlisted `tmp` folder at
+/// the source of a recorded move changes nothing: no second event, no batch, nothing moved.
+#[test]
+fn reap_settled_intent_is_skipped() {
+    let f = Fix::new(false);
+    let o = f.reap();
+    assert_eq!(code(&o), 0, "reap: {}", err(&o));
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+    fs::create_dir_all(f.tmp()).unwrap();
+    fs::write(f.tmp().join("later.txt"), b"a later leftover").unwrap();
+    let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+    rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=0 crossed=0 left=1");
+    assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "the new folder sits where it was made, and nothing was written");
+}
+
+/// ac01 (p2c-reap-b2a): what the journal reader refuses and what it skips, one fixture per row. A refusal is exit
+/// 3 with nothing moved and nothing written; the ticket root and the quarantine dir hold what they held.
+#[test]
+fn reap_journal_reader_refusals() {
+    // (a) a complete line that does not decode, one kind per fixture: not JSON, not UTF-8, an empty hex, an odd
+    // hex, a non-token item, a reason with a capital, a missing field, a line with a space
+    let bad_lines: Vec<(&str, Vec<u8>)> = vec![
+        ("not JSON", b"{not json}\n".to_vec()),
+        ("not UTF-8", vec![0xff, 0xfe, b'\n']),
+        ("an empty hex", intent_line("i-1", b"", "orphan").into_bytes()),
+        ("an odd hex", b"{\"item\":\"i-1\",\"src_hex\":\"743\",\"reason\":\"orphan\"}\n".to_vec()),
+        ("a non-token item", intent_line("Bad", b"t1/tmp", "orphan").into_bytes()),
+        ("a capital in the reason", intent_line("i-1", b"t1/tmp", "Orphan").into_bytes()),
+        ("a missing field", b"{\"item\":\"i-1\",\"src_hex\":\"74312f746d70\"}\n".to_vec()),
+        ("a space", b"{\"item\": \"i-1\",\"src_hex\":\"74312f746d70\",\"reason\":\"orphan\"}\n".to_vec()),
+        ("the sweep's second reason", intent_line("i-1", b"t1/tmp", "retention").into_bytes()),
+    ];
+    for (what, line) in &bad_lines {
+        let f = Fix::new(false);
+        plant(&f, T1, "r-1-1-0", line, Some(b"on the shelf"));
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        let text = refused(&o, 3, what);
+        assert!(text.contains("cannot decide"), "{what}: the refusal names the line: {text}");
+        assert!(f.quarantined().is_empty(), "{what}: no `quarantined` event");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "{what}: nothing moved, nothing written");
+        assert!(f.tmp().is_dir() && f.tree().is_dir(), "{what}: nothing moved");
+        no_folder(&f.d, &o);
+    }
+    // (b) one item named by two lines: exit 3, nothing written for it
+    {
+        let f = Fix::new(false);
+        let two = format!("{}{}", intent_line("i-1", b"t1/extra", "orphan"), intent_line("i-1", b"t1/other", "orphan"));
+        plant(&f, T1, "r-1-1-0", two.as_bytes(), Some(b"on the shelf"));
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "an item named twice").contains("twice"), "the refusal names the doubled item");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "nothing moved, nothing written");
+        no_folder(&f.d, &o);
+    }
+    // (c) a source that does not sit inside the workspace root: a parent segment, a leading slash, an empty one
+    for (what, rel) in [("a parent segment", b"../W/t1/tmp".as_slice()), ("a leading slash", b"/t1/tmp".as_slice()), ("a dot segment", b"./t1/tmp".as_slice())] {
+        let f = Fix::new(false);
+        plant(&f, T1, "r-1-1-0", intent_line("i-1", rel, "orphan").as_bytes(), Some(b"on the shelf"));
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, what).contains("inside the workspace root"), "{what}: the refusal names the source");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "{what}: nothing moved, nothing written");
+        no_folder(&f.d, &o);
+    }
+    // (d) an `r-` name that is a link to a folder outside the quarantine dir: refused, the target is left as it was
+    {
+        let f = Fix::new(false);
+        let target = f.outside.join("batch");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("journal.jsonl"), intent_line("i-1", b"t1/gone", "orphan")).unwrap();
+        fs::write(target.join("i-1"), b"outside bytes").unwrap();
+        fs::create_dir_all(f.q.join(T1)).unwrap();
+        symlink(&target, f.q.join(T1).join("r-1-1-0")).unwrap();
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.outside, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "a linked batch").contains("not a real folder"), "the refusal names the batch");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.outside, &f.logs]), ahead, "nothing was read into a write, nothing moved");
+        no_folder(&f.d, &o);
+    }
+    // (e) an `r-` name that is a file
+    {
+        let f = Fix::new(false);
+        fs::create_dir_all(f.q.join(T1)).unwrap();
+        fs::write(f.q.join(T1).join("r-1-1-0"), b"a file").unwrap();
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "a file named like a batch").contains("not a real folder"));
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead);
+        no_folder(&f.d, &o);
+    }
+    // (f) a journal that is a link to a file outside the quarantine dir, and one that is a folder
+    {
+        let f = Fix::new(false);
+        let journal_file = f.outside.join("journal.jsonl");
+        fs::write(&journal_file, intent_line("i-1", b"t1/gone", "orphan")).unwrap();
+        let planted = f.q.join(T1).join("r-1-1-0");
+        fs::create_dir_all(&planted).unwrap();
+        fs::write(planted.join("i-1"), b"on the shelf").unwrap();
+        symlink(&journal_file, planted.join("journal.jsonl")).unwrap();
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.outside, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "a linked journal").contains("not a regular file"), "the refusal names the journal");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.outside, &f.logs]), ahead, "nothing moved, nothing written");
+        no_folder(&f.d, &o);
+    }
+    {
+        let f = Fix::new(false);
+        let planted = f.q.join(T1).join("r-1-1-0");
+        fs::create_dir_all(planted.join("journal.jsonl")).unwrap();
+        fs::write(planted.join("i-1"), b"on the shelf").unwrap();
+        let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
+        let o = f.reap();
+        assert!(refused(&o, 3, "a journal that is a folder").contains("not a regular file"));
+        assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead);
+        no_folder(&f.d, &o);
+    }
+    // (g) a log the reader refuses: corrupted by the seam after the state read, ahead of the journal read
+    {
+        let f = Fix::new(false);
+        plant(&f, T1, "r-1-1-0", intent_line("i-1", b"t1/gone", "orphan").as_bytes(), Some(b"on the shelf"));
+        let log = f.log.clone();
+        let step = move |p: Point| {
+            if p == Point::AfterState {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new().append(true).open(&log).unwrap();
+                file.write_all(b"{not json}\n").unwrap();
+            }
+        };
+        let ahead = f.snapshot(&[&f.root(), &f.q]);
+        let log_ahead = fs::read(&f.log).unwrap();
+        match reap::reap_with_step(&f.args(), &dev_of, &step) {
+            Err(Stop(3, line)) => assert!(line.contains("cannot be read whole"), "the refusal names the log: {line}"),
+            other => panic!("expected exit 3, got {:?}", other.map_err(|st| st.1)),
+        }
+        assert_eq!(fs::read(&f.log).unwrap(), [log_ahead.as_slice(), b"{not json}\n"].concat(), "the log holds its bytes and the seam's line alone");
+        assert_eq!(f.snapshot(&[&f.root(), &f.q]), ahead, "nothing moved");
+        assert!(f.tmp().is_dir(), "nothing moved");
+    }
+    // (h) skipped, the reap goes on (`tmp` is item i-1 of the one new batch): a batch with no journal, an empty
+    // journal, a journal of a final fragment alone, and names one stroke off the batch shape
+    for (what, name, journal) in [
+        ("no journal", "r-1-1-0", None),
+        ("an empty journal", "r-1-1-0", Some(Vec::new())),
+        ("a fragment alone", "r-1-1-0", Some(b"{\"item\":\"i-1\"".to_vec())),
+        ("two digit groups", "r-1-1", Some(b"{not json}\n".to_vec())),
+        ("a letter where a digit belongs", "r-a-1-0", Some(b"{not json}\n".to_vec())),
+        ("no dash after the r", "rr-1-1-0", Some(b"{not json}\n".to_vec())),
+        ("a capital r", "R-1-1-0", Some(b"{not json}\n".to_vec())),
+        ("an empty group", "r--1-1", Some(b"{not json}\n".to_vec())),
+    ] {
+        let f = Fix::new(false);
+        let planted = plant(&f, T1, name, journal.as_deref().unwrap_or_default(), Some(b"left alone"));
+        if journal.is_none() {
+            fs::remove_file(planted.join("journal.jsonl")).unwrap();
+        }
+        let planted_ahead = f.snapshot(&[&planted]);
+        rerun_line(&f, what, "reap=done ticket=t1 moved=1 crossed=0 left=1");
+        assert_eq!(f.snapshot(&[&planted]), planted_ahead, "{what}: the planted batch is untouched");
+        assert!(f.q.join(T1).join(name).join("i-1").is_file(), "{what}: the planted item stays where it was");
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()], "{what}: one event, for `tmp`");
+        assert_eq!(f.batches(T1).len(), if name.starts_with("r-") { 2 } else { 1 }, "{what}: one new batch");
+    }
+    // (i) a hand-planted `r-` batch whose source `t1/gone` no entry lists: nothing to cross, the event is written
+    // for the item that is on the shelf
+    {
+        let f = Fix::new(false);
+        plant(&f, T1, "r-1-1-0", intent_line("i-1", b"t1/gone", "orphan").as_bytes(), Some(b"on the shelf"));
+        let o = f.reap();
+        assert_eq!(code(&o), 0, "{}", err(&o));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+        let mut froms = fields(&f.quarantined(), "from");
+        froms.sort();
+        assert_eq!(froms, vec!["t1/gone".to_string(), "t1/tmp".to_string()], "the event of the settled item and the event of `tmp`");
     }
 }
