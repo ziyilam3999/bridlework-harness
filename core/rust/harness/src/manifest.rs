@@ -3,7 +3,8 @@
 //! Same LINE rules as the event log (`events.rs`): a final fragment with no trailing newline is a TORN TAIL, reported and
 //! not parsed; a complete bad line is CORRUPTION and stops the read. The manifest's reader and writer differ from the
 //! event log's (the event log locks no reader and cuts back no failed write): the writer appends under an exclusive lock, one
-//! write per line, then `sync_all`, and refuses to append onto a torn tail or repair one it did not write; a write that
+//! write per line, then `sync_all`, and refuses to append onto a torn tail (the cut of a torn tail is `cut_manifest_tail`,
+//! the repair step `harness recover --apply` runs); a write that
 //! fails part way (a short write, a write error, a failed sync) cuts back its own bytes before the lock is released, so
 //! a later write to the same ticket is not refused for good (a cut back that fails says so) — init cuts back to an empty file and syncs the manifest dir
 //! plus the parent of each folder level it made; a read opens the file for reading only and takes a shared lock first,
@@ -12,7 +13,7 @@
 //! and every path entry must resolve inside one of them. The manifest file itself must live outside the roots, so removing
 //! the roots never removes the record.
 
-use crate::events::{token_ok, LineError, TornTail};
+use crate::events::{copy_tail, token_ok, Cut, CutError, CutSeam, LineError, TailPark, TornTail};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -972,11 +973,16 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// Test-only fault seam for the durability paths: a short write, a failed file sync, a failed dir
-    /// sync and a failed cut back cannot be forced on a real disk without filling it. Thread_local
+    /// sync and a failed cut back cannot be forced on a real disk without filling it, and two hooks of the
+    /// torn tail cut (`cut_manifest_tail`). Thread_local
     /// because unit tests run on parallel threads: a fault armed in one test must not fire in another.
     /// Each fault is one-shot.
     static SEAM: std::cell::RefCell<Seam> = std::cell::RefCell::new(Seam::default());
 }
+
+/// The hook run under the lock, between the compare of the park file and the cut; see `Seam::before_cut`.
+#[cfg(test)]
+type BeforeCut = Box<dyn FnOnce(&Path) + Send>;
 
 /// The seam's state; see `SEAM`.
 #[cfg(test)]
@@ -994,6 +1000,32 @@ struct Seam {
     fail_cut_back: bool,
     /// How many dir syncs have run.
     dir_syncs: usize,
+    /// Make the read-back of the park file differ from the tail.
+    wrong_readback: bool,
+    /// Run under the lock, between the compare of the park file and the cut.
+    before_cut: Option<BeforeCut>,
+}
+
+/// The test build's hooks of the torn tail cut; they consult `SEAM`.
+#[cfg(test)]
+struct CutHooks;
+
+#[cfg(test)]
+impl CutSeam for CutHooks {
+    fn readback(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        if SEAM.with(|s| std::mem::take(&mut s.borrow_mut().wrong_readback)) {
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 1;
+            }
+        }
+        bytes
+    }
+
+    fn before_cut(&self, file: &Path) {
+        if let Some(f) = SEAM.with(|s| std::mem::take(&mut s.borrow_mut().before_cut)) {
+            f(file);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1037,19 +1069,24 @@ fn sync_dir(p: &Path) -> std::io::Result<()> {
     File::open(p)?.sync_all()
 }
 
+/// Which step of `cut_back_locked` failed: the `set_len` itself (`Cut`), or the `sync` after it (`SyncAfterCut`).
+enum CutBackError {
+    Cut(String),
+    SyncAfterCut(String),
+}
+
 /// Cut the file back to `keep` bytes: the length it held when this call's lock was taken, before this
 /// call wrote. Runs before the lock is released and removes only bytes this call wrote, so when it succeeds what later
 /// writers and readers see is either the whole new line or the bytes that were there before.
-fn cut_back_locked(f: &mut File, keep: u64) -> Result<(), ManifestError> {
+fn cut_back_locked(f: &mut File, keep: u64) -> Result<(), CutBackError> {
     #[cfg(test)]
     {
         if SEAM.with(|s| std::mem::take(&mut s.borrow_mut().fail_cut_back)) {
-            return Err(ManifestError::Io("cut back failed (test seam)".to_string()));
+            return Err(CutBackError::Cut("cut back failed (test seam)".to_string()));
         }
     }
-    let io = |e: std::io::Error| ManifestError::Io(e.kind().to_string());
-    f.set_len(keep).map_err(io)?;
-    sync(f).map_err(io)?;
+    f.set_len(keep).map_err(|e| CutBackError::Cut(e.kind().to_string()))?;
+    sync(f).map_err(|e| CutBackError::SyncAfterCut(e.kind().to_string()))?;
     Ok(())
 }
 
@@ -1442,6 +1479,65 @@ pub fn apply(dir: &Path, ticket: &str, op: &Op, ts_ms: u64) -> Result<(), Manife
     }
 }
 
+// ---------------------------------------------------------------- the torn tail cut (harness recover --apply)
+
+/// Cut the raw torn tail of the manifest of `ticket` under `dir`: the repair step `harness recover --apply`
+/// runs. The tail and its length are not given: the file is read again under the lock. It opens the manifest
+/// with no link follow and checks the handle (`events::open_for_cut`), then takes the exclusive lock a
+/// writer of this module takes, with a bounded wait (`Busy`: nothing written). Under the lock the file is
+/// read and classified again: clean is `Clean`, a complete bad line or a file over the cap is `Corrupt`, a
+/// tail that decodes as a whole line of this ticket is `WholeRecord`; the three cut nothing and make no park
+/// file. A file that holds a fragment and no complete line is refused (`FragmentOnly`): the cut would leave
+/// no root line. A raw tail is copied to `<park folder>/manifest-<ts_ms>.frag` (`events::copy_tail`), the
+/// handle's length is read again and, equal to the length read, the tail is cut back (`cut_back_locked`).
+pub fn cut_manifest_tail(dir: &Path, ticket: &str, park: &mut TailPark, ts_ms: u64) -> Result<Cut, CutError> {
+    cut_manifest_tail_wait(dir, ticket, park, ts_ms, READ_LOCK_WAIT_MS)
+}
+
+/// `cut_manifest_tail` with the lock wait as a parameter: the command passes `READ_LOCK_WAIT_MS` and unit
+/// tests pass a short one, so no switch exists in a release build.
+fn cut_manifest_tail_wait(dir: &Path, ticket: &str, park: &mut TailPark, ts_ms: u64, wait_ms: u64) -> Result<Cut, CutError> {
+    if !token_ok(ticket) {
+        return Err(CutError::Invalid("ticket must be a plain token (lowercase letters, digits, '-', '_', '.'; not empty, not '.' or '..')".to_string()));
+    }
+    let io = |what: &str, e: std::io::Error| CutError::Copy(format!("the manifest {what} ({})", e.kind()));
+    let file = manifest_file(dir, ticket);
+    let mut f = crate::events::open_for_cut(&file, "file")?;
+    crate::events::lock_for_cut(&f, wait_ms)?;
+    let mut bytes = Vec::new();
+    (&mut f).take(FILE_CAP as u64 + 1).read_to_end(&mut bytes).map_err(|e| io("cannot be read under the lock", e))?;
+    if bytes.len() > FILE_CAP {
+        return Ok(Cut::Corrupt);
+    }
+    let r = parse_manifest(&bytes, ticket);
+    if r.corrupt.is_some() {
+        return Ok(Cut::Corrupt);
+    }
+    let Some(t) = r.torn_tail else { return Ok(Cut::Clean) };
+    if t.bytes == bytes.len() {
+        return Err(CutError::FragmentOnly);
+    }
+    let tail = &bytes[bytes.len() - t.bytes..];
+    if std::str::from_utf8(tail).ok().and_then(|s| Line::decode(s).ok()).is_some_and(|l| l.ticket() == ticket) {
+        return Ok(Cut::WholeRecord);
+    }
+    let dest = park.file("manifest", ts_ms)?;
+    #[cfg(test)]
+    let seam: &dyn CutSeam = &CutHooks;
+    #[cfg(not(test))]
+    let seam: &dyn CutSeam = &crate::events::NoSeam;
+    copy_tail(tail, &dest, seam)?;
+    seam.before_cut(&file);
+    if f.metadata().map_err(|e| io("cannot be measured under the lock", e))?.len() != bytes.len() as u64 {
+        return Err(CutError::Copy("the manifest changed length under the lock".to_string()));
+    }
+    cut_back_locked(&mut f, (bytes.len() - t.bytes) as u64).map_err(|e| match e {
+        CutBackError::Cut(m) => CutError::Copy(format!("the manifest could not be cut ({m})")),
+        CutBackError::SyncAfterCut(m) => CutError::SyncAfterCut(m),
+    })?;
+    Ok(Cut::Cut)
+}
+
 // ---------------------------------------------------------------- pid identity
 
 /// The OS start time of `pid` in ms since the epoch, read std-only: on Linux from `/proc` (`stat` field 22 plus the boot
@@ -1617,6 +1713,7 @@ pub fn process_age_ms(pid: u64) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn evidence_is_not_exportable() {
@@ -1843,6 +1940,286 @@ mod tests {
         let r = read_manifest(&dir, "t-1").unwrap();
         assert!(r.is_clean());
         assert!(r.live.iter().any(|e| e.id == "a"), "the retried add is live: {:?}", r.live);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // ---------------------------------------------------------------- harness recover --apply: the torn tail cut
+
+    const RAW: &[u8] = b"{\"v\":1,\"op\":\"add\"";
+
+    /// A scratch layout for the cut tests: the fault layout, a quarantine folder, and the manifest with a
+    /// 17-byte raw tail appended by hand. Gives the base folder, the manifest dir and the park.
+    fn cut_base(tag: &str) -> (PathBuf, PathBuf, TailPark) {
+        let (base, dir) = fault_base(tag);
+        fs::create_dir_all(base.join("q")).unwrap();
+        let mut f = OpenOptions::new().append(true).open(manifest_file(&dir, "t-1")).unwrap();
+        f.write_all(RAW).unwrap();
+        let park = TailPark::new(base.join("q"), "t-1");
+        (base, dir, park)
+    }
+
+    /// `@recover/t-1` under the quarantine folder of `base`.
+    fn park_dir(base: &Path) -> PathBuf {
+        base.join("q").join("@recover").join("t-1")
+    }
+
+    #[test]
+    fn cut_manifest_tail_parks_the_raw_tail_then_cuts_it() {
+        let (base, dir, mut park) = cut_base("cut-ok");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        let ahead = planted[..planted.len() - RAW.len()].to_vec();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap(), Cut::Cut);
+        let frag = park_dir(&base).join("manifest-1000.frag");
+        assert_eq!(fs::read(&frag).unwrap(), RAW, "the park file holds the tail");
+        assert_eq!(fs::metadata(&frag).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&file).unwrap(), ahead, "the manifest is its bytes ahead of the tail");
+        assert!(read_manifest(&dir, "t-1").unwrap().is_clean());
+        // The twin of the torn state: a writer appends again.
+        apply(&dir, "t-1", &Op::AddPort { id: "n", port: 8080 }, 5).unwrap();
+        assert_eq!(read_manifest(&dir, "t-1").unwrap().live.len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// (a) The read-back of the park file differs from the tail: nothing is cut, the refusal is the one the
+    /// command maps to exit 2.
+    #[test]
+    fn cut_refuses_wrong_readback() {
+        let (base, dir, mut park) = cut_base("cut-readback");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        SEAM.with(|s| s.borrow_mut().wrong_readback = true);
+        let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("read back")), "{e}");
+        assert_eq!(fs::read(&file).unwrap(), planted, "the manifest is not shortened");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// (b) The lock is held to the cut: a second handle opened between the compare and the cut gets
+    /// would-block, and the step took the lock once (a step that lets it go and takes it again in that
+    /// gap counts two).
+    #[test]
+    fn cut_holds_lock_to_the_cut() {
+        let (base, dir, mut park) = cut_base("cut-lock");
+        SEAM.with(|s| {
+            s.borrow_mut().before_cut = Some(Box::new(|file: &Path| {
+                let second = OpenOptions::new().read(true).write(true).open(file).unwrap();
+                assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock was let go ahead of the cut");
+            }))
+        });
+        let takes = crate::events::cut_lock_takes();
+        let r = cut_manifest_tail(&dir, "t-1", &mut park, 1000);
+        assert!(SEAM.with(|s| s.borrow().before_cut.is_none()), "the hook ran");
+        assert_eq!(crate::events::cut_lock_takes(), takes + 1, "the step took the lock once");
+        assert_eq!(r.unwrap(), Cut::Cut);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The manifest is read under the writer lock: while another handle holds the lock with an in-flight
+    /// half line, `cut_manifest_tail` waits on the lock and reads after the writer finishes the line and
+    /// drops the lock, seeing a clean manifest. Moving the read ahead of `lock_for_cut` reads the half
+    /// line and fails.
+    #[test]
+    fn cut_reads_under_the_writer_lock() {
+        let (base, dir) = fault_base("cut-read-lock");
+        fs::create_dir_all(base.join("q")).unwrap();
+        let file = manifest_file(&dir, "t-1");
+        let ahead = fs::read(&file).unwrap();
+        let full = Line::AddPort { ticket: "t-1".to_string(), id: "n".to_string(), port: 8080, ts_ms: 5 }.encode().unwrap();
+        let (head, rest) = full.as_bytes().split_at(full.len() / 2);
+        let mut holder = OpenOptions::new().append(true).open(&file).unwrap();
+        holder.lock().unwrap();
+        holder.write_all(head).unwrap();
+        let rest_owned = rest.to_vec();
+        crate::events::set_on_lock_wait(Box::new(move || {
+            holder.write_all(&rest_owned).unwrap();
+            drop(holder);
+        }));
+        let mut park = TailPark::new(base.join("q"), "t-1");
+        let r = cut_manifest_tail(&dir, "t-1", &mut park, 1000);
+        assert!(!crate::events::on_lock_wait_pending(), "the lock-wait hook ran");
+        assert_eq!(r.unwrap(), Cut::Clean);
+        let want = [ahead.as_slice(), full.as_bytes()].concat();
+        assert_eq!(fs::read(&file).unwrap(), want, "the completed line stayed intact");
+        assert!(!base.join("q").join("@recover").exists(), "no park folder was made");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// (c) A clean manifest and one whose tail decodes as a whole line of the ticket: no park file, the bytes unchanged.
+    #[test]
+    fn cut_leaves_clean_and_whole_record_tails() {
+        let (base, dir) = fault_base("cut-keep");
+        fs::create_dir_all(base.join("q")).unwrap();
+        let mut park = TailPark::new(base.join("q"), "t-1");
+        let file = manifest_file(&dir, "t-1");
+        apply(&dir, "t-1", &Op::AddPort { id: "n", port: 8080 }, 5).unwrap();
+        let clean = fs::read(&file).unwrap();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap(), Cut::Clean);
+        assert_eq!(fs::read(&file).unwrap(), clean);
+        assert!(!base.join("q").join("@recover").exists(), "a clean file makes no park folder");
+
+        let whole = Line::Remove { ticket: "t-1".to_string(), id: "n".to_string(), ts_ms: 9 }.encode().unwrap().trim_end().to_string();
+        let mut with_tail = clean.clone();
+        with_tail.extend_from_slice(whole.as_bytes());
+        fs::write(&file, &with_tail).unwrap();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap(), Cut::WholeRecord);
+        assert_eq!(fs::read(&file).unwrap(), with_tail, "a whole-record tail is kept");
+        assert!(!base.join("q").join("@recover").exists(), "a whole-record tail makes no park folder");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_refuses_a_manifest_that_changed_length_under_the_lock() {
+        let (base, dir, mut park) = cut_base("cut-grown");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        SEAM.with(|s| {
+            s.borrow_mut().before_cut = Some(Box::new(|file: &Path| {
+                OpenOptions::new().append(true).open(file).unwrap().write_all(b"x").unwrap();
+            }))
+        });
+        let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("length")), "{e}");
+        let mut want = planted;
+        want.push(b'x');
+        assert_eq!(fs::read(&file).unwrap(), want, "nothing was cut");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_refuses_a_manifest_that_holds_nothing_but_a_fragment() {
+        let (base, dir, mut park) = cut_base("cut-fragment");
+        let file = manifest_file(&dir, "t-1");
+        fs::write(&file, RAW).unwrap();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err(), CutError::FragmentOnly);
+        assert_eq!(fs::read(&file).unwrap(), RAW, "the fragment is kept");
+        assert!(!base.join("q").join("@recover").exists(), "no park folder was made");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_refuses_to_overwrite_a_park_file() {
+        let (base, dir, mut park) = cut_base("cut-taken");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        fs::create_dir_all(park_dir(&base)).unwrap();
+        fs::write(park_dir(&base).join("manifest-1000.frag"), b"planted").unwrap();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err(), CutError::Taken);
+        assert_eq!(fs::read(park_dir(&base).join("manifest-1000.frag")).unwrap(), b"planted", "the planted park file keeps its bytes");
+        assert_eq!(fs::read(&file).unwrap(), planted, "the manifest is not cut");
+        // The twin: a free name parks and cuts.
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1001).unwrap(), Cut::Cut);
+        assert_eq!(fs::read(park_dir(&base).join("manifest-1001.frag")).unwrap(), RAW);
+        assert_eq!(fs::read(&file).unwrap(), &planted[..planted.len() - RAW.len()]);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_answers_busy_while_a_writer_holds_the_lock() {
+        let (base, dir, mut park) = cut_base("cut-busy");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        let path = file.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            f.lock().unwrap();
+            held_tx.send(()).unwrap();
+            free_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let e = cut_manifest_tail_wait(&dir, "t-1", &mut park, 1000, 40).unwrap_err();
+        free_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(e, CutError::Busy);
+        assert_eq!(fs::read(&file).unwrap(), planted, "a busy manifest is not cut");
+        assert!(!base.join("q").join("@recover").exists(), "a busy manifest makes no park folder");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_answers_corrupt_for_a_complete_bad_line() {
+        let (base, dir, mut park) = cut_base("cut-corrupt");
+        let file = manifest_file(&dir, "t-1");
+        let clean = fs::read(&file).unwrap();
+        let planted = [clean, b"{\"v\":1,\"op\":\"nope\"}\n".to_vec(), RAW.to_vec()].concat();
+        fs::write(&file, &planted).unwrap();
+        assert_eq!(cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap(), Cut::Corrupt);
+        assert_eq!(fs::read(&file).unwrap(), planted, "corruption is reported, not repaired");
+        assert!(!base.join("q").join("@recover").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cut_refuses_a_manifest_that_is_a_link() {
+        let (base, dir, mut park) = cut_base("cut-link");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        let real = base.join("elsewhere.jsonl");
+        fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("symbolic link")), "{e}");
+        assert_eq!(fs::read(&real).unwrap(), planted, "the link target is not cut");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A failed sync after `set_len` answers `CutError::SyncAfterCut` and prints that the manifest was
+    /// cut and its sync failed; a failed `set_len` leaves the file uncut and answers `CutError::Copy`.
+    #[test]
+    fn cut_reports_sync_failure_after_cut() {
+        let (base, dir, mut park) = cut_base("cut-sync");
+        let file = manifest_file(&dir, "t-1");
+        let planted = fs::read(&file).unwrap();
+        let ahead = planted[..planted.len() - RAW.len()].to_vec();
+        SEAM.with(|s| s.borrow_mut().fail_sync = true);
+        let e = cut_manifest_tail(&dir, "t-1", &mut park, 1000).unwrap_err();
+        assert!(SEAM.with(|s| !s.borrow().fail_sync), "the sync fault fired");
+        assert_eq!(e, CutError::SyncAfterCut("other error".to_string()));
+        assert_eq!(fs::read(&file).unwrap(), ahead, "the manifest is cut");
+        assert_eq!(fs::read(park_dir(&base).join("manifest-1000.frag")).unwrap(), RAW, "the park file holds the tail");
+
+        #[cfg(unix)]
+        {
+            fs::write(&file, &planted).unwrap();
+            let base_c = base.canonicalize().unwrap();
+            let cfg = base_c.join("config.yaml");
+            fs::write(&cfg, "repos:\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\nshadow:\n  p1a_cap: 1\n  p4a_cap: 1\n  d2a_cap: 1\n  p7_cap: 1\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\nlanes:\n  count: 2\nfriction:\n  inbox: /placeholder/friction-inbox.jsonl\nfactory:\n  design_tier: T3\n").unwrap();
+            SEAM.with(|s| s.borrow_mut().fail_sync = true);
+            let got = crate::recover::recover_apply_at(
+                "t-1",
+                &base_c.join("man"),
+                &base_c.join("lanes"),
+                cfg.to_str().unwrap(),
+                &base_c.join("events.jsonl"),
+                Path::new("/bin/kill"),
+                crate::recover::ApplyOptions { quarantine_dir: &base_c.join("q"), ts_ms: 1001 },
+            )
+            .unwrap();
+            assert_eq!(got.line, None);
+            assert_eq!(got.code, 2);
+            assert_eq!(got.reason, "recover: the manifest was cut, but its sync failed (other error)");
+            assert_eq!(fs::read(&file).unwrap(), ahead, "the manifest is cut");
+
+            // Twin: a failed `set_len` leaves the file uncut and prints `manifest not cut`.
+            fs::write(&file, &planted).unwrap();
+            SEAM.with(|s| s.borrow_mut().fail_cut_back = true);
+            let got = crate::recover::recover_apply_at(
+                "t-1",
+                &base_c.join("man"),
+                &base_c.join("lanes"),
+                cfg.to_str().unwrap(),
+                &base_c.join("events.jsonl"),
+                Path::new("/bin/kill"),
+                crate::recover::ApplyOptions { quarantine_dir: &base_c.join("q"), ts_ms: 1002 },
+            )
+            .unwrap();
+            assert_eq!(got.line, None);
+            assert_eq!(got.code, 2);
+            assert!(got.reason.starts_with("recover: manifest not cut: "), "{}", got.reason);
+            assert_eq!(fs::read(&file).unwrap(), planted, "the manifest is not cut");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 

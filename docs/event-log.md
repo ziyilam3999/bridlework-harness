@@ -97,7 +97,7 @@ Every event belongs to exactly one run, named by its `run_id`.
 ## Writing
 
 - The writer opens the file in append mode (creating it if absent), takes an exclusive lock on it, checks the last byte, writes the whole line with ONE write, then calls `sync_all`. Success means the line is on disk.
-- If the log ends in a torn tail, the writer **refuses** and changes nothing. It never repairs the tail and never self-heals: appending onto a fragment would fuse a new event into garbage. Recovery of a torn tail is a separate, explicit step that is not built yet.
+- If the log ends in a torn tail, the writer **refuses** and changes nothing. It does not repair the tail and does not self-heal: appending onto a fragment would fuse a new event into garbage. The repair of a torn tail is a separate, explicit step: `harness recover <ticket> --apply` (docs/recover.md) copies the tail to the quarantine `@recover` folder, reads the copy back, and cuts the tail under the writer lock.
 - The writer's check is tail-only. It does not validate the rest of the log, so a corrupt middle is caught by `verify` and `list`, not by `append`.
 - A line over 4096 bytes, a bad token, or a bad log path (a directory, or a path that resolves outside the root) is refused and writes nothing.
 - A failed write never turns a cap's refusal into a pass. The command exits non-zero and prints `EVENT NOT RECORDED` on stderr.

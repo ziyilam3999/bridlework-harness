@@ -5,12 +5,15 @@
 //! one liveness (and if alive, identity) probe per live `process` entry, the supervisor's own probes
 //! (`supervisor.rs`).
 //!
-//! It WRITES NOTHING: no file is created, cut, appended or removed, no supervisor lock file is made (the
-//! supervisor lock opens with create, so `recover` never takes it), and no process is signalled. The only
-//! locks are the shared lock of the manifest read and the lanes dir lock, both held on handles opened for
-//! reading and released when the read ends. Repair is not here: a torn tail is reported (a later step,
-//! ticket `p2c-recover-cut`, not built, is to cut it) and a corrupt file is reported (`state=unknown`,
-//! exit 2), never repaired.
+//! Without `--apply` it WRITES NOTHING: no file is created, cut, appended or removed, no supervisor lock
+//! file is made (the supervisor lock opens with create, so `recover` takes it at no time), and no process
+//! is signalled. The locks it takes are the shared lock of the manifest read and the lanes dir lock, both
+//! held on handles opened for reading and released when the read ends. A torn tail is reported here. A
+//! corrupt file is reported (`state=unknown`, exit 2) with or without `--apply`, and is not repaired.
+//!
+//! With `--apply` (`recover_apply_at`), a raw torn tail may be cut (`manifest::cut_manifest_tail`, then
+//! `events::cut_log_tail`): read under the writer lock, copied to `<quarantine-dir>/@recover/<ticket>/`,
+//! read back and compared, then cut (see `docs/recover.md`).
 //!
 //! The state rule, in order: a corrupt manifest or log gives `unknown` and exit 2; a torn manifest or log
 //! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run or failed
@@ -21,20 +24,32 @@
 //! keeps the line from being printed (a missing manifest, a symbolic link where a file is expected, a lanes
 //! dir that cannot be read, a bad command line) is exit 2 with no stdout line.
 
-use crate::events;
+use crate::events::{self, Cut, CutError};
 use crate::lane::{self, Record};
 use crate::manifest::{self, Target};
 use crate::supervisor::{probe_alive_at, probe_identity, Identity, Liveness};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const USAGE: &str = "usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>";
+pub const USAGE: &str = "usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]";
 
 /// The absolute-path kill helper the supervisor's probes use (never through PATH).
 const KILL_HELPER: &str = "/bin/kill";
 
-const OPTIONS: [&str; 4] = ["manifest-dir", "lanes-dir", "config", "log"];
+/// The options of `harness recover` that take a value, in the order `USAGE` prints them:
+/// - `--manifest-dir <absolute-dir>`: the folder holding `<ticket>.jsonl`.
+/// - `--lanes-dir <absolute-dir>`: the lanes dir `harness lane` reads and writes.
+/// - `--config <file>`: the config source, read the way the lane verbs read it.
+/// - `--log <absolute-file>`: the event log of the ticket.
+/// - `--quarantine-dir <absolute-dir>`: the quarantine dir a cut parks the tails in (with `--apply`).
+/// - `--ts-ms <n>`: a non-negative integer that names the park files; the wall clock in ms when not given.
+const OPTIONS: [&str; 6] = ["manifest-dir", "lanes-dir", "config", "log", "quarantine-dir", "ts-ms"];
+
+/// The options of `harness recover` that take no value:
+/// - `--apply`: cut a raw torn tail of the manifest, then of the log (`docs/recover.md`).
+const FLAGS: [&str; 1] = ["apply"];
 
 // ---------------------------------------------------------------- the answer
 
@@ -297,10 +312,10 @@ fn reason_of(manifest: &manifest::ManifestRead, mshape: Shape, log: &events::Log
     format!("recover: {} process entries could not be classified", counts.unknown)
 }
 
-/// Read the state of `ticket` and build its line. `helper` is the ABSOLUTE path of the kill helper the
-/// probes run (the command passes `/bin/kill`; a test passes a path where nothing exists).
+/// Read the state of `ticket`, build its line and give the two file shapes with it (`recover_apply_at`
+/// decides on them). `helper` is the ABSOLUTE path of the kill helper the probes run.
 /// `Err` is the message after `harness: error: `: nothing is printed on stdout and the exit is 2.
-pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &str, log: &Path, helper: &Path) -> Result<Verdict, String> {
+fn read_state(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &str, log: &Path, helper: &Path) -> Result<(Verdict, Shape, Shape), String> {
     if !lane::ticket_id_ok(ticket) {
         return Err("the ticket id must be 1 to 128 plain characters (letters, digits, '.', '_', '-'), not starting with '.'".to_string());
     }
@@ -357,34 +372,204 @@ pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &
         counts.unknown,
         state.as_str()
     );
-    Ok(Verdict { line, code, reason })
+    Ok((Verdict { line, code, reason }, mshape, lshape))
+}
+
+/// Read the state of `ticket` and build its line, writing nothing. `helper` is the ABSOLUTE path of the kill
+/// helper the probes run (the command passes `/bin/kill`; a test passes a path where nothing exists).
+/// `Err` is the message after `harness: error: `: nothing is printed on stdout and the exit is 2.
+pub fn recover_at(ticket: &str, manifest_dir: &Path, lanes_dir: &Path, config: &str, log: &Path, helper: &Path) -> Result<Verdict, String> {
+    read_state(ticket, manifest_dir, lanes_dir, config, log, helper).map(|(v, _, _)| v)
+}
+
+/// The stderr line of `--apply` when a torn tail decodes as a whole line of its file.
+const WHOLE_RECORD: &str = "recover: a whole-record tail is not cut; see docs/recover.md";
+
+/// What one `--apply` run answers: the stdout line (`None` when the run stops with no line), the exit code
+/// and the stderr line (empty when the run prints none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub line: Option<String>,
+    pub code: i32,
+    pub reason: String,
+}
+
+impl From<Verdict> for Applied {
+    fn from(v: Verdict) -> Applied {
+        Applied { line: Some(v.line), code: v.code, reason: v.reason.unwrap_or_default() }
+    }
+}
+
+/// `--quarantine-dir`: an existing real folder. One that is missing or unreadable, a link or a file is `Err`
+/// naming the option and no path. The answer is the canonical folder, which is not `/`.
+fn real_dir(flag: &str, arg: &Path) -> Result<PathBuf, String> {
+    let meta = std::fs::symlink_metadata(arg).map_err(|_| format!("{flag} is missing or unreadable"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{flag} must be a real directory (a link is refused)"));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{flag} must be a real directory (a file is refused)"));
+    }
+    let canon = arg.canonicalize().map_err(|_| format!("{flag} cannot be resolved"))?;
+    if canon == Path::new("/") {
+        return Err(format!("{flag} may not be the filesystem root"));
+    }
+    Ok(canon)
+}
+
+/// The two options of `--apply`: `quarantine_dir` is the quarantine dir the tails are parked in
+/// (`<quarantine-dir>/@recover/<ticket>/`), and `ts_ms` names the park files (`manifest-<ts_ms>.frag`,
+/// `log-<ts_ms>.frag`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApplyOptions<'a> {
+    pub quarantine_dir: &'a Path,
+    pub ts_ms: u64,
+}
+
+/// One cut step of `recover_apply_at`: the file's name in its stderr lines, whether its tail was raw when the
+/// state was read, and the cut itself.
+type CutStep<'a> = (&'a str, bool, &'a dyn Fn(&mut events::TailPark) -> Result<Cut, CutError>);
+
+/// `harness recover <ticket> --apply`: the state read as `recover_at` reads it, then the cut of a raw torn
+/// tail (the manifest's, then the log's), then the state read again. `options` are the two options of the cut;
+/// `helper` is as for `recover_at`.
+///
+/// Order of a run:
+/// 1. `options.quarantine_dir` must be an existing real folder: else `Err` (exit 2, no stdout line).
+/// 2. The state is read. A corrupt manifest or log answers that read's line, code 2 and stderr line. A torn
+///    tail that decodes as a whole line of its file answers the line, code 3 and `WHOLE_RECORD`; nothing
+///    is cut.
+/// 3. A raw torn manifest tail is cut, then a raw torn log tail. A file that is not torn is not opened for
+///    a cut.
+/// 4. The state is read again and answers.
+///
+/// `CutError::Busy` with nothing cut is code 3 with no stdout line (`recover: the manifest is busy; nothing
+/// cut`, `recover: the log is busy; nothing cut`). Other `CutError`s are code 2 with no stdout line. When the
+/// log step fails the manifest stays cut with its park file, and a busy log is then code 2
+/// (`recover: log not cut: a writer holds the lock`). A file that reads corrupt under the lock answers the
+/// state read again.
+pub fn recover_apply_at(
+    ticket: &str,
+    manifest_dir: &Path,
+    lanes_dir: &Path,
+    config: &str,
+    log: &Path,
+    helper: &Path,
+    options: ApplyOptions<'_>,
+) -> Result<Applied, String> {
+    let ApplyOptions { quarantine_dir, ts_ms } = options;
+    let quarantine = real_dir("--quarantine-dir", quarantine_dir)?;
+    let (seen, mshape, lshape) = read_state(ticket, manifest_dir, lanes_dir, config, log, helper)?;
+    let again = || read_state(ticket, manifest_dir, lanes_dir, config, log, helper).map(|(v, _, _)| Applied::from(v));
+    if seen.code == 2 {
+        return Ok(Applied::from(seen));
+    }
+    let (whole, raw) = (Shape::Torn { parsable: true }, Shape::Torn { parsable: false });
+    if mshape == whole || lshape == whole {
+        return Ok(Applied { line: Some(seen.line), code: 3, reason: WHOLE_RECORD.to_string() });
+    }
+    let log_folder = log.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("/")).to_path_buf();
+    let cuts: [CutStep<'_>; 2] = [
+        ("manifest", mshape == raw, &|park| manifest::cut_manifest_tail(manifest_dir, ticket, park, ts_ms)),
+        ("log", lshape == raw, &|park| events::cut_log_tail(&log_folder, log, park, ts_ms)),
+    ];
+    let mut park = events::TailPark::new(quarantine, ticket);
+    // Set when the manifest step has cut: a failed log step then says `log not cut:` at code 2.
+    let mut after_cut = false;
+    // The read that answers a log or manifest found corrupt or whole under the lock.
+    let reread = |after_cut: bool| {
+        again().or_else(|e| if after_cut { Ok(Applied { line: None, code: 2, reason: format!("recover: log not cut: {e}") }) } else { Err(e) })
+    };
+    for (what, torn, cut) in cuts {
+        if !torn {
+            continue;
+        }
+        let answer = cut(&mut park);
+        let cut_now = answer == Ok(Cut::Cut);
+        match next_of(what, answer, after_cut) {
+            Next::GoOn => {}
+            Next::Again => return reread(after_cut),
+            Next::WholeRecord => {
+                return reread(after_cut).map(|a| if a.line.is_some() { Applied { code: 3, reason: WHOLE_RECORD.to_string(), ..a } } else { a });
+            }
+            Next::Stop(code, reason) => return Ok(Applied { line: None, code, reason }),
+        }
+        after_cut |= cut_now;
+    }
+    again()
+}
+
+/// What one cut step's answer makes an `--apply` run do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Next {
+    /// On to the next step (the tail was cut, or the file read clean under the lock).
+    GoOn,
+    /// The file reads corrupt under the lock: the state is read again and answers.
+    Again,
+    /// The tail decodes as a whole line of its file under the lock: the state read again, code 3, `WHOLE_RECORD`.
+    WholeRecord,
+    /// The run stops with no stdout line.
+    Stop(i32, String),
+}
+
+/// The step after one cut step of `--apply` (`what` is `manifest` or `log`): a cut or a clean file goes on;
+/// a file corrupt under the lock answers the state read again; a whole-record tail is code 3; busy is code 3,
+/// or code 2 (`log not cut:`) when `after_cut` says the manifest step has cut; other `CutError`s are code 2.
+fn next_of(what: &str, r: Result<Cut, CutError>, after_cut: bool) -> Next {
+    match r {
+        Ok(Cut::Cut) | Ok(Cut::Clean) => Next::GoOn,
+        Ok(Cut::Corrupt) => Next::Again,
+        Ok(Cut::WholeRecord) => Next::WholeRecord,
+        Err(CutError::Busy) if !after_cut => Next::Stop(3, format!("recover: the {what} is busy; nothing cut")),
+        Err(CutError::FragmentOnly) => Next::Stop(2, format!("recover: the {what} holds nothing but a fragment; not cut")),
+        Err(CutError::SyncAfterCut(m)) => Next::Stop(2, format!("recover: the {what} was cut, but its sync failed ({m})")),
+        Err(e) => Next::Stop(2, format!("recover: {what} not cut: {e}")),
+    }
 }
 
 // ---------------------------------------------------------------- command entry
 
-/// One parsed `harness recover` command line: the ticket and the four options, each at most once, kept as
-/// the raw strings. `Err` names the bad option, or says the ticket is missing or repeated.
-fn parse_args(a: &[String]) -> Result<(String, std::collections::HashMap<String, String>), String> {
+/// One parsed `harness recover` command line. `Err` names the bad option, or says the ticket is missing or
+/// repeated.
+struct Args {
+    ticket: String,
+    /// The options that take a value, by name, kept as the raw strings.
+    options: std::collections::HashMap<String, String>,
+    /// The flags that were given.
+    flags: Vec<String>,
+}
+
+/// Parse a `harness recover` command line: the ticket, the six options that take a value and the one flag,
+/// at most once apiece. `Err` names the bad option, or says the ticket is missing or repeated.
+fn parse_args(a: &[String]) -> Result<Args, String> {
     let mut pos: Option<String> = None;
-    let mut m = std::collections::HashMap::new();
+    let mut options = std::collections::HashMap::new();
+    let mut flags: Vec<String> = Vec::new();
     let mut it = a.iter();
     while let Some(arg) = it.next() {
         if let Some(name) = arg.strip_prefix("--") {
-            if !OPTIONS.contains(&name) {
+            if !OPTIONS.contains(&name) && !FLAGS.contains(&name) {
                 return Err(format!("unknown option {arg}"));
             }
-            let value = it.next().ok_or_else(|| format!("{arg} is missing its value"))?;
-            if m.insert(name.to_string(), value.clone()).is_some() {
-                return Err(format!("{arg} was given twice"));
+            if FLAGS.contains(&name) {
+                if flags.iter().any(|f| f == name) {
+                    return Err(format!("{arg} was given twice"));
+                }
+                flags.push(name.to_string());
+            } else {
+                let value = it.next().ok_or_else(|| format!("{arg} is missing its value"))?;
+                if options.insert(name.to_string(), value.clone()).is_some() {
+                    return Err(format!("{arg} was given twice"));
+                }
             }
         } else if pos.replace(arg.clone()).is_some() {
             return Err("more than one ticket given".to_string());
         }
     }
-    Ok((pos.ok_or("a ticket is required")?, m))
+    Ok(Args { ticket: pos.ok_or("a ticket is required")?, options, flags })
 }
 
-/// An absolute path option (`--manifest-dir`, `--lanes-dir`, `--log`): not empty, absolute, and not spelled
+/// An absolute path option (`--manifest-dir`, `--lanes-dir`, `--log`, `--quarantine-dir`): not empty, absolute, and not spelled
 /// with a trailing `/` or a `.` or `..` part, which can resolve through a symbolic link at the end of the
 /// path (the rule `harness lane` applies to `--lanes-dir`).
 fn path_option(m: &std::collections::HashMap<String, String>, k: &str) -> Result<PathBuf, String> {
@@ -402,14 +587,25 @@ fn path_option(m: &std::collections::HashMap<String, String>, k: &str) -> Result
     Ok(p)
 }
 
-/// `harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>`.
-/// Exit 0 for `active`, `held`, `parked` and `inactive`. Writes nothing.
+/// `--ts-ms`: digits, at most 20 of them (the length of `u64::MAX`); a value that does not fit is out of
+/// range. The wall clock in ms when not given.
+fn ts_ms(m: &std::collections::HashMap<String, String>) -> Result<u64, String> {
+    match m.get("ts-ms") {
+        None => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).map_err(|_| "the clock is before the epoch".to_string()),
+        Some(s) if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) => Err("--ts-ms must be a non-negative integer".to_string()),
+        Some(s) => s.parse::<u64>().map_err(|_| "--ts-ms is out of range".to_string()),
+    }
+}
+
+/// `harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>
+/// [--quarantine-dir <absolute-dir> [--apply]] [--ts-ms <n>]`.
+/// Exit 0 for `active`, `held`, `parked` and `inactive`. Writes nothing without `--apply`.
 pub fn recover_cmd(a: &[String]) -> i32 {
     let fail = |m: &str| {
         eprintln!("harness: error: {m}");
         2
     };
-    let (ticket, m) = match parse_args(a) {
+    let Args { ticket, options: m, flags } = match parse_args(a) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{USAGE}");
@@ -434,13 +630,34 @@ pub fn recover_cmd(a: &[String]) -> i32 {
         Some(c) => c,
         None => return fail("--config is required"),
     };
-    match recover_at(&ticket, &manifest_dir, &lanes_dir, config, &log, Path::new(KILL_HELPER)) {
-        Ok(v) => {
-            println!("{}", v.line);
-            if let Some(r) = v.reason {
-                eprintln!("{r}");
+    let apply = flags.iter().any(|f| f == "apply");
+    let quarantine_dir = match (m.get("quarantine-dir"), apply) {
+        (Some(_), _) => match path_option(&m, "quarantine-dir") {
+            Ok(p) => Some(p),
+            Err(e) => return fail(&e),
+        },
+        (None, true) => return fail("--quarantine-dir is required with --apply"),
+        (None, false) => None,
+    };
+    let ts_ms = match ts_ms(&m) {
+        Ok(t) => t,
+        Err(e) => return fail(&e),
+    };
+    let helper = Path::new(KILL_HELPER);
+    // The cut runs on the `--apply` flag alone: `--quarantine-dir` or `--ts-ms` without it changes nothing.
+    let answer = match (apply, quarantine_dir) {
+        (true, Some(q)) => recover_apply_at(&ticket, &manifest_dir, &lanes_dir, config, &log, helper, ApplyOptions { quarantine_dir: &q, ts_ms }),
+        _ => recover_at(&ticket, &manifest_dir, &lanes_dir, config, &log, helper).map(Applied::from),
+    };
+    match answer {
+        Ok(a) => {
+            if let Some(line) = a.line {
+                println!("{line}");
             }
-            v.code
+            if !a.reason.is_empty() {
+                eprintln!("{}", a.reason);
+            }
+            a.code
         }
         Err(e) => fail(&e),
     }
@@ -504,5 +721,79 @@ mod tests {
         assert_eq!(decide(Shape::Torn { parsable: true }, Shape::Corrupt, Counts { live: 1, dead: 0, unknown: 1 }, "1"), (State::Unknown, 2));
         assert_eq!(decide(Shape::Corrupt, Shape::Torn { parsable: false }, Counts::default(), "none"), (State::Unknown, 2));
         assert_eq!(decide(Shape::Corrupt, Shape::Torn { parsable: true }, Counts { live: 1, dead: 0, unknown: 1 }, "1"), (State::Unknown, 2));
+    }
+
+    /// One cut step's answer and what the run does with it: the code and the one stderr line of a stopped run.
+    #[test]
+    fn a_cut_step_answer_maps_to_its_next_step() {
+        let stop = |code: i32, reason: &str| Next::Stop(code, reason.to_string());
+        let park = |m: &str| Err(CutError::Park(m.to_string()));
+        let copy = |m: &str| Err(CutError::Copy(m.to_string()));
+        // The manifest step names the manifest.
+        for (r, want) in [
+            (Ok(Cut::Cut), Next::GoOn),
+            (Ok(Cut::Clean), Next::GoOn),
+            (Ok(Cut::Corrupt), Next::Again),
+            (Ok(Cut::WholeRecord), Next::WholeRecord),
+            (Err(CutError::Busy), stop(3, "recover: the manifest is busy; nothing cut")),
+            (Err(CutError::FragmentOnly), stop(2, "recover: the manifest holds nothing but a fragment; not cut")),
+            (Err(CutError::Taken), stop(2, "recover: manifest not cut: a park file of that name is there and is not overwritten")),
+            (park("@recover is a link"), stop(2, "recover: manifest not cut: @recover is a link")),
+            (park("@recover/<ticket> is not a folder"), stop(2, "recover: manifest not cut: @recover/<ticket> is not a folder")),
+            (copy("the manifest changed length under the lock"), stop(2, "recover: manifest not cut: the manifest changed length under the lock")),
+            (copy("the copy read back different from the tail"), stop(2, "recover: manifest not cut: the copy read back different from the tail")),
+            (Err(CutError::Invalid("ticket".to_string())), stop(2, "recover: manifest not cut: ticket")),
+        ] {
+            assert_eq!(next_of("manifest", r.clone(), false), want, "{r:?}");
+        }
+        // The log step names the log: busy with nothing cut is code 3, a failed step is code 2.
+        for (r, want) in [
+            (Ok(Cut::Cut), Next::GoOn),
+            (Ok(Cut::Clean), Next::GoOn),
+            (Ok(Cut::Corrupt), Next::Again),
+            (Ok(Cut::WholeRecord), Next::WholeRecord),
+            (Err(CutError::Busy), stop(3, "recover: the log is busy; nothing cut")),
+            (Err(CutError::Taken), stop(2, "recover: log not cut: a park file of that name is there and is not overwritten")),
+            (Err(CutError::SyncAfterCut("other".to_string())), stop(2, "recover: the log was cut, but its sync failed (other)")),
+            (copy("the log changed length under the lock"), stop(2, "recover: log not cut: the log changed length under the lock")),
+        ] {
+            assert_eq!(next_of("log", r.clone(), false), want, "{r:?}");
+        }
+        // A busy log after a manifest cut: "nothing cut" would not be true, so code 2 and `log not cut:`.
+        assert_eq!(next_of("log", Err(CutError::Busy), true), stop(2, "recover: log not cut: a writer holds the lock"));
+        // Busy with nothing cut is the one refusal of a cut step at code 3; the lines above put the rest at code 2.
+        assert!(matches!(next_of("manifest", Err(CutError::Busy), false), Next::Stop(3, _)), "busy is at code 3");
+        // The fixed stderr line of a whole-record tail names the doc that holds the hand fix.
+        assert!(WHOLE_RECORD.starts_with("recover: a whole-record tail is not cut; ") && WHOLE_RECORD.ends_with("see docs/recover.md"));
+        // The park file name is built from the kind, the stamp and the `.frag` suffix.
+        let mut p = events::TailPark::new(PathBuf::from("/placeholder/q"), "t-1");
+        assert!(
+            matches!(p.file("manifest", 1000).unwrap_err(), CutError::Park(ref m) if m.starts_with("@recover could not be made (") && m.ends_with(')')),
+            "a missing quarantine folder makes no park folder"
+        );
+    }
+
+    /// `--ts-ms`: digits are read up to `u64::MAX`, a value past it and anything but digits are refused naming the option.
+    #[test]
+    fn ts_ms_reads_digits_and_refuses_the_rest() {
+        let m = |v: &str| std::collections::HashMap::from([("ts-ms".to_string(), v.to_string())]);
+        assert_eq!(ts_ms(&m("1000")).unwrap(), 1000);
+        assert_eq!(ts_ms(&m("0")).unwrap(), 0);
+        assert_eq!(ts_ms(&m("18446744073709551615")).unwrap(), u64::MAX, "u64::MAX has 20 digits and is read");
+        assert_eq!(ts_ms(&m("18446744073709551616")).unwrap_err(), "--ts-ms is out of range");
+        for (bad, why) in [
+            ("", "--ts-ms must be a non-negative integer"),
+            ("-1", "--ts-ms must be a non-negative integer"),
+            ("soon", "--ts-ms must be a non-negative integer"),
+            ("1_000", "--ts-ms must be a non-negative integer"),
+            (" 1", "--ts-ms must be a non-negative integer"),
+            ("1 ", "--ts-ms must be a non-negative integer"),
+            ("+1", "--ts-ms must be a non-negative integer"),
+            ("\u{0661}\u{0662}\u{0663}", "--ts-ms must be a non-negative integer"),
+            ("184467440737095516150", "--ts-ms must be a non-negative integer"),
+        ] {
+            assert_eq!(ts_ms(&m(bad)).unwrap_err(), why, "{bad:?}");
+        }
+        assert!(ts_ms(&std::collections::HashMap::new()).unwrap() > 1_600_000_000_000, "not given: the wall clock");
     }
 }
