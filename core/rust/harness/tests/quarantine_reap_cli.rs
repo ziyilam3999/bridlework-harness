@@ -8,7 +8,7 @@ use harness::quarantine::Stop;
 use std::cell::Cell;
 use std::fs;
 use std::net::TcpListener;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -492,9 +492,9 @@ fn exit_file(f: &Fix) -> PathBuf {
 
 // ---------------------------------------------------------------- ac01: the moves
 
-/// ac01: the listed `temp_dir`, `log` and `evidence` entries move to one `r-` batch in the fixed order, the
-/// listed work tree stays. Deepest listed path ahead, ties in byte order of the path: the evidence folder,
-/// the `node_modules` link, `Tmp Dir`, the log file, `tmp`.
+/// ac01: the listed `temp_dir`, `log` and `evidence` entries and the listed work tree move to one `r-` batch in
+/// the fixed order (the tree last, by `git worktree move`). Deepest listed path ahead, ties in byte order of the
+/// path: the evidence folder, the `node_modules` link, `Tmp Dir`, the log file, `tmp`, the tree.
 #[test]
 fn reap_moves_manifest_entries() {
     let f = Fix::new(true);
@@ -520,9 +520,9 @@ fn reap_moves_manifest_entries() {
     let node_modules_ahead = names(&node_modules);
     let o = f.reap();
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
-    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=5 crossed=0 left=1\n"));
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=6 crossed=0 left=0\n"));
     no_folder(&f.d, &o);
-    // one `r-` batch holding five items and its journal
+    // one `r-` batch holding six items and its journal
     let batches = f.batches(T1);
     assert_eq!(batches.len(), 1, "exactly one batch");
     let batch = &batches[0];
@@ -533,6 +533,7 @@ fn reap_moves_manifest_entries() {
     assert_eq!(fs::read(batch.join("i-3/note.txt")).unwrap(), b"note bytes", "the temp folder with a space in its name");
     assert_eq!(fs::read(batch.join("i-4")).unwrap(), b"log bytes\nline two\n", "the listed log file");
     assert_eq!(fs::read(batch.join("i-5/scratch.txt")).unwrap(), b"scratch bytes", "tmp, whole");
+    assert_eq!(fs::read(batch.join("i-6/work.txt")).unwrap(), b"uncommitted work", "the uncommitted file of the tree is kept");
     // the node_modules link left the tree as its own item: a link with the same text, the target untouched
     let meta = fs::symlink_metadata(batch.join("i-2")).unwrap();
     assert!(meta.file_type().is_symlink(), "the node_modules item on the shelf is the link itself");
@@ -545,32 +546,35 @@ fn reap_moves_manifest_entries() {
     for gone in [&f.tmp(), &log_file, &wide, &ev, &f.tree().join("node_modules")] {
         assert!(!fs::symlink_metadata(gone).is_ok(), "{gone:?} is gone from the root");
     }
-    // the manifest prints the worktree entry and no other
-    assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())]);
-    // the tree path, its uncommitted file and `git worktree list` are unchanged
-    assert!(f.tree().is_dir(), "the tree path is in place");
-    assert_eq!(fs::read(f.tree().join("work.txt")).unwrap(), b"uncommitted work", "the uncommitted file is kept");
-    assert_eq!(f.worktrees(), worktrees, "git worktree list is unchanged");
-    // the log gained five `quarantined` events with reason `orphan`
+    // the manifest prints no entry
+    assert!(f.list(T1).is_empty(), "no entry is listed: {:?}", f.list(T1));
+    // the tree path left the root; git names the shelved tree and no longer the listed path
+    let tree_line = format!("worktree {}", f.tree().display());
+    assert!(!f.tree().exists(), "the tree path is gone from the root");
+    let now = f.worktrees();
+    assert!(worktrees.contains(&tree_line), "git named the listed tree ahead of the reap: {worktrees:?}");
+    assert!(!now.contains(&format!("{tree_line}\n")), "git no longer names the listed path: {now:?}");
+    assert!(now.contains(&format!("worktree {}\n", batch.join("i-6").display())), "git worktree list names the shelved tree: {now:?}");
+    // the log gained six `quarantined` events with reason `orphan`
     let events = f.quarantined();
-    assert_eq!(events.len(), 5, "five events: {events:?}");
+    assert_eq!(events.len(), 6, "six events: {events:?}");
     assert!(events.iter().all(|l| field(l, "reason") == "orphan" && field(l, "ticket") == T1 && field(l, "repo") == "r-1"), "{events:?}");
     let mut froms = fields(&events, "from");
     froms.sort();
     assert_eq!(
         froms,
-        vec!["t1/evidence/proc/sleep-1.1731000000123".to_string(), "t1/run.log".to_string(), "t1/tmp".to_string(), "t1/tree/node_modules".to_string(), "t1/untokenable/i-3".to_string()],
+        vec!["t1/evidence/proc/sleep-1.1731000000123".to_string(), "t1/run.log".to_string(), "t1/tmp".to_string(), "t1/tree".to_string(), "t1/tree/node_modules".to_string(), "t1/untokenable/i-3".to_string()],
         "the `from` is the listed path from the workspace root; a space is no token"
     );
-    for (from, item) in [("t1/evidence/proc/sleep-1.1731000000123", "i-1"), ("t1/tree/node_modules", "i-2"), ("t1/untokenable/i-3", "i-3"), ("t1/run.log", "i-4"), ("t1/tmp", "i-5")] {
+    for (from, item) in [("t1/evidence/proc/sleep-1.1731000000123", "i-1"), ("t1/tree/node_modules", "i-2"), ("t1/untokenable/i-3", "i-3"), ("t1/run.log", "i-4"), ("t1/tmp", "i-5"), ("t1/tree", "i-6")] {
         let line = events.iter().find(|l| field(l, "from") == from).unwrap_or_else(|| panic!("{from} has an event: {events:?}"));
         assert_eq!(field(line, "to"), format!("{T1}/{name}/{item}"), "the event names its item");
     }
     assert_eq!(code(&run(&["events", "verify", "--log", &s(&f.log)])), 0, "the log verifies");
-    // the batch journal holds five intent lines with the reason and the exact source bytes
+    // the batch journal holds six intent lines with the reason and the exact source bytes
     let journal = fs::read_to_string(batch.join("journal.jsonl")).unwrap();
     let lines: Vec<&str> = journal.lines().collect();
-    assert_eq!(lines.len(), 5, "five intent lines: {journal}");
+    assert_eq!(lines.len(), 6, "six intent lines: {journal}");
     assert!(lines.iter().all(|l| l.contains("\"reason\":\"orphan\"")), "{journal}");
     assert!(journal.contains(&format!("\"item\":\"i-3\",\"src_hex\":\"{}\"", hex(b"t1/Tmp Dir"))), "the journal holds the raw bytes of the source: {journal}");
 }
@@ -596,17 +600,18 @@ fn reap_leaves_unlisted_paths() {
     let other_tmp_ahead = names(&other_tmp);
     let o = f.reap();
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
-    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=1\n"));
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=3 crossed=0 left=0\n"));
     assert_eq!(stamp(&stray), stray_ahead, "the stray file sits at its path with the same bytes and mtime");
     assert_eq!(stamp(&other), other_ahead, "the second ticket's file sits at its path with the same bytes and mtime");
     assert_eq!(names(&other_tmp), other_tmp_ahead, "the second ticket's tmp folder holds what it held");
     assert_eq!(fs::read(&m2).unwrap(), m2_ahead, "the second ticket's manifest is unchanged");
     assert_eq!(f.list(T2).len(), 3, "the second ticket's entries are listed: worktree, tmp, node_modules");
     assert!(f.ws.join(T2).join("tree").join("node_modules").exists(), "the second ticket's link is in place");
-    // the batch holds the two listed items of t1 (the link, and tmp with its file) and nothing else
+    // the batch holds the three listed items of t1 (the link, tmp with its file, and the tree with its `.git`
+    // file) and nothing else
     let batches = f.batches(T1);
     assert_eq!(batches.len(), 1);
-    assert_eq!(names(&batches[0]), vec!["i-1".to_string(), "i-2/scratch.txt".to_string(), "journal.jsonl".to_string()]);
+    assert_eq!(names(&batches[0]), vec!["i-1".to_string(), "i-2/scratch.txt".to_string(), "i-3/.git".to_string(), "i-3/f.txt".to_string(), "journal.jsonl".to_string()]);
     assert_eq!(fs::read(batches[0].join("i-2/scratch.txt")).unwrap(), b"listed scratch");
 }
 
@@ -798,8 +803,8 @@ fn reap_fences() {
         symlink(&f.d, f.d.join("alias")).unwrap();
         let o = f.reap_over(&[("--workspace-root", s(&f.d.join("alias").join("W")))]);
         assert_eq!(code(&o), 0, "stderr: {}", err(&o));
-        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
-        assert!(!f.tmp().exists() && f.tree().is_dir(), "tmp moved, the tree stays");
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
+        assert!(!f.tmp().exists() && !f.tree().exists(), "tmp and the tree moved");
     }
     // (i) a `--workspace-root` that is itself a link
     {
@@ -873,7 +878,7 @@ fn reap_refuses_bad_input() {
         v.truncate(v.len() - 2);
         let o = run_vec(&v);
         assert_eq!(code(&o), 0, "no --ts-ms: {}", err(&o));
-        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
         assert_eq!(other.batches(T1).len(), 1, "one batch, named by the wall clock");
     }
     let mut twice = good.clone();
@@ -1033,7 +1038,6 @@ fn reap_stops_on_claim_between_items() {
     f.add("gone", "temp_dir", &f.root().join("gone-tmp"));
     f.claim(T1);
     f.release(T1);
-    let tree_line = format!("worktree\tworktree\t{}", f.tree().display());
     let claim = {
         let (tf, lanes, cfg) = (f.ticket_file(T1), f.lanes.clone(), f.cfg.clone());
         let scope = f.d.join(format!("scope-{T1}.txt"));
@@ -1082,30 +1086,46 @@ fn reap_stops_on_claim_between_items() {
             other => panic!("expected exit 3, got {:?}", other.map_err(|st| st.1)),
         }
         assert!(done.get(), "the seam ran ahead of the cross-off");
-        assert!(!f.tmp().exists(), "the move ahead of the cross-off happened");
+        assert!(!f.tmp().exists() && !f.tree().exists(), "the moves ahead of the cross-off happened");
         assert_eq!(f.batches(T1).len(), 2, "a second batch");
-        let listed = f.list(T1);
-        assert_eq!(listed, vec![tree_line.clone(), format!("gone\ttemp_dir\t{}", f.root().join("gone-tmp").display())], "the crossed entry is still listed: {listed:?}");
+        assert_eq!(f.list(T1), vec![format!("gone\ttemp_dir\t{}", f.root().join("gone-tmp").display())], "the crossed entry is still listed");
     }
     f.release(T1);
     // run 3: released, the verb handles the rest
     let o = f.reap();
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
-    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=0 crossed=1 left=1\n"));
-    assert_eq!(f.list(T1), vec![tree_line], "the worktree entry and no other");
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=0 crossed=1 left=0\n"));
+    assert!(f.list(T1).is_empty(), "no entry is listed: {:?}", f.list(T1));
     assert_eq!(f.batches(T1).len(), 2, "no batch when nothing moves");
 }
 
 // ---------------------------------------------------------------- ac04: no delete, dead pids crossed off
 
-/// ac04: reap.rs holds no delete call and no signal call, and passes the state rule its probe helper.
+/// ac04: reap.rs holds no delete call and no signal call, passes the state rule its probe helper, and its one git
+/// call is the move: the git words that take a work tree away or rewrite git's records are banned as quoted argv.
 #[test]
 fn reap_has_no_delete_call() {
     let src = fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/quarantine/reap.rs")).expect("reap.rs is committed and utf-8");
-    for banned in ["remove_file", "remove_dir", "delete_listed", "walk_and_delete", "worktree remove", "unlink", "/bin/kill", "libc::kill", "Signal"] {
+    for banned in [
+        "remove_file",
+        "remove_dir",
+        "delete_listed",
+        "walk_and_delete",
+        "worktree remove",
+        "unlink",
+        "/bin/kill",
+        "libc::kill",
+        "Signal",
+        "\"remove\"",
+        "\"prune\"",
+        "\"repair\"",
+        "\"--force\"",
+        "\"-f\"",
+    ] {
         assert!(!src.contains(banned), "reap.rs holds `{banned}`");
     }
     assert!(src.contains("recover::KILL_HELPER"), "reap.rs passes the state rule its probe helper");
+    assert!(src.contains("\"move\""), "reap.rs holds the `worktree move` argv word");
 }
 
 /// The `reap_crosses_dead_process` setup: `sleep 300` started with a port, killed with `kill -9`, its ending
@@ -1124,47 +1144,55 @@ fn dead_process_fixture() -> Fix {
 }
 
 /// What one `reap_crosses_dead_process` case checks after the reap: the line, the remove lines, the events.
-fn check_dead_process_reap(f: &Fix, tree_gone: bool) {
+/// `worktrees_ahead` is the porcelain output taken ahead of the reap. With the tree there, the tree is the fifth
+/// item and its `quarantined` event is written; with the tree gone, the worktree entry is crossed off with the
+/// other three and reap runs no git.
+fn check_dead_process_reap(f: &Fix, tree_gone: bool, worktrees_ahead: &str) {
     let o = f.reap();
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
     // `harness process start` lists three evidence entries ahead of the spawn (supervisor.rs:506) and they are
     // there once the ending is recorded, so they move like the other evidence entries: `tmp` and the three
-    // files are the four items; the process entry, its port entry and `gone` are the three crossed off.
-    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=4 crossed=3 left=1\n"));
+    // files are the four items (five with the tree); the process entry, its port entry and `gone` are the three
+    // crossed off (four with the worktree entry when the tree is gone).
+    let (moved, crossed, count) = if tree_gone { (4, 4, 4) } else { (5, 3, 5) };
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved={moved} crossed={crossed} left=0\n"));
     no_folder(&f.d, &o);
-    let listed = f.list(T1);
-    assert_eq!(listed, vec![format!("worktree\tworktree\t{}", f.tree().display())], "the worktree entry and no other: {listed:?}");
-    // remove lines for the dead process entry, its `<id>.port` entry and the absent `gone` entry
+    assert!(f.list(T1).is_empty(), "no entry is listed: {:?}", f.list(T1));
+    // remove lines for the dead process entry, its `<id>.port` entry, the absent `gone` entry and the worktree
+    // entry (moved or crossed off, it is crossed off the manifest)
     let mfile = fs::read_to_string(f.md.join(format!("{T1}.jsonl"))).unwrap();
-    for id in ["sleep-1", "sleep-1.port", "gone"] {
+    for id in ["sleep-1", "sleep-1.port", "gone", "worktree"] {
         assert!(mfile.contains(&format!("\"op\":\"remove\",\"ticket\":\"t1\",\"id\":\"{id}\"")), "no remove line for {id}");
     }
     assert!(!f.root().join("gone-tmp").exists(), "the absent path was not made");
-    // no `quarantined` event for a crossed entry: the events name the four moved paths alone
+    // no `quarantined` event for a crossed entry: the events name the moved paths alone
     let events = f.quarantined();
-    assert_eq!(events.len(), 4, "four events: {events:?}");
+    assert_eq!(events.len(), count, "{count} events: {events:?}");
     let froms = fields(&events, "from");
     assert_eq!(froms.iter().filter(|x| *x == "t1/tmp").count(), 1, "{froms:?}");
     assert_eq!(froms.iter().filter(|x| x.starts_with("t1/evidence/proc/sleep-1.")).count(), 3, "{froms:?}");
+    assert_eq!(froms.iter().filter(|x| *x == "t1/tree").count(), usize::from(!tree_gone), "the tree has an event when it moved, none when it is gone: {froms:?}");
     assert!(events.iter().all(|l| !l.contains("gone")), "no event for `gone`: {events:?}");
-    assert_eq!(f.batches(T1).len(), 1, "one batch");
+    let batches = f.batches(T1);
+    assert_eq!(batches.len(), 1, "one batch");
+    assert!(!f.tree().exists(), "the tree path is gone from the root");
     if tree_gone {
-        assert!(!f.tree().exists(), "the tree stays removed");
+        assert_eq!(f.worktrees(), worktrees_ahead, "git worktree list is unchanged: reap ran no git");
     } else {
-        assert!(f.tree().is_dir(), "the tree stays in place");
+        assert!(!worktrees_ahead.is_empty() && f.worktrees().contains(&format!("worktree {}\n", batches[0].join("i-5").display())), "git names the shelved tree: {}", f.worktrees());
     }
 }
 
 /// ac04: at state `inactive` the rule counted no live and no unknown entry, so a dead process entry and its
 /// port entry are crossed off with remove lines, and so is a listed path that is not there; none of the three
-/// gets an event. `tmp` moves, the worktree entry stays listed.
+/// gets an event. `tmp` and the work tree move; a work tree that is not there is crossed off the same way, with
+/// no event and no git call.
 #[test]
 fn reap_crosses_dead_process() {
     {
         let f = dead_process_fixture();
         let worktrees = f.worktrees();
-        check_dead_process_reap(&f, false);
-        assert_eq!(f.worktrees(), worktrees, "git worktree list is unchanged");
+        check_dead_process_reap(&f, false, &worktrees);
     }
     // the second case: the tree removed by git ahead of the reap; the worktree entry is still listed
     {
@@ -1172,8 +1200,7 @@ fn reap_crosses_dead_process() {
         git(&f.repo, &["worktree", "remove", &s(&f.tree())]);
         assert!(!f.tree().exists(), "the tree was removed");
         let worktrees = f.worktrees();
-        check_dead_process_reap(&f, true);
-        assert_eq!(f.worktrees(), worktrees, "git worktree list is unchanged");
+        check_dead_process_reap(&f, true, &worktrees);
     }
 }
 
@@ -1261,28 +1288,33 @@ fn stopped(f: &Fix, stop: Point) {
     }
 }
 
-/// What rows (a) to (c) of `reap_rerun_after_stop` hold after the re-run: the worktree entry alone is listed;
-/// two `quarantined` events with reason `orphan` whose `to` values differ and name items on the shelf, one for
-/// the `extra` folder and one for the `tmp` folder; `one.txt` and `scratch.txt` sit once on the shelf,
-/// byte-equal to the originals; the tree is in place and `git worktree list` is unchanged.
+/// What rows (a) to (c) of `reap_rerun_after_stop` hold after the re-run: no entry is listed; three `quarantined`
+/// events with reason `orphan` whose `to` values differ and name items on the shelf, one for the `extra` folder,
+/// one for the `tmp` folder and one for the work tree; `one.txt` and `scratch.txt` sit once on the shelf,
+/// byte-equal to the originals; the tree path left the root and `git worktree list` names the shelved tree in
+/// place of the listed path (`worktrees_ahead` is its output ahead of the re-run).
 fn settled_twice(f: &Fix, worktrees_ahead: &str) -> Vec<String> {
-    assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "the worktree entry and no other");
+    assert!(f.list(T1).is_empty(), "no entry is listed: {:?}", f.list(T1));
     let events = f.quarantined();
-    assert_eq!(events.len(), 2, "exactly two `quarantined` events: {events:?}");
+    assert_eq!(events.len(), 3, "exactly three `quarantined` events: {events:?}");
     assert!(events.iter().all(|l| field(l, "reason") == "orphan" && field(l, "ticket") == T1 && field(l, "repo") == "r-1"), "{events:?}");
     let mut froms = fields(&events, "from");
     froms.sort();
-    assert_eq!(froms, vec!["t1/extra".to_string(), "t1/tmp".to_string()], "{events:?}");
+    assert_eq!(froms, vec!["t1/extra".to_string(), "t1/tmp".to_string(), "t1/tree".to_string()], "{events:?}");
     let tos = fields(&events, "to");
-    assert_ne!(tos[0], tos[1], "the two events name different items: {events:?}");
+    let mut distinct = tos.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "the three events name different items: {events:?}");
     let extra_to = field(events.iter().find(|l| field(l, "from") == "t1/extra").unwrap(), "to");
     let tmp_to = field(events.iter().find(|l| field(l, "from") == "t1/tmp").unwrap(), "to");
+    let tree_to = field(events.iter().find(|l| field(l, "from") == "t1/tree").unwrap(), "to");
     assert_eq!(fs::read(f.q.join(&extra_to).join("one.txt")).unwrap(), b"extra bytes", "the `extra` event names its folder on the shelf");
     assert!(f.q.join(&tmp_to).join("scratch.txt").is_file(), "the `tmp` event names its folder on the shelf: {tmp_to}");
     assert_eq!((count_named(&f.q, "one.txt"), count_named(&f.q, "scratch.txt")), (1, 1), "the two files sit once on the shelf");
     assert_eq!(fs::read(f.q.join(&tmp_to).join("scratch.txt")).unwrap(), b"scratch bytes");
-    assert!(f.tree().is_dir(), "the tree path is in place");
-    assert_eq!(f.worktrees(), worktrees_ahead, "git worktree list is unchanged");
+    assert!(!f.tree().exists(), "the tree path left the root");
+    assert_eq!(f.worktrees(), worktrees_ahead.replace(&f.tree().display().to_string(), &f.q.join(&tree_to).display().to_string()), "git names the shelved tree in place of the listed path");
     tos
 }
 
@@ -1299,46 +1331,50 @@ fn rerun_line(f: &Fix, what: &str, line: &str) -> Output {
 /// is stopped by the library seam at one point of item 2 (`tmp`), one fixture per row; the re-run is the binary.
 #[test]
 fn reap_rerun_after_stop() {
-    let done = |moved: usize, crossed: usize| format!("reap=done ticket={T1} moved={moved} crossed={crossed} left=1");
-    // (a) after the intent line of item 2: the move did not happen, `tmp` moves in a fresh batch
+    let done = |moved: usize, crossed: usize| format!("reap=done ticket={T1} moved={moved} crossed={crossed} left=0");
+    // (a) after the intent line of item 2: the move did not happen, `tmp` moves in a fresh batch (the tree follows
+    // it as the last item)
     {
         let f = rerun_fixture();
         let worktrees = f.worktrees();
         stopped(&f, Point::Intent(1));
-        rerun_line(&f, "row (a)", &done(1, 0));
-        assert_eq!(f.batches(T1).len(), 2, "`extra` in the batch of run 1, `tmp` in a fresh batch");
+        rerun_line(&f, "row (a)", &done(2, 0));
+        assert_eq!(f.batches(T1).len(), 2, "`extra` in the batch of run 1, `tmp` and the tree in a fresh batch");
         let tos = settled_twice(&f, &worktrees);
         assert!(tos[1].ends_with("/i-1"), "`tmp` is item 1 of a fresh batch: {tos:?}");
     }
-    // (b) after the move of item 2: the journal read writes the missing event, the absent rule crosses `tmp`
+    // (b) after the move of item 2: the journal read writes the missing event, the absent rule crosses `tmp`, and
+    // the tree moves in a fresh batch
     {
         let f = rerun_fixture();
         let worktrees = f.worktrees();
         stopped(&f, Point::Move(1));
-        rerun_line(&f, "row (b)", &done(0, 1));
-        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        rerun_line(&f, "row (b)", &done(1, 1));
+        assert_eq!(f.batches(T1).len(), 2, "`tmp` stayed in the batch of run 1, the tree moved in a fresh batch");
         let tos = settled_twice(&f, &worktrees);
         assert!(tos[1].ends_with("/i-2"), "the `tmp` event names item 2 of run 1's batch: {tos:?}");
     }
-    // (c) after the event of item 2: settled, so the absent rule crosses `tmp` and no second event is written
+    // (c) after the event of item 2: settled, so the absent rule crosses `tmp` and no second event is written; the
+    // tree moves in a fresh batch
     {
         let f = rerun_fixture();
         let worktrees = f.worktrees();
         stopped(&f, Point::Event(1));
-        rerun_line(&f, "row (c)", &done(0, 1));
-        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        rerun_line(&f, "row (c)", &done(1, 1));
+        assert_eq!(f.batches(T1).len(), 2, "the tree moved in a fresh batch");
         settled_twice(&f, &worktrees);
     }
-    // (d) after the intent line of item 2, then `tmp` is gone: source and item both absent, crossed with no event
+    // (d) after the intent line of item 2, then `tmp` is gone: source and item both absent, crossed with no event;
+    // the tree moves
     {
         let f = rerun_fixture();
         stopped(&f, Point::Intent(1));
         fs::remove_dir_all(f.tmp()).unwrap();
-        rerun_line(&f, "row (d)", &done(0, 1));
-        assert_eq!(f.list(T1), vec![format!("worktree\tworktree\t{}", f.tree().display())], "the worktree entry and no other");
+        rerun_line(&f, "row (d)", &done(1, 1));
+        assert!(f.list(T1).is_empty(), "no entry is listed: {:?}", f.list(T1));
         let events = f.quarantined();
-        assert_eq!(fields(&events, "from"), vec!["t1/extra".to_string()], "one event, for `extra`: {events:?}");
-        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        assert_eq!(fields(&events, "from"), vec!["t1/extra".to_string(), "t1/tree".to_string()], "two events, for `extra` and the tree: {events:?}");
+        assert_eq!(f.batches(T1).len(), 2, "the tree moved in a fresh batch");
     }
     // (e) after the move of item 2, then a new `tmp` folder is made: source and item both present, exit 3
     {
@@ -1386,9 +1422,9 @@ fn reap_journal_reasons_apart() {
         // the same shelf read by reap: the `b-` batch is not looked at, the reap goes on
         let o = f.reap();
         assert_eq!(code(&o), 0, "reap past a `b-` batch: {}", err(&o));
-        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
         assert_eq!(names(&planted), vec!["i-1".to_string(), "journal.jsonl".to_string()], "the planted batch is untouched");
-        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()]);
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string(), "t1/tree".to_string()]);
     }
     // (3) an `r-` journal of a stopped reap run whose last bytes are a fragment with no newline: skipped, unchanged
     {
@@ -1398,9 +1434,9 @@ fn reap_journal_reasons_apart() {
         let mut bytes = fs::read(&journal).unwrap();
         bytes.extend_from_slice(b"{\"item\":\"i-2\",\"src_hex\":\"74");
         fs::write(&journal, &bytes).unwrap();
-        rerun_line(&f, "row (3)", "reap=done ticket=t1 moved=1 crossed=0 left=1");
+        rerun_line(&f, "row (3)", "reap=done ticket=t1 moved=2 crossed=0 left=0");
         assert_eq!(fs::read(&journal).unwrap(), bytes, "the journal's bytes are unchanged");
-        assert_eq!(fields(&f.quarantined(), "from").len(), 2, "one event per item");
+        assert_eq!(fields(&f.quarantined(), "from").len(), 3, "one event per item: `extra`, `tmp` and the tree");
     }
 }
 
@@ -1413,12 +1449,12 @@ fn sweep_after_reap() {
         fs::write(f.root().join("stray.txt"), b"a stray file").unwrap();
         let o = f.reap();
         assert_eq!(code(&o), 0, "reap: {}", err(&o));
-        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=1\n"));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=3 crossed=0 left=0\n"));
         let batches = f.batches(T1);
         assert_eq!(batches.len(), 1, "one `r-` batch");
         let reap_events = f.quarantined();
         let reap_froms = fields(&reap_events, "from");
-        assert_eq!(reap_froms.len(), 2, "{reap_events:?}");
+        assert_eq!(reap_froms.len(), 3, "{reap_events:?}");
         let reap_snapshot = f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>());
         let o = f.sweep(T1);
         assert_eq!(code(&o), 0, "sweep: {}", err(&o));
@@ -1429,7 +1465,7 @@ fn sweep_after_reap() {
         let sweep_events: Vec<&String> = events.iter().filter(|l| field(l, "to").starts_with(&format!("{T1}/b-"))).collect();
         assert_eq!((sweep_events.len(), field(sweep_events[0], "from"), field(sweep_events[0], "reason")), (1, "t1/stray.txt".to_string(), "unmanifested".to_string()), "{events:?}");
         assert!(sweep_events.iter().all(|l| !reap_froms.contains(&field(l, "from"))), "no sweep event has the `from` of a reap event: {sweep_events:?}");
-        assert_eq!(events.len(), 3, "two reap events, one sweep event, no duplicate: {events:?}");
+        assert_eq!(events.len(), 4, "three reap events, one sweep event, no duplicate: {events:?}");
         assert_eq!(code(&run(&["events", "verify", "--log", &s(&f.log)])), 0, "the log verifies");
     }
     // (2) after a reap stopped by the seam after the move of item 2: the sweep leaves the `r-` batch and the log
@@ -1446,8 +1482,8 @@ fn sweep_after_reap() {
         assert_eq!(f.snapshot(&batches.iter().map(|p| p.as_path()).collect::<Vec<_>>()), reap_snapshot, "the `r-` batch is unchanged");
         assert_eq!(fs::read(&f.log).unwrap(), log_ahead, "the log gains no event");
         let worktrees = f.worktrees();
-        rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=0 crossed=1 left=1");
-        assert_eq!(f.batches(T1).len(), 1, "no new batch");
+        rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=1 crossed=1 left=0");
+        assert_eq!(f.batches(T1).len(), 2, "`tmp` stayed in the batch of run 1, the tree moved in a fresh batch");
         settled_twice(&f, &worktrees);
     }
 }
@@ -1459,11 +1495,11 @@ fn reap_settled_intent_is_skipped() {
     let f = Fix::new(false);
     let o = f.reap();
     assert_eq!(code(&o), 0, "reap: {}", err(&o));
-    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+    assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
     fs::create_dir_all(f.tmp()).unwrap();
     fs::write(f.tmp().join("later.txt"), b"a later leftover").unwrap();
     let ahead = f.snapshot(&[&f.root(), &f.q, &f.logs]);
-    rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=0 crossed=0 left=1");
+    rerun_line(&f, "the re-run", "reap=done ticket=t1 moved=0 crossed=0 left=0");
     assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "the new folder sits where it was made, and nothing was written");
 }
 
@@ -1609,10 +1645,10 @@ fn reap_journal_reader_refusals() {
             fs::remove_file(planted.join("journal.jsonl")).unwrap();
         }
         let planted_ahead = f.snapshot(&[&planted]);
-        rerun_line(&f, what, "reap=done ticket=t1 moved=1 crossed=0 left=1");
+        rerun_line(&f, what, "reap=done ticket=t1 moved=2 crossed=0 left=0");
         assert_eq!(f.snapshot(&[&planted]), planted_ahead, "{what}: the planted batch is untouched");
         assert!(f.q.join(T1).join(name).join("i-1").is_file(), "{what}: the planted item stays where it was");
-        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string()], "{what}: one event, for `tmp`");
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string(), "t1/tree".to_string()], "{what}: one event for `tmp` and one for the tree");
         assert_eq!(f.batches(T1).len(), if name.starts_with("r-") { 2 } else { 1 }, "{what}: one new batch");
     }
     // (i) a hand-planted `r-` batch whose source `t1/gone` no entry lists: nothing to cross, the event is written
@@ -1622,10 +1658,10 @@ fn reap_journal_reader_refusals() {
         plant(&f, T1, "r-1-1-0", intent_line("i-1", b"t1/gone", "orphan").as_bytes(), Some(b"on the shelf"));
         let o = f.reap();
         assert_eq!(code(&o), 0, "{}", err(&o));
-        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=1 crossed=0 left=1\n"));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
         let mut froms = fields(&f.quarantined(), "from");
         froms.sort();
-        assert_eq!(froms, vec!["t1/gone".to_string(), "t1/tmp".to_string()], "the event of the settled item and the event of `tmp`");
+        assert_eq!(froms, vec!["t1/gone".to_string(), "t1/tmp".to_string(), "t1/tree".to_string()], "the event of the settled item and the events of `tmp` and the tree");
     }
     // (j) a source whose parent is a regular file (stat error other than not-found): exit 3, nothing moved, no event
     {
@@ -1639,5 +1675,77 @@ fn reap_journal_reader_refusals() {
         assert!(f.quarantined().is_empty(), "no `quarantined` event");
         assert_eq!(f.snapshot(&[&f.root(), &f.q, &f.logs]), ahead, "nothing moved, nothing written");
         no_folder(&f.d, &o);
+    }
+}
+
+// ---------------------------------------------------------------- p2c-reap-b2b: the work tree
+
+/// ac03 (p2c-reap-b2b): a link at the tree path stops reap at the plan step, ahead of the batch, and the git call
+/// runs no command named by the repo's config. The fixture lists `tmp` (item i-1) and the work tree (item i-2),
+/// holds `scratch.txt` in `tmp`, and has the lane claimed and released; one fixture per row.
+#[test]
+fn reap_tree_path_fence() {
+    let fixture = || {
+        let f = Fix::new(false);
+        fs::write(f.tmp().join("scratch.txt"), b"scratch bytes").unwrap();
+        f.claim(T1);
+        f.release(T1);
+        f
+    };
+    // (1) a link to a live linked tree outside the roots: the tree moved there by git, then a link to it made at
+    // the tree path. (2) A dangling link: the tree removed by git, then a link to a path outside the roots that
+    // is not there made at the tree path.
+    for dangling in [false, true] {
+        let f = fixture();
+        let what = if dangling { "row (2), a dangling link" } else { "row (1), a link to a live tree" };
+        let moved = f.outside.join("tree");
+        if dangling {
+            git(&f.repo, &["worktree", "remove", &s(&f.tree())]);
+        } else {
+            git(&f.repo, &["worktree", "move", &s(&f.tree()), &s(&moved)]);
+        }
+        assert!(!f.tree().exists(), "{what}: the tree path is free");
+        symlink(if dangling { f.outside.join("none") } else { moved }, f.tree()).unwrap();
+        let root = f.root();
+        let dirs = [root.as_path(), f.q.as_path(), f.outside.as_path()];
+        let ahead = f.snapshot(&dirs);
+        let worktrees = f.worktrees();
+        let o = f.reap();
+        let text = refused(&o, 3, what);
+        assert!(text.contains("work tree"), "{what}: the refusal names the work tree: {text}");
+        assert!(f.no_batch(), "{what}: no batch was made");
+        assert_eq!(f.snapshot(&dirs), ahead, "{what}: the ticket root, the quarantine dir and the outside folder hold what they held");
+        assert_eq!(f.worktrees(), worktrees, "{what}: git worktree list is unchanged");
+        assert!(f.tmp().join("scratch.txt").is_file(), "{what}: `tmp` is in place");
+        assert_eq!(
+            f.list(T1),
+            vec![format!("worktree\tworktree\t{}", f.tree().display()), format!("tmp\ttemp_dir\t{}", f.tmp().display())],
+            "{what}: the worktree and tmp entries are still listed"
+        );
+        assert!(f.quarantined().is_empty(), "{what}: no `quarantined` event");
+        no_folder(&f.d, &o);
+    }
+    // (3) a planted fsmonitor: the test's git calls are made ahead of the plant, then a script outside the roots
+    // that makes a mark file and exits 1 is set as `core.fsmonitor` of the repo the tree reads. The move does not
+    // run it (the call turns the fsmonitor off).
+    {
+        let f = fixture();
+        let (mark, script) = (f.outside.join("MARK"), f.outside.join("fsm.sh"));
+        fs::write(&script, format!("#!/bin/sh\ntouch {}\nexit 1\n", mark.display())).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // the one git call of the plant, made with the fsmonitor off itself
+        git(&f.tree(), &["-c", "core.fsmonitor=false", "config", "core.fsmonitor", &s(&script)]);
+        let o = f.reap();
+        assert_eq!(code(&o), 0, "row (3): exit {} with stderr {}", code(&o), err(&o));
+        assert_eq!(out(&o), format!("reap=done ticket={T1} moved=2 crossed=0 left=0\n"));
+        no_folder(&f.d, &o);
+        // ahead of any later git call: the script did not run
+        assert!(!mark.exists(), "row (3): the fsmonitor script ran");
+        assert!(f.list(T1).is_empty(), "row (3): no entry is listed: {:?}", f.list(T1));
+        assert!(!f.tree().exists(), "row (3): the tree path left the root");
+        let batches = f.batches(T1);
+        assert_eq!(batches.len(), 1, "row (3): one batch");
+        assert_eq!(names(&batches[0]), vec!["i-1/scratch.txt".to_string(), "i-2/.git".to_string(), "i-2/f.txt".to_string(), "journal.jsonl".to_string()], "row (3): `tmp`, then the tree with its git record");
+        assert_eq!(fields(&f.quarantined(), "from"), vec!["t1/tmp".to_string(), "t1/tree".to_string()], "row (3): one event for `tmp` and one for the tree");
     }
 }

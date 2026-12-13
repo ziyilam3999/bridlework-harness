@@ -1,8 +1,8 @@
 //! `harness quarantine sweep`, `delete-listed`, `drop-build` and `put` (std only, Unix): P1B-13, ticket #156; drop-build: build-output-drop; put: quarantine-put.
 //! `put` moves one item onto the shelf with a label written first; it removes nothing.
 //! `reap` (child module `reap.rs`) reads the manifest the other way round: for a crashed ticket whose state is
-//! `inactive` it carries what the manifest DOES list (a listed work tree stays for a later ticket) and crosses the
-//! entries off; a path the manifest does not name is not looked at. Reap reads its own `r-` journals back in step
+//! `inactive` it carries what the manifest DOES list (a listed work tree moves too, by `git worktree move`) and
+//! crosses the entries off; a path the manifest does not name is not looked at. Reap reads its own `r-` journals back in step
 //! (5), after the state check, the manifest and the fences, ahead of the chains, with its own reason rule; the
 //! sweep's reconcile reads `b-` names alone, so the two readers stay apart (both take a line's shape from
 //! `parse_intent_shape`).
