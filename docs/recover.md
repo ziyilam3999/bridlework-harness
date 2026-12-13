@@ -2,7 +2,7 @@
 
 `harness recover <ticket>` reads back the run state of one ticket after a crash and prints one line. A crash can leave three engine records behind and no step that reads them back together: the per-ticket resource manifest (`docs/resource-manifest.md`), the lanes dir (`docs/lanes.md`) and the event log (`docs/event-log.md`). `recover` reads all three, probes the pid of every live `process` entry on a clean manifest, and answers one state: `active`, `held`, `parked`, `inactive` or `unknown`.
 
-The verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The only locks are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held only while reading. 
+The verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The only locks are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held only while reading.
 
 Repair is not part of it: a torn tail is reported and left as it is (the cut is a separate step), and a corrupt file is reported (`state=unknown`, exit 2) and left as it is. The orphan reaper (not built) is to call the state rule.
 

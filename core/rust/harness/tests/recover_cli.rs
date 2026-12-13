@@ -510,7 +510,8 @@ fn recover_denied_pid_is_unknown() {
 fn recover_pid_one_is_not_an_entry() {
     // The manifest reader refuses a pid of 1 on a line ("pid must be an integer > 1": signalling it would hit
     // init), so pid 1 can never be a process entry: the writer refuses it, and a line planted with it is
-    // corruption. The Denied case above is built on the lowest pid above 1 instead.
+    // corruption. The Denied case above is built instead on the lowest pid from 2 to 1024 whose `kill -0`
+    // probe answers "not permitted" (a process of another user).
     let seat = seat("pid-one", 4);
     init(&seat, "t");
     let e = manifest::apply(&seat.md, "t", &Op::AddProcess { id: "w", pid: 1, pid_start_ms: 1 }, 9).unwrap_err();
@@ -682,6 +683,7 @@ fn recover_torn_tail_kinds() {
     let cases: Vec<Torn> = vec![
         Torn { what: "raw tail on the manifest", on_manifest: true, tail: raw_manifest.to_vec(), manifest: "torn", frag: "raw", log: "clean", logfrag: "none" },
         Torn { what: "parsable tail on the manifest", on_manifest: true, tail: whole_manifest.trim_end().as_bytes().to_vec(), manifest: "torn", frag: "parsable", log: "clean", logfrag: "none" },
+        Torn { what: "whole line of another ticket on the manifest", on_manifest: true, tail: manifest::Line::Remove { ticket: "other".to_string(), id: "n".to_string(), ts_ms: 9 }.encode().unwrap().trim_end().as_bytes().to_vec(), manifest: "torn", frag: "raw", log: "clean", logfrag: "none" },
         Torn { what: "raw tail on the log", on_manifest: false, tail: raw_log.to_vec(), manifest: "clean", frag: "none", log: "torn", logfrag: "raw" },
         Torn { what: "parsable tail on the log", on_manifest: false, tail: whole_log.trim_end().as_bytes().to_vec(), manifest: "clean", frag: "none", log: "torn", logfrag: "parsable" },
     ];
