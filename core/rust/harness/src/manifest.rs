@@ -1485,7 +1485,6 @@ pub fn apply(dir: &Path, ticket: &str, op: &Op, ts_ms: u64) -> Result<(), Manife
 /// file. A file that holds a fragment and no complete line is refused (`FragmentOnly`): the cut would leave
 /// no root line. A raw tail is copied to `<park folder>/manifest-<ts_ms>.frag` (`events::copy_tail`), the
 /// handle's length is read again and, equal to the length read, the tail is cut back (`cut_back_locked`).
-/// A step that fails cuts nothing and answers `Err`.
 pub fn cut_manifest_tail(dir: &Path, ticket: &str, park: &mut TailPark, ts_ms: u64) -> Result<Cut, CutError> {
     cut_manifest_tail_wait(dir, ticket, park, ts_ms, READ_LOCK_WAIT_MS)
 }

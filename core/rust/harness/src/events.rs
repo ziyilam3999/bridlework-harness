@@ -1484,8 +1484,7 @@ impl CutSeam for CutHooks {
 /// the log is read and classified again: clean is `Clean`, a complete bad line or a log over the cap is
 /// `Corrupt`, a tail that decodes as a whole record is `WholeRecord`; the three cut nothing and make no park
 /// file. A raw tail is copied to `<park folder>/log-<ts_ms>.frag` (`copy_tail`), the handle's length is read
-/// again and, equal to the length read, the tail is cut (the file shortened in place) and synced. A step
-/// that fails cuts nothing and answers `Err`.
+/// again and, equal to the length read, the tail is cut (the file shortened in place) and synced.
 pub fn cut_log_tail(root: &Path, log: &Path, park: &mut TailPark, ts_ms: u64) -> Result<Cut, CutError> {
     cut_log_tail_wait(root, log, park, ts_ms, CUT_LOCK_WAIT_MS)
 }

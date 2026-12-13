@@ -14,7 +14,7 @@
 //! With `--apply` a torn tail that does not decode as a whole line of its file is repaired: read under the
 //! writer lock, copied to `<quarantine-dir>/@recover/<ticket>/`, read back and compared, then cut, the
 //! manifest tail then the log tail (`recover_apply_at`; the two cuts are `manifest::cut_manifest_tail` and
-//! `events::cut_log_tail`). A cut step that fails cuts nothing.
+//! `events::cut_log_tail`).
 //!
 //! The state rule, in order: a corrupt manifest or log gives `unknown` and exit 2; a torn manifest or log
 //! gives `unknown` and exit 3; an entry whose probe proves nothing (the helper could not run or failed

@@ -2,7 +2,7 @@
 
 `harness recover <ticket>` reads back the run state of one ticket after a crash and prints one line. A crash can leave three engine records behind and no step that reads them back together: the per-ticket resource manifest (`docs/resource-manifest.md`), the lanes dir (`docs/lanes.md`) and the event log (`docs/event-log.md`). `recover` reads all three, probes the pid of every live `process` entry on a clean manifest, and answers one state: `active`, `held`, `parked`, `inactive` or `unknown`.
 
-Without `--apply` the verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The locks it takes are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held while reading. With `--apply` one write exists, the cut of a raw torn tail (the section `--apply` below).
+Without `--apply` the verb writes nothing. It creates, cuts, appends and removes no file, it takes no supervisor lock (that lock would create its lock file), and it signals no process. The locks it takes are the shared lock of the manifest read and the lanes dir lock, both taken on handles opened for reading and held while reading. With `--apply` it writes (the section `--apply` below).
 
 A corrupt file is reported (`state=unknown`, exit 2) and left as it is, with or without `--apply`. A torn tail is reported; `--apply` cuts it when it does not decode as a whole line of its file. The orphan reaper (not built) is to call the state rule.
 
@@ -83,7 +83,7 @@ The last four exit 0. A missing log changes none of this: it is reported in `log
 
 ## `--apply`: the cut of a raw torn tail
 
-A torn tail blocks the writer of its file: `harness manifest add` and `harness events append` refuse an append onto it. `--apply` is the repair step, and it is a move: the torn bytes are read under the writer lock, copied to the quarantine `@recover` folder, read back and compared, and then cut, so the bytes are kept. No complete line is changed. A step that fails cuts nothing.
+A torn tail blocks the writer of its file: `harness manifest add` and `harness events append` refuse an append onto it. `--apply` is the repair step, and it is a move: the torn bytes are read under the writer lock, copied to the quarantine `@recover` folder, read back and compared, and then cut, so the bytes are kept. No complete line is changed.
 
 What is cut: a torn tail that does not decode as a whole line of its file (`frag=raw`, `logfrag=raw`).
 
@@ -110,11 +110,11 @@ The cut of one file:
 6. The handle's length is read again and must equal the length read under the lock. A changed length cuts nothing.
 7. The tail is cut: the file is shortened in place, then synced. A compare that wrongly passed could lose a half line, so steps 5 and 6 come ahead of it.
 
-When the manifest cut worked and the log step failed, the manifest stays cut with its park file, the log is unchanged, the exit is 2, nothing is on stdout and the stderr line starts `recover: log not cut:`. When the manifest step failed the log is not touched, the exit is 2 (3 when busy), nothing is on stdout and the stderr line starts `recover: manifest not cut:`.
+When the manifest cut worked and the log step failed, the manifest stays cut with its park file, the log is unchanged. When the manifest step failed the log is not touched.
 
-The park folder: `@recover` and `@recover/<ticket>` are made with mode 0700 when missing and opened with no link follow. A link or a non-folder at one of them is exit 2 (`recover: manifest not cut: @recover is a link`, `... @recover/<ticket> is a link`, `... is not a folder`). A folder that cannot be made (a quarantine dir the user may not write) is exit 2 the same way. The park files stay: no step reads, moves or removes them.
+The park folder: `@recover` and `@recover/<ticket>` are made with mode 0700 when missing and opened with no link follow. A link or a non-folder at one of them is exit 2 (`recover: manifest not cut: @recover is a link`, `... @recover/<ticket> is a link`, `... is not a folder`). A folder that cannot be made (a quarantine dir the user may not write) is exit 2 the same way. The park files stay: no step moves or removes them.
 
-A second run right after a cut reads both files clean and adds no park file. A park file name that is taken can come from a run that stopped between its copy and its cut: the tail is then still on the file and its copy is on the shelf; a run with another `--ts-ms` cuts it.
+A second run right after a cut reads both files clean and adds no park file. A park file name that is taken can come from a run that stopped between its copy and its cut: the tail is then still on the file; a run with another `--ts-ms` cuts it.
 
 ## Exit codes
 
