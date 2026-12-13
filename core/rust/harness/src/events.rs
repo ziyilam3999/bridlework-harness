@@ -6,7 +6,7 @@
 //! trailing newline is a TORN TAIL, reported and never parsed. Writer: one `write()` of the whole line, then `sync_all`;
 //! refuses to append onto a torn tail (it would fuse a new event onto garbage) and refuses an append that would take the
 //! log past `LOG_READ_CAP` (the same cap the reader enforces, so a written log is never made unreadable by its own writer).
-//! Recovery of a torn tail is not here.
+//! The cut of a torn tail is `cut_log_tail`, the repair step `harness recover --apply` runs (`docs/recover.md`).
 //! Kinds: seventeen today — the four base kinds (the PRE-B v2 shape with the run identity) and the thirteen P1b kinds
 //! (payload kinds, no identity fields yet). Each kind's exact key set, value shapes and `v` are declared ONCE in the
 //! kind table below; the reader, the writer and the schema test all consult that table and nothing else.
@@ -1211,6 +1211,321 @@ fn write_locked(f: &mut File, bytes: &[u8], do_sync: bool, cap: u64) -> Result<(
     Ok(())
 }
 
+// ---------------------------------------------------------------- the torn tail cut (harness recover --apply)
+
+/// What a cut step found under the writer's lock. `cut_log_tail` and `manifest::cut_manifest_tail` answer it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// A raw torn tail was copied to its park file, the copy read back equal, and the tail was cut: the file is clean now.
+    Cut,
+    /// The file reads clean: nothing was cut and no park file was made.
+    Clean,
+    /// A complete line does not decode, or the file is over its cap: nothing was cut. Corruption is reported, not repaired.
+    Corrupt,
+    /// The torn tail decodes as a whole record (its write landed, its newline did not): nothing was cut.
+    WholeRecord,
+}
+
+/// Why a cut step cut nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CutError {
+    /// The ticket id is not a plain token.
+    Invalid(String),
+    /// A writer held the lock past the bounded wait.
+    Busy,
+    /// The manifest holds a fragment and no complete line, so a cut would leave no root line.
+    FragmentOnly,
+    /// A park file of that name is there: it is not overwritten.
+    Taken,
+    /// `@recover` or `@recover/<ticket>` is a link or not a folder, or could not be made or opened.
+    Park(String),
+    /// The copy step failed, the copy read back different from the tail, or the file changed length under the lock.
+    Copy(String),
+}
+
+impl fmt::Display for CutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CutError::Invalid(m) | CutError::Park(m) | CutError::Copy(m) => write!(f, "{m}"),
+            CutError::Busy => write!(f, "a writer holds the lock"),
+            CutError::FragmentOnly => write!(f, "the manifest holds nothing but a fragment"),
+            CutError::Taken => write!(f, "a park file of that name is there and is not overwritten"),
+        }
+    }
+}
+
+impl std::error::Error for CutError {}
+
+/// How long a cut step waits for a writer's exclusive lock, the reader's own limit (`manifest.rs`,
+/// `READ_LOCK_WAIT_MS`).
+const CUT_LOCK_WAIT_MS: u64 = 10000;
+
+/// Where a cut tail is parked: `<quarantine-dir>/@recover/<ticket>/`. The two folders are made with mode 0700
+/// when missing, at the cut that needs them, and kept after that. `@` is outside the ticket token alphabet, so the
+/// sweep makes no folder of that name. `quarantine` is an existing real folder: the command checks it.
+pub struct TailPark {
+    quarantine: PathBuf,
+    ticket: String,
+    dir: Option<PathBuf>,
+}
+
+impl TailPark {
+    pub fn new(quarantine: PathBuf, ticket: &str) -> TailPark {
+        TailPark { quarantine, ticket: ticket.to_string(), dir: None }
+    }
+
+    /// The park folder `<quarantine-dir>/@recover/<ticket>/`, made when missing. A link or a non-folder
+    /// at `@recover` or at `@recover/<ticket>` is a refusal.
+    pub fn dir(&mut self) -> Result<&Path, CutError> {
+        if self.dir.is_none() {
+            let made = self.make()?;
+            self.dir = Some(made);
+        }
+        Ok(self.dir.as_deref().unwrap_or_else(|| unreachable!("the park folder was set")))
+    }
+
+    /// Make and check the two park folders; the ticket folder's path. A link or a non-folder at
+    /// `@recover` or at `@recover/<ticket>` is a refusal.
+    fn make(&self) -> Result<PathBuf, CutError> {
+        if !token_ok(&self.ticket) {
+            return Err(CutError::Invalid("the ticket id must be a plain token (lowercase letters, digits, '-', '_', '.'; not empty, not '.' or '..')".to_string()));
+        }
+        let at = park_folder(&self.quarantine.join("@recover"), "@recover")?;
+        park_folder(&at.join(&self.ticket), "@recover/<ticket>")
+    }
+
+    /// The path of a park file: `<park folder>/<what>-<ts_ms>.frag`.
+    pub(crate) fn file(&mut self, what: &str, ts_ms: u64) -> Result<PathBuf, CutError> {
+        Ok(self.dir()?.join(format!("{what}-{ts_ms}.frag")))
+    }
+}
+
+/// One park folder: made with mode 0700 when missing, then opened with no link follow. A link or a non-folder
+/// is an `Err` naming the place (`what`), no path.
+fn park_folder(p: &Path, what: &str) -> Result<PathBuf, CutError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let bad = |m: String| CutError::Park(format!("{what} {m}"));
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => return Err(bad("is a link".to_string())),
+        Ok(m) if !m.is_dir() => return Err(bad("is not a folder".to_string())),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(p).map_err(|e| bad(format!("could not be made ({})", e.kind())))?;
+        }
+        Err(e) => return Err(bad(format!("cannot be examined ({})", e.kind()))),
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::open_flags::O_DIRECTORY | crate::open_flags::OPEN_NOFOLLOW_NONBLOCK)
+        .open(p)
+        .map_err(|_| bad("cannot be opened as a folder (a link is refused)".to_string()))?;
+    if !f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(bad("is not a folder".to_string()));
+    }
+    Ok(p.to_path_buf())
+}
+
+/// Open the file a cut step is to cut: a no-follow stat names a regular file that is no link, the open follows
+/// no link and blocks on no fifo, and the handle must be that regular file. `what` names the file in a refusal.
+pub(crate) fn open_for_cut(path: &Path, what: &str) -> Result<File, CutError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let bad = |m: &str| CutError::Copy(format!("{what} {m}"));
+    let seen = fs::symlink_metadata(path).map_err(|_| bad("cannot be inspected"))?;
+    if seen.file_type().is_symlink() {
+        return Err(bad("is a symbolic link"));
+    }
+    if !seen.is_file() {
+        return Err(bad("is not a regular file"));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(crate::open_flags::OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)
+        .map_err(|_| bad("cannot be opened for the cut"))?;
+    let md = f.metadata().map_err(|_| bad("cannot be inspected through its handle"))?;
+    if !md.is_file() || (md.dev(), md.ino()) != (seen.dev(), seen.ino()) {
+        return Err(bad("changed between the check and the open"));
+    }
+    Ok(f)
+}
+
+/// Take the exclusive lock a writer of the module takes, retrying `try_lock` on a short sleep until `wait_ms`
+/// passes: then `Busy`, nothing written. A lock error other than would-block is a `Copy` refusal at once.
+pub(crate) fn lock_for_cut(f: &File, wait_ms: u64) -> Result<(), CutError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        match f.try_lock() {
+            Ok(()) => {
+                #[cfg(test)]
+                CUT_LOCK_TAKES.with(|c| c.set(c.get() + 1));
+                return Ok(());
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(CutError::Busy);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(CutError::Copy(format!("its lock cannot be taken ({})", e.kind()))),
+        }
+    }
+}
+
+/// The test hooks of the copy-compare-cut step, so the compare and the held lock can go red (see the `SEAM`
+/// of `manifest.rs` and `CUT_SEAM` here). `NoSeam` is the release build's: it changes nothing.
+pub(crate) trait CutSeam {
+    /// Applied to the bytes read back from the park file, ahead of the compare with the tail.
+    fn readback(&self, bytes: Vec<u8>) -> Vec<u8> {
+        bytes
+    }
+
+    /// Run under the lock, between the compare and the cut.
+    fn before_cut(&self, _file: &Path) {}
+}
+
+/// The release build's hooks: none.
+#[cfg(not(test))]
+pub(crate) struct NoSeam;
+
+#[cfg(not(test))]
+impl CutSeam for NoSeam {}
+
+/// Copy `tail` to `dest` and prove the copy: an exclusive create at mode 0600 (a file that is there is not
+/// overwritten), one write, the file and its folder synced, then `dest` is read again and compared with the
+/// tail. The torn file is not touched here. An `Err` names the step that failed.
+pub(crate) fn copy_tail(tail: &[u8], dest: &Path, seam: &dyn CutSeam) -> Result<(), CutError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let copy = |what: &str, e: std::io::Error| CutError::Copy(format!("the tail could not be copied: {what} ({})", e.kind()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(crate::open_flags::OPEN_NOFOLLOW_NONBLOCK)
+        .open(dest)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => CutError::Taken,
+            _ => copy("the park file cannot be made", e),
+        })?;
+    f.write_all(tail).map_err(|e| copy("the write failed", e))?;
+    sync(&f).map_err(|e| copy("the file sync failed", e))?;
+    File::open(dest.parent().unwrap_or(Path::new("."))).map_err(|e| copy("the folder sync failed", e))?.sync_all().map_err(|e| copy("the folder sync failed", e))?;
+    let mut back = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::open_flags::OPEN_NOFOLLOW_NONBLOCK)
+        .open(dest)
+        .map_err(|e| copy("the park file cannot be read back", e))?
+        .read_to_end(&mut back)
+        .map_err(|e| copy("the park file cannot be read back", e))?;
+    if seam.readback(back) != tail {
+        return Err(CutError::Copy("the copy read back different from the tail".to_string()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hooks of the torn tail cut, one-shot, thread_local for the reason `manifest.rs` gives its `SEAM`.
+    static CUT_SEAM: std::cell::RefCell<CutSeamState> = std::cell::RefCell::new(CutSeamState::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times `lock_for_cut` took the lock on this thread. A cut step takes it once and holds it to
+    /// the cut; a step that lets it go and takes it again counts two.
+    static CUT_LOCK_TAKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The count of `CUT_LOCK_TAKES`; the unit tests of both cut steps compare it around a cut.
+#[cfg(test)]
+pub(crate) fn cut_lock_takes() -> usize {
+    CUT_LOCK_TAKES.with(|c| c.get())
+}
+
+#[cfg(test)]
+type BeforeCut = Box<dyn FnOnce(&Path) + Send>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct CutSeamState {
+    /// Make the read-back of the park file differ from the tail.
+    wrong_readback: bool,
+    /// Run under the lock, between the compare and the cut.
+    before_cut: Option<BeforeCut>,
+}
+
+/// The test build's hooks; see `CUT_SEAM`.
+#[cfg(test)]
+struct CutHooks;
+
+#[cfg(test)]
+impl CutSeam for CutHooks {
+    fn readback(&self, mut bytes: Vec<u8>) -> Vec<u8> {
+        if CUT_SEAM.with(|s| std::mem::take(&mut s.borrow_mut().wrong_readback)) {
+            if let Some(last) = bytes.last_mut() {
+                *last ^= 1;
+            }
+        }
+        bytes
+    }
+
+    fn before_cut(&self, file: &Path) {
+        if let Some(f) = CUT_SEAM.with(|s| std::mem::take(&mut s.borrow_mut().before_cut)) {
+            f(file);
+        }
+    }
+}
+
+/// Cut the raw torn tail of the log at `log`: the repair step `harness recover --apply` runs. The tail and
+/// its length are not given: the log is read again under the lock. The path goes through `check_log_path`
+/// with `root` the log's folder; the file is opened with no link follow (`open_for_cut`) and the exclusive
+/// lock a writer of this module takes is taken with a bounded wait (`Busy`: nothing written). Under the lock
+/// the log is read and classified again: clean is `Clean`, a complete bad line or a log over the cap is
+/// `Corrupt`, a tail that decodes as a whole record is `WholeRecord`; the three cut nothing and make no park
+/// file. A raw tail is copied to `<park folder>/log-<ts_ms>.frag` (`copy_tail`), the handle's length is read
+/// again and, equal to the length read, the tail is cut (the file shortened in place) and synced. A step
+/// that fails cuts nothing and answers `Err`.
+pub fn cut_log_tail(root: &Path, log: &Path, park: &mut TailPark, ts_ms: u64) -> Result<Cut, CutError> {
+    cut_log_tail_wait(root, log, park, ts_ms, CUT_LOCK_WAIT_MS)
+}
+
+/// `cut_log_tail` with the lock wait as a parameter: the command passes `CUT_LOCK_WAIT_MS` and unit tests
+/// a short one, so no switch exists in a release build.
+fn cut_log_tail_wait(root: &Path, log: &Path, park: &mut TailPark, ts_ms: u64, wait_ms: u64) -> Result<Cut, CutError> {
+    let io = |what: &str, e: std::io::Error| CutError::Copy(format!("the log {what} ({})", e.kind()));
+    let path = check_log_path(root, log).map_err(|e| CutError::Copy(e.to_string()))?;
+    let mut f = open_for_cut(&path, "the log file")?;
+    lock_for_cut(&f, wait_ms)?;
+    let mut bytes = Vec::new();
+    (&mut f).take(LOG_READ_CAP + 1).read_to_end(&mut bytes).map_err(|e| io("cannot be read under the lock", e))?;
+    if bytes.len() as u64 > LOG_READ_CAP {
+        return Ok(Cut::Corrupt);
+    }
+    let read = parse_log(&bytes);
+    if read.corrupt.is_some() {
+        return Ok(Cut::Corrupt);
+    }
+    let Some(t) = read.torn_tail else { return Ok(Cut::Clean) };
+    let tail = &bytes[bytes.len() - t.bytes..];
+    if std::str::from_utf8(tail).ok().and_then(|s| Record::decode(s).ok()).is_some() {
+        return Ok(Cut::WholeRecord);
+    }
+    let dest = park.file("log", ts_ms)?;
+    #[cfg(test)]
+    let seam: &dyn CutSeam = &CutHooks;
+    #[cfg(not(test))]
+    let seam: &dyn CutSeam = &NoSeam;
+    copy_tail(tail, &dest, seam)?;
+    seam.before_cut(&path);
+    if f.metadata().map_err(|e| io("cannot be measured under the lock", e))?.len() != bytes.len() as u64 {
+        return Err(CutError::Copy("the log changed length under the lock".to_string()));
+    }
+    f.set_len((bytes.len() - t.bytes) as u64).map_err(|e| io("could not be cut", e))?;
+    sync(&f).map_err(|e| io("cut, but its sync failed", e))?;
+    Ok(Cut::Cut)
+}
+
 // ---------------------------------------------------------------- run identity (v2)
 
 fn now_ms() -> u64 {
@@ -1324,6 +1639,7 @@ fn append_under_run_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1476,6 +1792,205 @@ mod tests {
         fs::write(t.log(), b"{\"v\":1").unwrap();
         assert_eq!(append(&t.0, &t.log(), &ev(Kind::Escalation, 1)).unwrap_err(), AppendError::TornTail);
         assert_eq!(fs::read(t.log()).unwrap(), b"{\"v\":1");
+    }
+
+    // harness recover --apply: the cut of a raw torn tail
+
+    /// A park whose quarantine folder exists.
+    fn park(t: &Tmp) -> TailPark {
+        fs::create_dir_all(t.0.join("q")).unwrap();
+        TailPark::new(t.0.join("q"), "t-1")
+    }
+
+    /// The log with its three lines and a 9-byte raw tail appended by hand; the bytes ahead of the tail.
+    fn torn(t: &Tmp) -> Vec<u8> {
+        let ahead = three(t);
+        let mut f = OpenOptions::new().append(true).open(t.log()).unwrap();
+        f.write_all(b"{\"v\":2,\"k").unwrap();
+        ahead
+    }
+
+    const RAW: &[u8] = b"{\"v\":2,\"k";
+
+    #[test]
+    fn cut_log_tail_parks_the_raw_tail_then_cuts_it() {
+        let t = Tmp::new();
+        let ahead = torn(&t);
+        let mut p = park(&t);
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::Cut);
+        let frag = t.0.join("q").join("@recover").join("t-1").join("log-1000.frag");
+        assert_eq!(fs::read(&frag).unwrap(), RAW, "the park file holds the tail");
+        assert_eq!(fs::metadata(&frag).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(t.log()).unwrap(), ahead, "the log is its bytes ahead of the tail");
+        assert!(read_log(&t.log()).unwrap().is_clean());
+        append(&t.0, &t.log(), &ev(Kind::Escalation, 9)).unwrap();
+        assert_eq!(read_log(&t.log()).unwrap().events.len(), 4, "the writer appends again");
+    }
+
+    /// (a) The read-back of the park file differs from the tail: nothing is cut, the refusal is the one the
+    /// command maps to exit 2.
+    #[test]
+    fn cut_refuses_wrong_readback() {
+        let t = Tmp::new();
+        torn(&t);
+        let planted = fs::read(t.log()).unwrap();
+        let mut p = park(&t);
+        CUT_SEAM.with(|s| s.borrow_mut().wrong_readback = true);
+        let e = cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap_err();
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("read back")), "{e}");
+        assert_eq!(fs::read(t.log()).unwrap(), planted, "the log is not shortened");
+    }
+
+    /// (b) The lock taken for the read is held to the cut: a second handle opened between the compare and the
+    /// cut gets would-block, and the step took the lock once (a step that lets it go and takes it again in
+    /// that gap counts two).
+    #[test]
+    fn cut_holds_lock_to_the_cut() {
+        let t = Tmp::new();
+        torn(&t);
+        let mut p = park(&t);
+        CUT_SEAM.with(|s| {
+            s.borrow_mut().before_cut = Some(Box::new(|file: &Path| {
+                let second = OpenOptions::new().read(true).write(true).open(file).unwrap();
+                assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock was let go ahead of the cut");
+            }))
+        });
+        let takes = cut_lock_takes();
+        let r = cut_log_tail(&t.0, &t.log(), &mut p, 1000);
+        assert!(CUT_SEAM.with(|s| s.borrow().before_cut.is_none()), "the hook ran");
+        assert_eq!(cut_lock_takes(), takes + 1, "the step took the lock once");
+        assert_eq!(r.unwrap(), Cut::Cut);
+    }
+
+    /// (c) A clean log and a log whose tail decodes as a whole record: no park file, the bytes unchanged.
+    #[test]
+    fn cut_leaves_clean_and_whole_record_tails() {
+        let t = Tmp::new();
+        let clean = three(&t);
+        let mut p = park(&t);
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::Clean);
+        assert_eq!(fs::read(t.log()).unwrap(), clean);
+        assert!(!t.0.join("q").join("@recover").exists(), "a clean log makes no park folder");
+
+        let whole = ev(Kind::Escalation, 1).encode().unwrap().trim_end().to_string();
+        let mut with_tail = clean.clone();
+        with_tail.extend_from_slice(whole.as_bytes());
+        fs::write(t.log(), &with_tail).unwrap();
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::WholeRecord);
+        assert_eq!(fs::read(t.log()).unwrap(), with_tail, "a whole-record tail is kept");
+        assert!(!t.0.join("q").join("@recover").exists(), "a whole-record tail makes no park folder");
+    }
+
+    #[test]
+    fn cut_refuses_a_log_that_changed_length_under_the_lock() {
+        let t = Tmp::new();
+        torn(&t);
+        let planted = fs::read(t.log()).unwrap();
+        let mut p = park(&t);
+        CUT_SEAM.with(|s| {
+            s.borrow_mut().before_cut = Some(Box::new(|file: &Path| {
+                OpenOptions::new().append(true).open(file).unwrap().write_all(b"x").unwrap();
+            }))
+        });
+        let e = cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap_err();
+        assert!(matches!(e, CutError::Copy(ref m) if m.contains("length")), "{e}");
+        let now = fs::read(t.log()).unwrap();
+        assert_eq!(&now[..now.len() - 1], planted.as_slice(), "nothing was cut");
+        assert_eq!(&now[now.len() - 1..], b"x");
+        assert_eq!(fs::read_dir(t.0.join("q").join("@recover").join("t-1")).unwrap().count(), 1, "the park file of the refused run stays");
+    }
+
+    #[test]
+    fn cut_refuses_to_overwrite_a_park_file() {
+        let t = Tmp::new();
+        let planted_log = torn(&t);
+        let mut p = park(&t);
+        let dir = p.dir().unwrap().to_path_buf();
+        fs::write(dir.join("log-1000.frag"), b"planted").unwrap();
+        let e = cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap_err();
+        assert_eq!(e, CutError::Taken);
+        assert_eq!(fs::read(dir.join("log-1000.frag")).unwrap(), b"planted", "the planted park file keeps its bytes");
+        assert_eq!(fs::read(t.log()).unwrap().len(), planted_log.len() + RAW.len(), "the log is not cut");
+        // The twin: a free name parks and cuts.
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1001).unwrap(), Cut::Cut);
+        assert_eq!(fs::read(dir.join("log-1001.frag")).unwrap(), RAW);
+        assert_eq!(fs::read(t.log()).unwrap(), planted_log);
+    }
+
+    #[test]
+    fn cut_answers_busy_while_a_writer_holds_the_lock() {
+        let t = Tmp::new();
+        torn(&t);
+        let planted = fs::read(t.log()).unwrap();
+        let mut p = park(&t);
+        let log = t.log();
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let f = OpenOptions::new().read(true).write(true).open(&log).unwrap();
+            f.lock().unwrap();
+            held_tx.send(()).unwrap();
+            free_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let e = cut_log_tail_wait(&t.0, &t.log(), &mut p, 1000, 40).unwrap_err();
+        free_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(e, CutError::Busy);
+        assert_eq!(fs::read(t.log()).unwrap(), planted, "a busy log is not cut");
+        assert!(!t.0.join("q").join("@recover").exists(), "a busy log makes no park folder");
+    }
+
+    #[test]
+    fn cut_answers_corrupt_for_a_complete_bad_line() {
+        let t = Tmp::new();
+        torn(&t);
+        let mut bytes = fs::read(t.log()).unwrap();
+        bytes.extend_from_slice(b"{not json}\n");
+        fs::write(t.log(), &bytes).unwrap();
+        let mut p = park(&t);
+        assert_eq!(cut_log_tail(&t.0, &t.log(), &mut p, 1000).unwrap(), Cut::Corrupt);
+        assert_eq!(fs::read(t.log()).unwrap(), bytes, "corruption is reported, not repaired");
+        assert!(!t.0.join("q").join("@recover").exists());
+    }
+
+    #[test]
+    fn park_refuses_a_link_and_a_file_at_its_two_folders() {
+        let t = Tmp::new();
+        fs::create_dir_all(t.0.join("q")).unwrap();
+        let elsewhere = t.0.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, t.0.join("q").join("@recover")).unwrap();
+        let mut p = TailPark::new(t.0.join("q"), "t-1");
+        assert!(matches!(p.dir().unwrap_err(), CutError::Park(ref m) if m.starts_with("@recover is a link")));
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "the link target gained nothing");
+        fs::remove_file(t.0.join("q").join("@recover")).unwrap();
+        fs::write(t.0.join("q").join("@recover"), b"").unwrap();
+        assert!(matches!(p.dir().unwrap_err(), CutError::Park(ref m) if m.starts_with("@recover is not a folder")));
+        fs::remove_file(t.0.join("q").join("@recover")).unwrap();
+        // The twin: real folders are made and answered.
+        let made = p.dir().unwrap().to_path_buf();
+        assert_eq!(made, t.0.join("q").join("@recover").join("t-1"));
+        // The ticket folder as a link.
+        fs::remove_dir(&made).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &made).unwrap();
+        let mut p2 = TailPark::new(t.0.join("q"), "t-1");
+        assert!(matches!(p2.dir().unwrap_err(), CutError::Park(ref m) if m.starts_with("@recover/<ticket> is a link")));
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "the link target gained nothing");
+        // A ticket id that is not a token names no folder.
+        let mut bad = TailPark::new(t.0.join("q"), "../escape");
+        assert!(matches!(bad.dir().unwrap_err(), CutError::Invalid(_)));
+    }
+
+    #[test]
+    fn park_folders_are_made_with_mode_0700() {
+        let t = Tmp::new();
+        fs::create_dir_all(t.0.join("q")).unwrap();
+        let mut p = TailPark::new(t.0.join("q"), "t-1");
+        let dir = p.dir().unwrap().to_path_buf();
+        assert_eq!(dir, t.0.join("q").join("@recover").join("t-1"));
+        assert_eq!(fs::metadata(t.0.join("q").join("@recover")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     // AC4 unknown schema version

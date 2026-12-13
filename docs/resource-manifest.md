@@ -87,7 +87,7 @@ Exit codes: `0` ok / owned; `1` a torn tail or corruption on a read (`list`, `ve
 - Local disk only; no network filesystem is supported or tested.
 - No tamper evidence: a hand edit that stays schema-valid AND state-valid is not detected. A hash chain is deferred.
 - The lock is advisory: it binds writers that use this module.
-- A crash or power loss in the middle of a write can still leave a torn tail: the cut back runs only in a live process, and after a failed sync the cut back is not proven on disk.
+- A crash or power loss in the middle of a write can still leave a torn tail: the cut back runs in a live process alone, and after a failed sync the cut back is not proven on disk. The repair step is `harness recover <ticket> --apply` (docs/recover.md): it copies the tail to the quarantine `@recover` folder, reads the copy back, and cuts the tail under the writer lock.
 - A writer that holds the lock past 10 seconds (a stuck disk, a stopped process) makes the readers of that ticket refuse as busy; a very slow disk can give a false busy, and `process stop` then signals nothing.
 - Writers wait for the lock without a limit, and so can `process stop`: at the supervisor lock (`<ticket>.proc.lock`, shared with `start`, `check`, `step` and `claim`) and at its own remove step.
 - Containers are not a class at v1 (a later ticket adds them with a `v` bump); screenshots, browser profiles and temp databases are recorded as `temp_dir` or `evidence` paths.

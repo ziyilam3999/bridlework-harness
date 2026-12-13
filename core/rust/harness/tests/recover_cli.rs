@@ -7,7 +7,7 @@ use harness::manifest::{self, Op};
 use harness::recover;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -82,6 +82,15 @@ fn run_strings(args: &[String]) -> Output {
 
 fn code(o: &Output) -> i32 {
     o.status.code().unwrap_or(-1)
+}
+
+fn is_root() -> bool {
+    Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0").unwrap_or(false)
+}
+
+/// The mode bits of a file's permissions.
+fn mode(p: &Path) -> u32 {
+    fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
 fn out(o: &Output) -> String {
@@ -713,6 +722,362 @@ fn recover_torn_tail_kinds() {
     }
 }
 
+// ---------------------------------------------------------------- --apply: the cut of a raw torn tail
+
+/// The 17 raw bytes of a manifest `add` line whose write was cut, and the 9 raw bytes of a log record.
+const RAW_MANIFEST: &[u8] = b"{\"v\":1,\"op\":\"add\"";
+const RAW_LOG: &[u8] = b"{\"v\":2,\"k";
+
+/// The quarantine folder `Q` of a seat, made empty.
+fn quarantine(seat: &Seat) -> PathBuf {
+    let q = seat.d.join("Q");
+    let _ = fs::create_dir(&q);
+    q
+}
+
+/// `harness recover <ticket> --quarantine-dir <q> --apply [--ts-ms <n>]`.
+fn apply(seat: &Seat, q: &Path, ts_ms: u64) -> Output {
+    run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(q), "--apply", "--ts-ms", &ts_ms.to_string()])
+}
+
+/// Append `tail` to the manifest or to the log; gives the bytes the file held ahead of the tail.
+fn plant(seat: &Seat, on_manifest: bool, tail: &[u8]) -> Vec<u8> {
+    let target = if on_manifest { seat.md.join("t.jsonl") } else { seat.log.clone() };
+    let ahead = fs::read(&target).unwrap();
+    let mut bytes = ahead.clone();
+    bytes.extend_from_slice(tail);
+    fs::write(&target, &bytes).unwrap();
+    ahead
+}
+
+/// The file names under a folder, sorted; an empty list when the folder is not there.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir).map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The park folder `<q>/@recover/t`.
+fn park(q: &Path) -> PathBuf {
+    q.join("@recover").join("t")
+}
+
+/// The file list and the sha256 of the manifest dir, the lanes dir, the log folder and the quarantine folder.
+fn snapshot_with_q(seat: &Seat, q: &Path) -> Vec<(String, u64, String)> {
+    let mut v = snapshot(seat);
+    walk(q, &seat.d, &mut v);
+    v
+}
+
+#[test]
+fn recover_apply_cuts_manifest_tail() {
+    let seat = seat("apply-manifest", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let ahead = plant(&seat, true, RAW_MANIFEST);
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let frag = park(&q).join("manifest-1000.frag");
+    assert_eq!(fs::read(&frag).unwrap(), RAW_MANIFEST, "the park file holds the planted bytes");
+    assert_eq!(mode(&frag), 0o600);
+    assert_eq!(names(&park(&q)), vec!["manifest-1000.frag".to_string()], "one park file");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), ahead, "the manifest is its bytes from ahead of the plant");
+    // The line is the state read after the cut: a run with no --apply answers the same line.
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["frag"].as_str(), f["state"].as_str()), ("clean", "none", "inactive"));
+    assert_eq!(out(&recover(&seat, "t")), out(&o));
+    assert_eq!(err(&o), "");
+    // Writes work again.
+    let v = run(&["manifest", "verify", "t", "--dir", &path_text(&seat.md)]);
+    assert_eq!(code(&v), 0, "verify: {}", err(&v));
+    let a = run(&["manifest", "add", "t", "--port", "8081", "--class", "port", "--id", "n2", "--dir", &path_text(&seat.md)]);
+    assert_eq!(code(&a), 0, "add: {}", err(&a));
+    assert_eq!(code(&run(&["manifest", "verify", "t", "--dir", &path_text(&seat.md)])), 0);
+}
+
+#[test]
+fn recover_apply_cuts_log_tail() {
+    let seat = seat("apply-log", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let ahead = plant(&seat, false, RAW_LOG);
+    assert_eq!(RAW_LOG.len(), 9);
+    let mfile = fs::read(seat.md.join("t.jsonl")).unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let frag = park(&q).join("log-1000.frag");
+    assert_eq!(fs::read(&frag).unwrap(), RAW_LOG, "the park file holds the planted bytes");
+    assert_eq!(mode(&frag), 0o600);
+    assert_eq!(fs::read(&seat.log).unwrap(), ahead, "the log is its bytes from ahead of the plant");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), mfile, "the manifest is not touched");
+    let f = fields_of(&o);
+    assert_eq!((f["log"].as_str(), f["logfrag"].as_str()), ("clean", "none"));
+    assert_eq!(out(&recover(&seat, "t")), out(&o));
+    // Writes work again.
+    let v = run(&["events", "verify", "--log", &path_text(&seat.log)]);
+    assert_eq!(code(&v), 0, "verify: {}", err(&v));
+    let a = run(&["events", "append", "--log", &path_text(&seat.log), "--kind", "escalation", "--ticket", "t", "--repo", "r", "--reason", "x", "--role", "builder", "--model", "m"]);
+    assert_eq!(code(&a), 0, "append: {}", err(&a));
+}
+
+/// A manifest that holds nothing but a fragment is refused: a cut would leave no root line.
+#[test]
+fn recover_apply_refuses_fragment_only_manifest() {
+    let seat = seat("apply-fragment", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    fs::write(seat.md.join("t.jsonl"), RAW_MANIFEST).unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: the manifest holds nothing but a fragment; not cut\n");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), RAW_MANIFEST);
+    assert_eq!(names(&q), Vec::<String>::new(), "no park file, no park folder");
+}
+
+#[test]
+fn recover_quarantine_dir_without_apply_writes_nothing() {
+    let seat = seat("apply-off", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    plant(&seat, true, RAW_MANIFEST);
+    plant(&seat, false, RAW_LOG);
+    let before = snapshot_with_q(&seat, &q);
+    let o = run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(&q)]);
+    assert_eq!(code(&o), 3, "{}", err(&o));
+    assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
+    // `--ts-ms` alone cuts nothing too.
+    let o = run(&["recover", "t", "--manifest-dir", &path_text(&seat.md), "--lanes-dir", &path_text(&seat.lanes), "--config", &path_text(&seat.cfg), "--log", &path_text(&seat.log), "--quarantine-dir", &path_text(&q), "--ts-ms", "1000"]);
+    assert_eq!(code(&o), 3, "{}", err(&o));
+    assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
+}
+
+/// Clean files with `--apply`: the line and its code, and no park folder, no file changed.
+#[test]
+fn recover_apply_on_clean_files_writes_nothing() {
+    let seat = seat("apply-clean", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let before = snapshot_with_q(&seat, &q);
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), out(&recover(&seat, "t")));
+    assert_eq!(snapshot_with_q(&seat, &q), before, "the file list or a sha256 changed");
+}
+
+#[test]
+fn recover_apply_readonly_quarantine_cuts_nothing() {
+    if is_root() {
+        eprintln!("skipped: running as root, mode 0500 does not stop the park folder from being made");
+        return;
+    }
+    let seat = seat("apply-readonly", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    plant(&seat, true, RAW_MANIFEST);
+    plant(&seat, false, RAW_LOG);
+    let (mfile, log) = (fs::read(seat.md.join("t.jsonl")).unwrap(), fs::read(&seat.log).unwrap());
+    fs::set_permissions(&q, fs::Permissions::from_mode(0o500)).unwrap();
+    let o = apply(&seat, &q, 1000);
+    fs::set_permissions(&q, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: manifest not cut: @recover could not be made (permission denied)\n");
+    assert_eq!((fs::read(seat.md.join("t.jsonl")).unwrap(), fs::read(&seat.log).unwrap()), (mfile, log), "a byte changed");
+    assert_eq!(names(&q), Vec::<String>::new(), "no park folder");
+}
+
+#[test]
+fn recover_apply_refuses_quarantine_link() {
+    let seat = seat("apply-link", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let elsewhere = seat.d.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    plant(&seat, true, RAW_MANIFEST);
+    let (mfile, log) = (fs::read(seat.md.join("t.jsonl")).unwrap(), fs::read(&seat.log).unwrap());
+    let whole = || (fs::read(seat.md.join("t.jsonl")).unwrap(), fs::read(&seat.log).unwrap());
+
+    // A link as --quarantine-dir.
+    let link_q = seat.d.join("Q-link");
+    symlink(&q, &link_q).unwrap();
+    refused(&apply(&seat, &link_q, 1000), "a link as the quarantine dir");
+    assert_eq!(refusal_reason(&err(&apply(&seat, &link_q, 1000))), Some("--quarantine-dir must be a real directory (a link is refused)"));
+
+    // A link at @recover.
+    symlink(&elsewhere, q.join("@recover")).unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: manifest not cut: @recover is a link\n");
+
+    // A link at @recover/t.
+    let _ = fs::remove_file(q.join("@recover"));
+    fs::create_dir(q.join("@recover")).unwrap();
+    symlink(&elsewhere, park(&q)).unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: manifest not cut: @recover/<ticket> is a link\n");
+
+    // The two runs that reached the park made no park file in the link target; nothing was cut.
+    assert_eq!(names(&elsewhere), Vec::<String>::new(), "no .frag behind the link");
+    assert_eq!(whole(), (mfile, log), "a byte changed");
+    assert!(!park(&q).join("manifest-1000.frag").exists());
+    // The twin: a real ticket folder lets the same run cut.
+    let _ = fs::remove_file(park(&q));
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(fs::read(park(&q).join("manifest-1000.frag")).unwrap(), RAW_MANIFEST);
+}
+
+#[test]
+fn recover_apply_keeps_existing_frag() {
+    let seat = seat("apply-taken", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let ahead = plant(&seat, true, RAW_MANIFEST);
+    let planted = fs::read(seat.md.join("t.jsonl")).unwrap();
+    fs::create_dir_all(park(&q)).unwrap();
+    fs::write(park(&q).join("manifest-1000.frag"), b"planted-by-hand").unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert_eq!(err(&o), "recover: manifest not cut: a park file of that name is there and is not overwritten\n");
+    assert_eq!(fs::read(park(&q).join("manifest-1000.frag")).unwrap(), b"planted-by-hand", "the planted park file keeps its bytes");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), planted, "the tail was not cut");
+    assert_eq!(planted.len(), ahead.len() + RAW_MANIFEST.len());
+    // The twin: another stamp parks and cuts.
+    let o = apply(&seat, &q, 1001);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(names(&park(&q)), vec!["manifest-1000.frag".to_string(), "manifest-1001.frag".to_string()]);
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), ahead);
+}
+
+#[test]
+fn recover_apply_log_step_fails_after_manifest_cut() {
+    let seat = seat("apply-log-fails", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let m_ahead = plant(&seat, true, RAW_MANIFEST);
+    let m_tail = fs::read(seat.md.join("t.jsonl")).unwrap()[m_ahead.len()..].to_vec();
+    plant(&seat, false, RAW_LOG);
+    let log_planted = fs::read(&seat.log).unwrap();
+    fs::create_dir_all(park(&q)).unwrap();
+    fs::write(park(&q).join("log-1000.frag"), b"planted-by-hand").unwrap();
+    let o = apply(&seat, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(out(&o), "");
+    assert!(err(&o).starts_with("recover: log not cut:"), "{}", err(&o));
+    assert_eq!(fs::read(park(&q).join("manifest-1000.frag")).unwrap(), m_tail, "the manifest tail is parked");
+    assert_eq!(fs::read(seat.md.join("t.jsonl")).unwrap(), m_ahead, "the manifest is cut");
+    assert_eq!(code(&run(&["manifest", "verify", "t", "--dir", &path_text(&seat.md)])), 0, "the manifest reads clean");
+    assert_eq!(fs::read(park(&q).join("log-1000.frag")).unwrap(), b"planted-by-hand", "the planted park file keeps its bytes");
+    assert_eq!(fs::read(&seat.log).unwrap(), log_planted, "the log is not cut");
+    // The run that cut the manifest left no line on stdout; a read answers the state now: the log is still torn.
+    let o = recover(&seat, "t");
+    assert_eq!(code(&o), 3);
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["log"].as_str()), ("clean", "torn"));
+}
+
+#[test]
+fn recover_apply_twice() {
+    let seat = seat("apply-twice", 4);
+    init(&seat, "t");
+    let q = quarantine(&seat);
+    let m_ahead = plant(&seat, true, RAW_MANIFEST);
+    let l_ahead = plant(&seat, false, RAW_LOG);
+    let first = apply(&seat, &q, 1000);
+    assert_eq!(code(&first), 0, "{}", err(&first));
+    assert_eq!(fs::read(park(&q).join("manifest-1000.frag")).unwrap(), RAW_MANIFEST);
+    assert_eq!(fs::read(park(&q).join("log-1000.frag")).unwrap(), RAW_LOG);
+    assert_eq!((fs::read(seat.md.join("t.jsonl")).unwrap(), fs::read(&seat.log).unwrap()), (m_ahead, l_ahead), "both files are their bytes from ahead of the plants");
+    let f = fields_of(&first);
+    assert_eq!((f["manifest"].as_str(), f["log"].as_str()), ("clean", "clean"));
+    let listed = names(&park(&q));
+    assert_eq!(listed, vec!["log-1000.frag".to_string(), "manifest-1000.frag".to_string()]);
+    let after = snapshot_with_q(&seat, &q);
+    let second = apply(&seat, &q, 1000);
+    assert_eq!(code(&second), 0, "{}", err(&second));
+    let f = fields_of(&second);
+    assert_eq!((f["manifest"].as_str(), f["frag"].as_str(), f["log"].as_str(), f["logfrag"].as_str()), ("clean", "none", "clean", "none"));
+    assert_eq!(names(&park(&q)), listed, "the second run adds no park file");
+    assert_eq!(snapshot_with_q(&seat, &q), after, "the second run changed nothing");
+}
+
+#[test]
+fn recover_apply_refuses_corrupt() {
+    // A complete manifest line that is not valid JSON, plus a raw log tail: the line of the plain read, exit 2, nothing cut.
+    let first = seat("apply-corrupt", 4);
+    init(&first, "t");
+    let q = quarantine(&first);
+    plant(&first, false, RAW_LOG);
+    let mfile = first.md.join("t.jsonl");
+    let mut bytes = fs::read(&mfile).unwrap();
+    bytes.extend_from_slice(b"{not json}\n");
+    fs::write(&mfile, &bytes).unwrap();
+    let (m_planted, l_planted) = (fs::read(&mfile).unwrap(), fs::read(&first.log).unwrap());
+    let o = apply(&first, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    let f = fields_of(&o);
+    assert_eq!((f["manifest"].as_str(), f["state"].as_str()), ("corrupt", "unknown"));
+    assert_eq!(names(&q), Vec::<String>::new(), "no park folder");
+    assert_eq!((fs::read(&mfile).unwrap(), fs::read(&first.log).unwrap()), (m_planted, l_planted));
+    // The twin shape: a raw manifest tail under a corrupt log is not cut either.
+    let second = seat("apply-corrupt-log", 4);
+    init(&second, "t");
+    let q = quarantine(&second);
+    plant(&second, true, RAW_MANIFEST);
+    let log = second.log.clone();
+    let mut bytes = fs::read(&log).unwrap();
+    bytes.extend_from_slice(b"{\"v\":2,\"kind\":\"nope\"}\n");
+    fs::write(&log, &bytes).unwrap();
+    let (m_planted, l_planted) = (fs::read(second.md.join("t.jsonl")).unwrap(), fs::read(&log).unwrap());
+    let o = apply(&second, &q, 1000);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert_eq!(fields_of(&o)["log"], "corrupt");
+    assert_eq!(names(&q), Vec::<String>::new(), "no park folder");
+    assert_eq!((fs::read(second.md.join("t.jsonl")).unwrap(), fs::read(&log).unwrap()), (m_planted, l_planted));
+}
+
+#[test]
+fn recover_apply_keeps_parsable_tail() {
+    const WHOLE_RECORD: &str = "recover: a whole-record tail is not cut; see docs/recover.md\n";
+    let whole_manifest = manifest::Line::Remove { ticket: "t".to_string(), id: "n".to_string(), ts_ms: 9 }.encode().unwrap();
+    let whole_log = "{\"v\":2,\"kind\":\"escalation\",\"ts_ms\":9,\"run_id\":\"r\",\"ticket\":\"t\",\"repo\":\"r\",\"reason\":\"x\",\"role\":\"builder\",\"model\":\"m\"}\n";
+    struct Case {
+        what: &'static str,
+        manifest_tail: Option<Vec<u8>>,
+        log_tail: Option<Vec<u8>>,
+        field: &'static str,
+    }
+    let cases = [
+        Case { what: "a whole-record tail on the manifest", manifest_tail: Some(whole_manifest.trim_end().as_bytes().to_vec()), log_tail: None, field: "frag" },
+        Case { what: "a whole-record tail on the log", manifest_tail: None, log_tail: Some(whole_log.trim_end().as_bytes().to_vec()), field: "logfrag" },
+        Case { what: "a raw manifest tail under a whole-record tail on the log", manifest_tail: Some(RAW_MANIFEST.to_vec()), log_tail: Some(whole_log.trim_end().as_bytes().to_vec()), field: "logfrag" },
+    ];
+    for case in cases {
+        let seat = seat("apply-parsable", 4);
+        init(&seat, "t");
+        let q = quarantine(&seat);
+        if let Some(t) = &case.manifest_tail {
+            plant(&seat, true, t);
+        }
+        if let Some(t) = &case.log_tail {
+            plant(&seat, false, t);
+        }
+        let before = snapshot_with_q(&seat, &q);
+        let o = apply(&seat, &q, 1000);
+        assert_eq!(code(&o), 3, "{}: {}", case.what, err(&o));
+        assert_eq!(err(&o), WHOLE_RECORD, "{}", case.what);
+        let f = fields_of(&o);
+        assert_eq!(f[case.field], "parsable", "{}: {}", case.what, out(&o));
+        assert_eq!(names(&q), Vec::<String>::new(), "{}: no park folder", case.what);
+        assert_eq!(snapshot_with_q(&seat, &q), before, "{}: the file list or a sha256 changed", case.what);
+    }
+}
+
 // ---------------------------------------------------------------- refusals: no stdout line, nothing touched
 
 #[test]
@@ -767,21 +1132,53 @@ fn recover_refuses_bad_input_with_no_line() {
         ("an option without its value", 2),
         ("no --log", 3),
         ("no --config", 4),
+        ("--apply with no --quarantine-dir", 5),
     ] {
         let mut tail = tail_of();
         match edit {
             0 => tail.extend(["--manifest-dir".into(), path_text(&seat.md)]),
-            1 => tail.extend(["--apply".into(), "yes".into()]),
+            1 => tail.extend(["--cut".into(), "yes".into()]),
             2 => {
                 tail.pop();
             }
             3 => {
                 tail.truncate(6);
             }
-            _ => {
+            4 => {
                 tail.drain(4..6);
             }
+            _ => {
+                tail.extend(["--apply".into()]);
+            }
         }
+        refused(&base(tail), what);
+    }
+    // The three options of the cut. A path option follows the path rule; `--ts-ms` is digits; `--apply` takes no
+    // value, is given once and needs `--quarantine-dir`; `--quarantine-dir` is an existing real folder.
+    let q = quarantine(&seat);
+    let link_q = seat.d.join("Q-link");
+    symlink(&q, &link_q).unwrap();
+    let file_q = seat.d.join("Q-file");
+    fs::write(&file_q, b"").unwrap();
+    let qt = path_text(&q);
+    for (what, extra) in [
+        ("--apply given twice", vec!["--quarantine-dir", &qt, "--apply", "--apply"]),
+        ("a relative quarantine dir", vec!["--quarantine-dir", "Q", "--apply"]),
+        ("an empty quarantine dir", vec!["--quarantine-dir", "", "--apply"]),
+        ("a quarantine dir ending with a slash", vec!["--quarantine-dir", &format!("{qt}/"), "--apply"]),
+        ("a quarantine dir with a parent part", vec!["--quarantine-dir", &format!("{d}/Q/../Q"), "--apply"]),
+        ("a missing quarantine dir", vec!["--quarantine-dir", &format!("{d}/nope"), "--apply"]),
+        ("a quarantine dir that is a file", vec!["--quarantine-dir", &path_text(&file_q), "--apply"]),
+        ("a quarantine dir that is a link", vec!["--quarantine-dir", &path_text(&link_q), "--apply"]),
+        ("--ts-ms that is not a number", vec!["--quarantine-dir", &qt, "--apply", "--ts-ms", "soon"]),
+        ("--ts-ms that is negative", vec!["--quarantine-dir", &qt, "--apply", "--ts-ms", "-1"]),
+        ("an empty --ts-ms", vec!["--quarantine-dir", &qt, "--apply", "--ts-ms", ""]),
+        ("--ts-ms given twice", vec!["--quarantine-dir", &qt, "--apply", "--ts-ms", "1", "--ts-ms", "2"]),
+        ("--ts-ms without --apply", vec!["--quarantine-dir", &qt, "--ts-ms", "soon"]),
+        ("an option named like --apply", vec!["--quarantine-dir", &qt, "--applied"]),
+    ] {
+        let mut tail = tail_of();
+        tail.extend(extra.into_iter().map(ToString::to_string));
         refused(&base(tail), what);
     }
     for (what, args) in [
@@ -882,7 +1279,7 @@ fn recover_usage_names_the_options() {
     assert_eq!(code(&o), 2);
     assert_eq!(out(&o), "");
     let e = err(&o);
-    assert!(e.starts_with("usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file>\n"), "{e}");
+    assert!(e.starts_with("usage: harness recover <ticket> --manifest-dir <absolute-dir> --lanes-dir <absolute-dir> --config <file> --log <absolute-file> [--quarantine-dir <absolute-dir> --apply [--ts-ms <n>]]\n"), "{e}");
     assert_eq!(e.trim_end().lines().count(), 2, "{e}");
     assert!(e.trim_end().lines().last().unwrap() == "harness: error: a ticket is required", "{e}");
     // A second word after the ticket is a second ticket, not a sub-command; missing --manifest-dir and --lanes-dir are named.
