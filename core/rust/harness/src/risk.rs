@@ -140,9 +140,12 @@ fn parse_args(a: &[String]) -> Option<Args> {
 
 /// One read-only git call on the repo: no inherited GIT_ name, no stdin, no replace refs, no lazy fetch of a
 /// missing object (a partial clone fails the call). None: git cannot run.
+/// fsmonitor off: a builder's linked tree shares this repo's config, and git runs the program named there on a call that reads the index.
 pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<Output> {
+    // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
+    let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
-    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).args(args);
+    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).arg("-c").arg(fsmonitor).args(args);
     for (k, _) in std::env::vars_os() {
         if k.as_encoded_bytes().starts_with(b"GIT_") {
             c.env_remove(&k);

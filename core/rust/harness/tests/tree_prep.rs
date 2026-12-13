@@ -64,6 +64,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", ["1+t", "@", "users.", "noreply.example"].concat())
         .env("GIT_COMMITTER_NAME", "Tester")
         .env("GIT_COMMITTER_EMAIL", ["1+t", "@", "users.", "noreply.example"].concat())
+        // no host config (the global and the system file are not read), so the scratch repo does not depend on the machine
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(["-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"])
         .args(args)
         .output()
@@ -588,6 +591,48 @@ fn read_only_folders_left_by_a_check_do_not_block_cleanup() {
     let o = run(&fx);
     assert!(o.ok, "{}", o.raw);
     assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:0", "exit:0"));
+    assert_clean(&fx);
+    let _ = std::fs::remove_dir_all(fx.root);
+}
+
+// ---------- a planted fsmonitor runs nothing ----------
+
+/// A marker-making fsmonitor, planted the way a builder can plant it: written into the repo's shared config from
+/// inside one of its linked trees. A linked tree shares that config, so the value reaches every git call the engine
+/// makes in the repo, and git runs the program on a call that reads the index. Returns the marker's path, which
+/// exists once the planted program ran.
+fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
+    let script = home.join("fsmonitor.sh");
+    let marker = home.join("fsmonitor-ran");
+    let linked = home.join("linked");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    git(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+    // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
+    let _ = Command::new("git").current_dir(&linked).args(["status", "--porcelain"]).stdin(std::process::Stdio::null()).output().unwrap();
+    assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
+    std::fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// Tree preparation over a repo whose shared config names a marker-making fsmonitor: the check at both ends ends
+/// as it does without the planted config, and the marker is never made (`git worktree add` reads an index and
+/// would run the planted program).
+#[test]
+fn fsmonitor_planted_tree_prep_runs_nothing_and_answers_the_same() {
+    let fx = fixture("fsmonitor", "bad", "good", true, GOOD_CHECK);
+    // Twin: the same run with nothing planted.
+    let before = run(&fx);
+    assert!(before.ok, "{}", before.raw);
+    let marker = plant_fsmonitor(&fx.repo, &fx.work);
+    let o = run(&fx);
+    assert!(o.ok, "{}", o.raw);
+    assert!(!marker.exists(), "the planted fsmonitor ran during tree preparation");
+    assert_eq!((o.base_sha.as_str(), o.base_end.as_str(), o.head_sha.as_str(), o.head_end.as_str()), (before.base_sha.as_str(), before.base_end.as_str(), before.head_sha.as_str(), before.head_end.as_str()));
+    assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:1", "exit:0"), "the fixture is red at base and green at head");
+    // The linked tree the plant was written from goes before the cleanup check, which counts the repo's work trees.
+    git(&fx.repo, &["worktree", "remove", "--force", fx.work.join("linked").to_str().unwrap()]);
     assert_clean(&fx);
     let _ = std::fs::remove_dir_all(fx.root);
 }

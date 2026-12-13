@@ -39,11 +39,13 @@ impl Drop for Tmp {
     }
 }
 
-/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity.
+/// One git call in a scratch repo: no hooks, no inherited repo-redirecting names, no stdin, fixed identity, and
+/// no host config (the global and the system file are not read), so the scratch repo does not depend on the machine.
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut c = Command::new("git");
     let contact = format!("user.email=t{}scratch", '@');
     c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", contact.as_str()]).args(args);
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         c.env_remove(k);
     }
@@ -1012,4 +1014,44 @@ fn a_both_ends_gate_gets_no_gate_env() {
     let o = gate_env(&fx, &with_removed("[\"a::one -- gone\"]"), &fx.c0, &[]);
     assert_eq!(code(&o), 0, "stderr: {}", err(&o));
     assert_eq!(fs::read_to_string(&out).ok(), Some(String::new()), "the program ran and saw no gate name");
+}
+
+// ---------- a planted fsmonitor runs nothing ----------
+
+/// A marker-making fsmonitor, planted the way a builder can plant it: written into the repo's shared config from
+/// inside one of its linked trees. A linked tree shares that config, so the value reaches every git call the engine
+/// makes in the repo, and git runs the program on a call that reads the index. Returns the marker's path, which
+/// exists once the planted program ran.
+fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
+    let script = home.join("fsmonitor.sh");
+    let marker = home.join("fsmonitor-ran");
+    let linked = home.join("linked");
+    fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    git(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
+    // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
+    let _ = Command::new("git").arg("-C").arg(&linked).args(["status", "--porcelain"]).stdin(Stdio::null()).output().unwrap();
+    assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
+    fs::remove_file(&marker).unwrap();
+    marker
+}
+
+/// The ticket gate over a repo whose shared config names a marker-making fsmonitor: the verdict is the one the same
+/// head gets without the planted config, and the marker is never made (the clean-tree `git status` reads an index
+/// and would run the planted program). A head-only gate is the only check, so tree preparation is not in this run.
+#[test]
+fn fsmonitor_planted_ticket_gate_runs_nothing_and_answers_the_same() {
+    let fx = Fx::new();
+    let head = fx.commit(&[("docs/x.txt", "doc1")]);
+    // Twin: the same run with nothing planted.
+    let before = gate(&fx, &fx.c0);
+    assert_eq!(code(&before), 0, "twin without the planted config; stderr: {}", err(&before));
+    assert_eq!(out(&before), format!("ticket=T-1 head={head} result=pass done=allowed\n"));
+    assert_eq!(fx.ran("p"), 1);
+    let marker = plant_fsmonitor(&fx.repo, &fx.t.0);
+    let after = gate(&fx, &fx.c0);
+    assert!(!marker.exists(), "the planted fsmonitor ran during the gate");
+    assert_eq!((code(&after), out(&after).as_str(), err(&after).as_str()), (code(&before), out(&before).as_str(), err(&before).as_str()));
+    assert_eq!((fx.ran("p"), fx.ran("t")), (2, 0), "the head-only gate ran once more at head");
 }

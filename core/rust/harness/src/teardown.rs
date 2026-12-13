@@ -142,9 +142,12 @@ fn listed_worktrees(repo: &Path) -> Option<Vec<PathBuf>> {
 }
 
 /// `git worktree remove <tree>` — no hooks, no inherited `GIT_*` name, never `--force`; output dropped.
+/// fsmonitor off: a builder's linked tree shares this repo's config, and git runs the program named there on a call that reads the index.
 fn git_worktree_remove(repo: &Path, tree: &Path) -> bool {
+    // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
+    let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null", "worktree", "remove"]).arg(tree);
+    c.arg("-C").arg(repo).args(["-c", "core.hooksPath=/dev/null"]).arg("-c").arg(fsmonitor).args(["worktree", "remove"]).arg(tree);
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
             c.env_remove(k);
