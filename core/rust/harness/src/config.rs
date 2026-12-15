@@ -52,6 +52,14 @@ pub const TRIAGE_TOP_DEFAULT: u64 = 3;
 /// read. Not in `KEYS`: it is not required.
 pub const MIN_FREE_GB_KEY: &str = "lanes.min_free_gb";
 
+/// The fourth OPTIONAL key (plan row P6 part c): `budgets.rotate_context_tokens`, the context size in tokens
+/// at which a boss session hands over. Absent means no limit is set, and no default is made up: a silent
+/// handover limit nobody typed is not harmless. Its unit is tokens, never a share of a model's window (no
+/// config key holds a window size). Not in `KEYS`: it is not required.
+pub const ROTATE_CONTEXT_TOKENS_KEY: &str = "budgets.rotate_context_tokens";
+/// The range of `budgets.rotate_context_tokens`: the smallest and the largest value accepted.
+pub const ROTATE_CONTEXT_TOKENS_RANGE: (u64, u64) = (10_000, 1_000_000);
+
 /// The config v4 string key (ticket 190): the tier the factory designs new fixes at (G8.3). One of
 /// `T1`, `T2`, `T3` — a tier, never a brand; `T4` is refused (the design tier is never the top of the
 /// ladder). A refusal over it never carries the value.
@@ -109,6 +117,8 @@ pub struct Config {
     triage_top: u64,
     /// The optional `lanes.min_free_gb` (no floor when absent).
     min_free_gb: Option<u64>,
+    /// The optional `budgets.rotate_context_tokens` (no limit set when absent).
+    rotate_context_tokens: Option<u64>,
     /// The `factory.design_tier` tier (v4, ticket 190): the tier the factory designs new fixes at.
     design_tier: Tier,
     /// The optional `builder_state` entries (ticket 3703), file order: (entry name, text). Never printed.
@@ -203,6 +213,7 @@ impl Config {
         let mut pattern_threshold: Option<u64> = None;
         let mut triage_top: Option<u64> = None;
         let mut min_free_gb: Option<u64> = None;
+        let mut rotate_context_tokens: Option<u64> = None;
         let mut design_tier: Option<Tier> = None;
         for (i, line) in text.split('\n').enumerate() {
             let n = i + 1;
@@ -324,7 +335,23 @@ impl Config {
                     return Err(refuse(n, &at, "a number must not be quoted"));
                 }
                 min_free_gb = Some(number(val).ok_or_else(|| refuse(n, &at, "must be a positive whole number (digits only, no leading zero, at most 15 digits)"))?);
-} else if sec == "factory" {
+            } else if sec == "budgets" && key == "rotate_context_tokens" {
+                // The fourth OPTIONAL key: a whole number of tokens, the same grammar as every numeric key, with a
+                // range of its own. A file may omit it (absent = no limit set, no default). The range turns a typed
+                // 40 (percent) or 250 (thousands) into a refusal; the refusal never carries the value.
+                if rotate_context_tokens.is_some() {
+                    return Err(refuse(n, &at, "duplicate key"));
+                }
+                if quoted {
+                    return Err(refuse(n, &at, "a number must not be quoted"));
+                }
+                let v = number(val).ok_or_else(|| refuse(n, &at, "must be a positive whole number (digits only, no leading zero, at most 15 digits)"))?;
+                let (lo, hi) = ROTATE_CONTEXT_TOKENS_RANGE;
+                if !(lo..=hi).contains(&v) {
+                    return Err(refuse(n, &at, &format!("must be a whole number from {lo} to {hi}")));
+                }
+                rotate_context_tokens = Some(v);
+            } else if sec == "factory" {
                 let at = format!("section `{sec}` key `{}`", shown(key));
                 if key != "design_tier" {
                     return Err(refuse(n, &at, "unknown key"));
@@ -410,6 +437,7 @@ impl Config {
             pattern_threshold: pattern_threshold.unwrap_or(PATTERN_THRESHOLD_DEFAULT),
             triage_top: triage_top.unwrap_or(TRIAGE_TOP_DEFAULT),
             min_free_gb,
+            rotate_context_tokens,
             design_tier: design_tier.ok_or_else(|| format!("config: missing key `{DESIGN_TIER_KEY}`"))?,
             builder_state,
             cleanup,
@@ -488,6 +516,13 @@ impl Config {
     /// is not read). Read by `harness lane claim`.
     pub fn min_free_gb(&self) -> Option<u64> {
         self.min_free_gb
+    }
+
+    /// The configured context size in tokens at which a boss session hands over (`budgets.rotate_context_tokens`,
+    /// optional; absent means no limit set, and there is no default). Read by `harness config check`, which
+    /// prints it; no other verb reads it yet.
+    pub fn rotate_context_tokens(&self) -> Option<u64> {
+        self.rotate_context_tokens
     }
 
     /// The configured design tier (`factory.design_tier`, v4): one of T1, T2, T3. Read by the G8.3

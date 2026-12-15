@@ -312,9 +312,10 @@ fn config_write_cmd(sub: &str, a: &[String]) -> i32 {
 }
 
 /// `harness config check`. Exit 0 the config loaded (stdout: `config ok repos=<n> shadow=ok`, plus `repo_id=<id> mapped` and
-/// `budget size=<S> wall_seconds=<n> tokens=<n>` when asked); 1 `--repo` names an id that is not in the map; 2 everything else
-/// (no config configured, an empty source, a bad file, a bad command line). The source is `--config`, else `HARNESS_CONFIG`, nothing
-/// else: an empty value is refused and never falls back. No folder and no config value is ever printed.
+/// `budget size=<S> wall_seconds=<n> tokens=<n>` when asked, plus `rotate_context_tokens=<n>` when the file sets
+/// `budgets.rotate_context_tokens`); 1 `--repo` names an id that is not in the map; 2 everything else (no config configured,
+/// an empty source, a bad file, a bad command line). The source is `--config`, else `HARNESS_CONFIG`, nothing else:
+/// an empty value is refused and never falls back. No folder is ever printed.
 fn config_cmd(a: &[String]) -> i32 {
     use crate::config::Config;
     use crate::repo_id::RepoId;
@@ -380,6 +381,10 @@ fn config_cmd(a: &[String]) -> i32 {
     println!("config ok repos={} shadow=ok", cfg.repo_count());
     if let Some(id) = &id {
         println!("repo_id={} mapped", id.as_str());
+    }
+    // The optional hand-over size is printed only when the file sets it, so the value is read and seen.
+    if let Some(n) = cfg.rotate_context_tokens() {
+        println!("rotate_context_tokens={n}");
     }
     if let Some(l) = budget_line {
         println!("{}", l);
