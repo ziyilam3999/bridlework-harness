@@ -24,7 +24,7 @@ Six required sections, in this order of meaning: `repos`, `budgets`, `shadow`, `
 Every key below is required, in its section, exactly once. Nothing else is allowed — with FOUR exceptions, named
 here explicitly because the first was the first of its kind in this contract: `friction.pattern_threshold` is OPTIONAL
 (ticket 192). With `friction.triage_top` (ticket 3601), `lanes.min_free_gb` and `budgets.rotate_context_tokens` these are
-the only four keys a file may omit; when present each follows every other rule (its section, exactly once, the value
+the four; when present each follows every other rule (its section, exactly once, the value
 grammar below).
 Absent means the default, 3, for the two friction keys; absent `lanes.min_free_gb` means no floor at all, not a
 default of 50, and the disk is not read; absent `budgets.rotate_context_tokens` means no limit is set, and no default
