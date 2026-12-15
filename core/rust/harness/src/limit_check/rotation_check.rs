@@ -1,15 +1,20 @@
-//! `harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>]`:
-//! says whether the session is due for a handover. Two marks: the local day of now is after the local day of the start, or the
-//! transcript holds one or more compaction lines. The start is the smallest ts_ms of the session_started rows with source hook
+//! `harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]`:
+//! says whether the session is due for a handover. Two marks, and three with `--config`: the local day of now is after the local
+//! day of the start, the transcript holds one or more compaction lines, and with `--config` the peak context of the transcript
+//! (the largest of input + cache write + cache read over the assistant lines) is at or over `budgets.rotate_context_tokens`.
+//! Without the flag no config is read, the environment variable of the other config verbs included, and the line is the one of
+//! before the flag. With the flag a file without the key is a refusal (exit 3): the caller asked for a mark that cannot be judged.
+//! The start is the smallest ts_ms of the session_started rows with source hook
 //! and this session id in the event log (the earliest hook row; a row from a resume, clear or compact before any startup row
 //! cannot be told apart, an open path). The day is the day at a fixed offset. The compaction count is the one `session tokens`
 //! reads; no byte of the transcript is printed. Exit 0 not due, 10 due (one stdout line), 2 usage, 3 refusal (stdout empty).
-//! Read-only: opens two files for reading, writes nothing, starts no child process. std only.
+//! Read-only: opens two files for reading, three with `--config`, writes nothing, starts no child process. std only.
 use super::{civil_from_days, digits_to, parse_offset, MAX_NOW_MS};
+use crate::config::{Config, ROTATE_CONTEXT_TOKENS_KEY};
 use crate::events::{self, Field, Kind};
 use std::path::Path;
 
-const USAGE: &str = "usage: harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>]";
+const USAGE: &str = "usage: harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]";
 
 fn bad(msg: &str) -> i32 {
     eprintln!("harness: error: {msg}");
@@ -48,9 +53,9 @@ fn read_start(log: &Path, id: &str) -> Result<u64, String> {
         .ok_or_else(|| "no start row for the session".to_string())
 }
 
-/// The compaction count of the transcript. The path kind is checked without following links, the opened file must be the
-/// file that check saw, then the count is the one `session tokens` reads.
-fn read_compactions(path: &Path) -> Result<u64, String> {
+/// The compaction count and the peak context of the transcript. The path kind is checked without following links, the opened
+/// file must be the file that check saw, then both are the ones `session tokens` reads.
+fn read_compactions(path: &Path) -> Result<crate::session_tokens::Totals, String> {
     let io = |e: std::io::Error| format!("the transcript cannot be opened: {}", e.kind());
     let path_md = std::fs::symlink_metadata(path).map_err(io)?;
     if path_md.file_type().is_symlink() {
@@ -71,7 +76,7 @@ fn read_compactions(path: &Path) -> Result<u64, String> {
             return Err("the transcript changed between check and open".to_string());
         }
     }
-    crate::session_tokens::read_transcript(std::io::BufReader::new(file)).map(|t| t.compactions)
+    crate::session_tokens::read_transcript(std::io::BufReader::new(file))
 }
 
 pub fn rotation_check_cmd(a: &[String]) -> i32 {
@@ -80,6 +85,7 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
     let mut transcript: Option<&str> = None;
     let mut offset: Option<&str> = None;
     let mut now: Option<&str> = None;
+    let mut config: Option<&str> = None;
     let mut it = a.iter();
     while let Some(arg) = it.next() {
         let slot = match arg.as_str() {
@@ -88,6 +94,7 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
             "--transcript" => &mut transcript,
             "--utc-offset" => &mut offset,
             "--now-ms" => &mut now,
+            "--config" => &mut config,
             _ => return bad("bad arguments"),
         };
         match it.next() {
@@ -104,6 +111,9 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
     }
     if !Path::new(transcript).is_absolute() {
         return bad("--transcript must be an absolute path");
+    }
+    if config.is_some_and(|c| c.is_empty() || !Path::new(c).is_absolute()) {
+        return bad("--config must be an absolute path");
     }
     if !crate::death::uuid_ok(sid) {
         return bad("--session-id must be a uuid");
@@ -125,6 +135,18 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
         },
     };
 
+    // Read before the log, and only with the flag: a caller that asked for the context mark cannot have it from this file, so the call is refused.
+    let limit = match config {
+        Some(c) => match Config::load(Path::new(c)).and_then(|cfg| cfg.rotate_context_tokens().ok_or_else(|| format!("config: missing key `{ROTATE_CONTEXT_TOKENS_KEY}`"))) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("harness: rotation-check refused: {e}");
+                return 3;
+            }
+        },
+        None => None,
+    };
+
     let start = match read_start(Path::new(log), sid) {
         Ok(s) => i128::from(s),
         Err(e) => return refuse("start record", &e),
@@ -144,30 +166,38 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
     if transcript.ends_with('/') {
         return refuse("transcript", "the path ends with a slash");
     }
-    let compactions = match read_compactions(Path::new(transcript)) {
-        Ok(n) => n,
+    let totals = match read_compactions(Path::new(transcript)) {
+        Ok(t) => t,
         Err(e) => return refuse("transcript", &e),
     };
 
     let (start_day, now_day) = (day_of(start, offset_s), day_of(now_ms, offset_s));
-    let by_day = now_day > start_day;
-    let by_compaction = compactions >= 1;
-    let reason = match (by_day, by_compaction) {
-        (false, false) => "none",
-        (true, false) => "day",
-        (false, true) => "compaction",
-        (true, true) => "day+compaction",
-    };
-    let due = by_day || by_compaction;
-    println!(
-        "rotation due={} reason={reason} compactions={compactions} start_day={} now_day={}",
-        if due { "yes" } else { "no" },
+    // The peak decides, not the size of the last message: a handover is not cleared by a small last message.
+    let mut marks: Vec<&str> = Vec::new();
+    if now_day > start_day {
+        marks.push("day");
+    }
+    if totals.compactions >= 1 {
+        marks.push("compaction");
+    }
+    if limit.is_some_and(|l| totals.max_context >= l) {
+        marks.push("context");
+    }
+    let reason = if marks.is_empty() { "none".to_string() } else { marks.join("+") };
+    let mut line = format!(
+        "rotation due={} reason={reason} compactions={} start_day={} now_day={}",
+        if marks.is_empty() { "no" } else { "yes" },
+        totals.compactions,
         day_text(start_day),
         day_text(now_day)
     );
-    if due {
-        10
-    } else {
+    if let Some(l) = limit {
+        line.push_str(&format!(" max_context={} rotate_context_tokens={l}", totals.max_context));
+    }
+    println!("{line}");
+    if marks.is_empty() {
         0
+    } else {
+        10
     }
 }

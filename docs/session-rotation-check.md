@@ -4,7 +4,7 @@ Report only. It says whether an Orchestrator session is due for a handover. It d
 event and no row, starts no child process, and no hook calls it yet. std only.
 
 ```
-harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>]
+harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]
 ```
 
 | Flag | Meaning |
@@ -14,15 +14,21 @@ harness session rotation-check --log <abs file> --session-id <uuid> --transcript
 | `--transcript` | absolute path of the transcript, named `<session-id>.jsonl` |
 | `--utc-offset` | the zone of the operator as a fixed offset: `+HH:MM` or `-HH:MM`, HH 00 to 14, MM 00 to 59 |
 | `--now-ms` | the moment of the check in epoch milliseconds, digits, at most 253401609599000; the system clock when absent |
+| `--config` | optional: absolute path of the config file (`docs/config-contract.md`) whose `budgets.rotate_context_tokens` judges the context mark. Without the flag no config is read (the `HARNESS_CONFIG` variable is not read either) and the verb is as it was before the flag |
 
-A missing, repeated or unknown flag, or a stray argument, is exit 2.
+A missing, repeated or unknown flag, or a stray argument, is exit 2. So is an empty or relative `--config`.
 
-## The two marks and the rule
+## The marks and the rule
 
 - A new day: the local day of now is after the local day of the start.
 - The first compaction: the transcript holds one or more compaction lines.
+- The context size, with `--config` only: the peak context of the transcript is at or over `budgets.rotate_context_tokens`.
 
-The session is due when either mark holds. The local day of a moment is `floor((ms / 1000 + offset seconds) / 86400)`.
+The session is due when any mark holds. The local day of a moment is `floor((ms / 1000 + offset seconds) / 86400)`.
+
+The peak context is the largest of input + cache write + cache read over the assistant lines (the `max_context` of `session tokens`), so
+it decides and not the size of the last message: a handover is not cleared by a small last message. A transcript with no assistant line
+has `max_context` 0, so the context mark does not hold. Changing the threshold is a config change; no code changes with it.
 
 The zone is a fixed offset the caller gives. A fixed offset does not follow a clock change (daylight saving): a caller whose zone
 changes its offset passes the offset in force at the moment of the call.
@@ -51,8 +57,8 @@ reads a missing log as empty. A torn tail can show for a moment when another wri
 ## The compaction count
 
 The verb parses each transcript line in memory to count the lines of type `system` and subtype `compact_boundary` (the count
-`session tokens` reports), and prints only the count. No byte of a line is printed. Which sessions a caller may run it on is the rule
-of the caller.
+`session tokens` reports), and prints only the count. With `--config` the verb also prints the peak context and the limit. No byte of
+a line is printed. Which sessions a caller may run it on is the rule of the caller.
 
 A half-written last line while the session writes is `line <n> is not valid JSON` (exit 3). An assistant line with no message, no id
 or no usage, or with a usage field that is not a whole number, gives exit 3 on each later call while that line stays
@@ -65,10 +71,10 @@ with an end slash differs between runs.
 
 ## Output and exit codes
 
-Stdout, on exit 0 and 10 only, is one line:
+Stdout, on exit 0 and 10 only, is one line; its last two words come only with `--config`:
 
 ```
-rotation due=<yes|no> reason=<none|day|compaction|day+compaction> compactions=<n> start_day=<YYYY-MM-DD> now_day=<YYYY-MM-DD>
+rotation due=<yes|no> reason=<none|day|compaction|context, joined with + in the order day, compaction, context> compactions=<n> start_day=<YYYY-MM-DD> now_day=<YYYY-MM-DD>[ max_context=<n> rotate_context_tokens=<n>]
 ```
 
 | Exit | Meaning | Stdout |
@@ -90,14 +96,15 @@ is the one printed.
 | `bad arguments` |
 | `--log is required`, `--session-id is required`, `--transcript is required`, `--utc-offset is required` (in that order) |
 | `--log must be an absolute path`, `--transcript must be an absolute path` |
+| `--config must be an absolute path` (empty or relative; after the `--transcript` path check, before the session id check) |
 | `--session-id must be a uuid` |
 | `--utc-offset must be +HH:MM or -HH:MM (HH 00 to 14, MM 00 to 59)` |
 | `--now-ms must be digits, at most 253401609599000` |
 
 A system clock before the epoch is exit 2 with `harness: error: clock is before the epoch` and no usage line.
 
-Exit 3 prints one stderr line, `harness: rotation-check refused: <part>: <text>`. The order of checks: usage flags, the start record,
-the transcript name, the transcript file.
+Exit 3 prints one stderr line, `harness: rotation-check refused: <part>: <text>`. The order of checks: usage flags, the config, the start
+record, the transcript name, the transcript file.
 
 | Part | Text |
 |------|------|
@@ -118,12 +125,18 @@ the transcript name, the transcript file.
 | transcript | `the transcript is not a regular file` |
 | transcript | `the transcript is empty` |
 | transcript | `line <n> is not valid JSON`, or the reader text for an assistant line with no message, no id, no usage or a bad usage field |
+| config | the loader's own text for the file or a bad line: `file missing or unreadable`, `not a file`, `file is empty`, `file is not utf-8`, `file too large`, `line <n>: section ...` (for example `must be a whole number from 10000 to 1000000`) |
+| config | `missing key `budgets.rotate_context_tokens`` (the file sets no limit) |
+
+The config rows come only with `--config`: the caller asked for a mark that the file cannot judge, so the call is refused and never judged
+without the mark; leaving out the flag is the off switch. The file is read by the shared loader of `docs/config-contract.md`, which follows
+a link: its path checks are the loader's.
 
 The transcript path kind is checked without following links, and the opened file must be the file that check saw.
 
 ## Cost
 
-Each call reads the whole log (up to its byte cap) and the whole transcript (no line cap).
+Each call reads the whole log (up to its byte cap), the whole transcript (no line cap) and, with `--config`, the config file.
 
 ## Worked examples
 
@@ -138,6 +151,17 @@ exit 10: the start is the earlier row.
 
 A log with no hook row for the id: stderr `harness: rotation-check refused: start record: no start row for the session`, exit 3,
 stdout empty.
+
+A start at 1795190400000 (2026-11-21 00:00:00 at +08:00), a transcript whose first assistant line has input 1, cache write 50000 and
+cache read 199999 and whose last assistant line is small, `--now-ms 1795190401000`, and a config with `rotate_context_tokens: 250000`:
+
+```
+rotation due=yes reason=context compactions=0 start_day=2026-11-21 now_day=2026-11-21 max_context=250000 rotate_context_tokens=250000
+```
+
+exit 10: the peak (250000) is at the limit, and the small last message does not clear it. With `rotate_context_tokens: 250001` the same
+call prints `due=no reason=none max_context=250000 rotate_context_tokens=250001`, exit 0. The same call without `--config` prints the
+same line without its last two words, exit 0.
 
 ## What it does not do
 
