@@ -16,7 +16,7 @@ const UP_SID: &str = "abcdef01-2222-4333-8444-555555555555";
 const UP_NAME: &str = "ABCDEF01-2222-4333-8444-555555555555";
 /// 2026-11-21 00:00:00.000 at +08:00
 const M: u64 = 1_795_190_400_000;
-const USAGE: &str = "usage: harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>]";
+const USAGE: &str = "usage: harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]";
 const MAXMS: &str = "253401609599000";
 
 const NOT_COUNTED: &str = "{\"type\":\"user\"}\n";
@@ -753,4 +753,164 @@ fn source_holds_no_write_or_child_process_call() {
     for n in &needles {
         assert!(!hit(&src, n), "source holds {n}");
     }
+}
+
+// ---- the context mark (--config) ----
+
+const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../config/harness.example.yaml");
+/// m1 holds the peak (1 + 50000 + 199999 = 250000); m2, the last message, is small.
+const PEAK2: &str = concat!(
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":50000,\"cache_read_input_tokens\":199999,\"output_tokens\":4}}}\n",
+    "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":1,\"cache_creation_input_tokens\":1,\"cache_read_input_tokens\":1,\"output_tokens\":1}}}\n",
+);
+const CFG_MSG: &str = "--config must be an absolute path";
+
+/// The example config as `<name>` in the scratch, the line `rotate_context_tokens: <limit>` after `l_tokens` (`""` for no line), and with
+/// `repo` one repo id under `repos`. The path is given back.
+fn cfg(s: &S, name: &str, limit: &str, repo: bool) -> String {
+    let mut e = fs::read_to_string(EXAMPLE).unwrap();
+    if !limit.is_empty() {
+        e = e.replacen("  l_tokens: 1\n", &format!("  l_tokens: 1\n  rotate_context_tokens: {limit}\n"), 1);
+    }
+    if repo {
+        e = e.replacen("repos:\n", "repos:\n  demo: /synthetic-folder\n", 1);
+    }
+    s.put(name, &e);
+    s.p(name)
+}
+/// The full call at +08:00 with `--config`.
+fn fullc(s: &S, now: &str, c: &str) -> Vec<String> {
+    let mut v = full(s, now, "+08:00");
+    v.extend(["--config".to_string(), c.to_string()]);
+    v
+}
+/// `check` with one environment variable set on the child only.
+fn check_env(s: &S, args: &[String], env: Option<(&str, &str)>, out: &str, err: &str, code: i32) {
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    snap(&s.0, &mut before);
+    let mut c = Command::new(BIN);
+    c.args(["session", "rotation-check"]).args(args).stdin(Stdio::null());
+    if let Some((k, v)) = env {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    snap(&s.0, &mut after);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), out, "stdout");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), err, "stderr");
+    assert_eq!(o.status.code(), Some(code), "exit code");
+    assert_eq!(before, after, "the scratch folder changed");
+}
+const PLAIN_LINE: &str = "rotation due=no reason=none compactions=0 start_day=2026-11-21 now_day=2026-11-21";
+
+#[test]
+fn context_mark_is_due_at_the_limit_and_not_one_over() {
+    let s = with_log(&hook(1_795_190_400_000, SID));
+    s.put(&format!("{SID}.jsonl"), PEAK2);
+    let (c1, c2, c3) = (cfg(&s, "c1.yaml", "250000", false), cfg(&s, "c2.yaml", "250001", false), cfg(&s, "c3.yaml", "10000", false));
+    let head = "rotation due=yes reason=context compactions=0 start_day=2026-11-21 now_day=2026-11-21 max_context=250000 rotate_context_tokens=";
+    let now = (M + 1000).to_string();
+    check(&s, &fullc(&s, &now, &c1), &format!("{head}250000\n"), "", 10);
+    check(&s, &fullc(&s, &now, &c2), &format!("{PLAIN_LINE} max_context=250000 rotate_context_tokens=250001\n"), "", 0);
+    // The peak counts, not the last message (3 tokens).
+    check(&s, &fullc(&s, &now, &c3), &format!("{head}10000\n"), "", 10);
+    // A transcript with no assistant line has a peak of 0: the mark does not hold.
+    s.put(&format!("{SID}.jsonl"), NOT_COUNTED);
+    check(&s, &fullc(&s, &now, &c1), &format!("{PLAIN_LINE} max_context=0 rotate_context_tokens=250000\n"), "", 0);
+}
+
+#[test]
+fn context_mark_joins_the_other_marks_in_order_and_holds_when_they_hold() {
+    let s = with_log(&hook(M, SID));
+    let c1 = cfg(&s, "c1.yaml", "250000", false);
+    let (same, next) = ((M + 1000).to_string(), (M + 86_400_000).to_string());
+    let end = " max_context=250000 rotate_context_tokens=250000\n";
+    s.put(&format!("{SID}.jsonl"), PEAK2);
+    check(&s, &fullc(&s, &next, &c1), &format!("rotation due=yes reason=day+context compactions=0 start_day=2026-11-21 now_day=2026-11-22{end}"), "", 10);
+    s.put(&format!("{SID}.jsonl"), &format!("{PEAK2}{MARK_A}"));
+    check(&s, &fullc(&s, &same, &c1), &format!("rotation due=yes reason=compaction+context compactions=1 start_day=2026-11-21 now_day=2026-11-21{end}"), "", 10);
+    check(&s, &fullc(&s, &next, &c1), &format!("rotation due=yes reason=day+compaction+context compactions=1 start_day=2026-11-21 now_day=2026-11-22{end}"), "", 10);
+    // With no assistant line the context mark does not join: the day mark alone.
+    s.put(&format!("{SID}.jsonl"), NOT_COUNTED);
+    check(&s, &fullc(&s, &next, &c1), "rotation due=yes reason=day compactions=0 start_day=2026-11-21 now_day=2026-11-22 max_context=0 rotate_context_tokens=250000\n", "", 10);
+}
+
+#[test]
+fn without_config_the_bytes_stay_and_the_variable_is_not_read() {
+    let s = with_log(&hook(M, SID));
+    s.put(&format!("{SID}.jsonl"), PEAK2);
+    let (c2, c3) = (cfg(&s, "c2.yaml", "250001", false), cfg(&s, "c3.yaml", "10000", false));
+    let now = (M + 1000).to_string();
+    check(&s, &full(&s, &now, "+08:00"), &format!("{PLAIN_LINE}\n"), "", 0);
+    // A limit under the peak sits in the variable: a read would print due=yes.
+    check_env(&s, &full(&s, &now, "+08:00"), Some(("HARNESS_CONFIG", c3.as_str())), &format!("{PLAIN_LINE}\n"), "", 0);
+    // A given flag wins over the variable.
+    check_env(&s, &fullc(&s, &now, &c2), Some(("HARNESS_CONFIG", c3.as_str())), &format!("{PLAIN_LINE} max_context=250000 rotate_context_tokens=250001\n"), "", 0);
+    // The source never names the variable.
+    let src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/limit_check/rotation_check.rs")).unwrap();
+    assert!(!src.contains("HARNESS_CONFIG"));
+}
+
+#[test]
+fn config_that_cannot_judge_is_refused_with_the_loader_reason() {
+    let s = with_log(&hook(M, SID));
+    s.put(&format!("{SID}.jsonl"), PEAK2);
+    let n = fs::read_to_string(EXAMPLE).unwrap().lines().position(|l| l == "  l_tokens: 1").unwrap() + 2;
+    let key = format!("config: line {n}: section `budgets` key `rotate_context_tokens`");
+    s.put("only-repos.yaml", "repos:\n");
+    s.put("empty.yaml", "");
+    fs::write(s.p("not-utf8.yaml"), b"budgets:\n  \xff\xfe\n").unwrap();
+    symlink(s.p("nowhere.yaml"), s.p("dangling.yaml")).unwrap();
+    let arms = [
+        (cfg(&s, "c4.yaml", "", false), "config: missing key `budgets.rotate_context_tokens`".to_string()),
+        (cfg(&s, "c5.yaml", "250k", false), format!("{key}: must be a positive whole number (digits only, no leading zero, at most 15 digits)")),
+        (cfg(&s, "c6.yaml", "40", false), format!("{key}: must be a whole number from 10000 to 1000000")),
+        (s.p("no-such-file.yaml"), "config: file missing or unreadable".to_string()),
+        (s.p("only-repos.yaml"), "config: missing section `budgets`".to_string()),
+        (s.0.to_str().unwrap().to_string(), "config: not a file".to_string()),
+        // A repeated line, a quoted value, an empty file, a file that is not UTF-8, a link to no file.
+        (cfg(&s, "c7.yaml", "250000\n  rotate_context_tokens: 250000", false), format!("config: line {}: section `budgets` key `rotate_context_tokens`: duplicate key", n + 1)),
+        (cfg(&s, "c8.yaml", "\"250000\"", false), format!("{key}: a number must not be quoted")),
+        (s.p("empty.yaml"), "config: file is empty".to_string()),
+        (s.p("not-utf8.yaml"), "config: file is not utf-8".to_string()),
+        (s.p("dangling.yaml"), "config: file missing or unreadable".to_string()),
+    ];
+    for (path, text) in arms {
+        check(&s, &fullc(&s, &(M + 1000).to_string(), &path), "", &format!("harness: rotation-check refused: {text}\n"), 3);
+    }
+}
+
+#[test]
+fn config_usage_and_the_order_of_checks() {
+    let s = with_log(&hook(M, SID));
+    let (now, c1) = (M.to_string(), cfg(&s, "c1.yaml", "250000", false));
+    let msg = uerr(CFG_MSG);
+    check(&s, &fullc(&s, &now, ""), "", &msg, 2);
+    check(&s, &fullc(&s, &now, "c1.yaml"), "", &msg, 2);
+    let mut twice = fullc(&s, &now, &c1);
+    twice.extend(["--config".to_string(), c1.clone()]);
+    check(&s, &twice, "", &uerr("bad arguments"), 2);
+    // The transcript path first, then --config, then the session id.
+    let mut v = fullc(&s, &now, "c1.yaml");
+    v[5] = format!("{SID}.jsonl");
+    check(&s, &v, "", &uerr("--transcript must be an absolute path"), 2);
+    let mut v = fullc(&s, &now, "c1.yaml");
+    v[3] = "x".to_string();
+    check(&s, &v, "", &msg, 2);
+    // The config is loaded after the usage checks, before the start record is read and the transcript is touched.
+    let missing = fullc(&s, &now, &s.p("no-such-file.yaml"));
+    let mut bad = missing.clone();
+    bad[5] = s.p(&format!("{OTHER}.jsonl"));
+    check(&s, &bad, "", "harness: rotation-check refused: config: file missing or unreadable\n", 3);
+    s.put("e.jsonl", &format!("{}not a row\n", hook(M, SID)));
+    check(&s, &missing, "", "harness: rotation-check refused: config: file missing or unreadable\n", 3);
+    check(&s, &fullc(&s, &now, &c1), "", &start_rf("the log has a corrupt line or a torn tail"), 3);
+}
+
+#[test]
+fn config_check_prints_the_repo_line_before_the_limit_line_before_the_budget_line() {
+    let s = S::new();
+    let o = Command::new(BIN).args(["config", "check", "--config", &cfg(&s, "c9.yaml", "250000", true), "--repo", "demo", "--budget", "S"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "config ok repos=1 shadow=ok\nrepo_id=demo mapped\nrotate_context_tokens=250000\nbudget size=S wall_seconds=1 tokens=1\n");
+    assert!(o.stderr.is_empty());
+    assert_eq!(o.status.code(), Some(0));
 }
