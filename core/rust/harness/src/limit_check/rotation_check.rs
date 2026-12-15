@@ -1,7 +1,7 @@
 //! `harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]`:
 //! says whether the session is due for a handover. Two marks, and three with `--config`: the local day of now is after the local
 //! day of the start, the transcript holds one or more compaction lines, and with `--config` the peak context of the transcript
-//! (the largest of input + cache write + cache read over the assistant lines) is at or over `budgets.rotate_context_tokens`.
+//! (the `max_context` of `session tokens`) is at or over `budgets.rotate_context_tokens`.
 //! Without the flag no config is read, the environment variable of the other config verbs included, and the line is the one of
 //! before the flag. With the flag a file without the key is a refusal (exit 3): the caller asked for a mark that cannot be judged.
 //! The start is the smallest ts_ms of the session_started rows with source hook
@@ -135,7 +135,7 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
         },
     };
 
-    // Read before the log, and only with the flag: a caller that asked for the context mark cannot have it from this file, so the call is refused.
+    // Read before the log, and only with the flag.
     let limit = match config {
         Some(c) => match Config::load(Path::new(c)).and_then(|cfg| cfg.rotate_context_tokens().ok_or_else(|| format!("config: missing key `{ROTATE_CONTEXT_TOKENS_KEY}`"))) {
             Ok(n) => Some(n),

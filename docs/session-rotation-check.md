@@ -14,7 +14,7 @@ harness session rotation-check --log <abs file> --session-id <uuid> --transcript
 | `--transcript` | absolute path of the transcript, named `<session-id>.jsonl` |
 | `--utc-offset` | the zone of the operator as a fixed offset: `+HH:MM` or `-HH:MM`, HH 00 to 14, MM 00 to 59 |
 | `--now-ms` | the moment of the check in epoch milliseconds, digits, at most 253401609599000; the system clock when absent |
-| `--config` | optional: absolute path of the config file (`docs/config-contract.md`) whose `budgets.rotate_context_tokens` judges the context mark. Without the flag no config is read (the `HARNESS_CONFIG` variable is not read either) and the verb is as it was before the flag |
+| `--config` | optional: absolute path of the config file (`docs/config-contract.md`) whose `budgets.rotate_context_tokens` judges the context mark. Without the flag no config is read (the `HARNESS_CONFIG` variable is not read either) |
 
 A missing, repeated or unknown flag, or a stray argument, is exit 2. So is an empty or relative `--config`.
 
@@ -26,7 +26,7 @@ A missing, repeated or unknown flag, or a stray argument, is exit 2. So is an em
 
 The session is due when any mark holds. The local day of a moment is `floor((ms / 1000 + offset seconds) / 86400)`.
 
-The peak context is the largest of input + cache write + cache read over the assistant lines (the `max_context` of `session tokens`), so
+The peak context is the `max_context` of `session tokens`, so
 it decides and not the size of the last message: a handover is not cleared by a small last message. A transcript with no assistant line
 has `max_context` 0, so the context mark does not hold. Changing the threshold is a config change; no code changes with it.
 
