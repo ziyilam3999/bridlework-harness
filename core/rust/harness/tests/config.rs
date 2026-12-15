@@ -2,7 +2,7 @@
 //! and scratch repos under the system temp folder. The config source is set only on the child (`.env`, `.env_remove`); this file never reads one.
 //! Each refusal has a planted failing twin: the same run with one thing changed that a wrong implementation would get wrong.
 #![cfg(unix)]
-use harness::config::{Config, DESIGN_TIER_KEY, INBOX_KEY, KEYS, MIN_FREE_GB_KEY, PATTERN_THRESHOLD_KEY, ROTATE_CONTEXT_TOKENS_RANGE};
+use harness::config::{Config, DESIGN_TIER_KEY, INBOX_KEY, KEYS, MIN_FREE_GB_KEY, PATTERN_THRESHOLD_KEY};
 use harness::repo_id::RepoId;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -696,6 +696,7 @@ fn cleanup_unknown_key_repeat_relative_path_and_out_of_range_each_refuse_naming_
 
 // ---- the OPTIONAL `budgets.rotate_context_tokens` (plan row P6 part c, ticket p6c-rotate-key)
 
+use harness::config::ROTATE_CONTEXT_TOKENS_RANGE;
 const SHAPE: &str = "must be a positive whole number (digits only, no leading zero, at most 15 digits)";
 const RANGE: &str = "must be a whole number from 10000 to 1000000";
 
