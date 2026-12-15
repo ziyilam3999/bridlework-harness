@@ -2,7 +2,7 @@
 //! and scratch repos under the system temp folder. The config source is set only on the child (`.env`, `.env_remove`); this file never reads one.
 //! Each refusal has a planted failing twin: the same run with one thing changed that a wrong implementation would get wrong.
 #![cfg(unix)]
-use harness::config::{Config, DESIGN_TIER_KEY, INBOX_KEY, KEYS, MIN_FREE_GB_KEY, PATTERN_THRESHOLD_KEY};
+use harness::config::{Config, DESIGN_TIER_KEY, INBOX_KEY, KEYS, MIN_FREE_GB_KEY, PATTERN_THRESHOLD_KEY, ROTATE_CONTEXT_TOKENS_RANGE};
 use harness::repo_id::RepoId;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -692,4 +692,128 @@ fn cleanup_unknown_key_repeat_relative_path_and_out_of_range_each_refuse_naming_
     // twin: the same lines in range load
     let o = check(&t.file("twin.yaml", with_cleanup("  alarm_free_gb: 10000\n")), &[]);
     assert_eq!(code(&o), 0, "{}", err(&o));
+}
+
+// ---- the OPTIONAL `budgets.rotate_context_tokens` (plan row P6 part c, ticket p6c-rotate-key)
+
+const SHAPE: &str = "must be a positive whole number (digits only, no leading zero, at most 15 digits)";
+const RANGE: &str = "must be a whole number from 10000 to 1000000";
+
+/// The text plus one `rotate_context_tokens` line under `budgets`, right after `l_tokens`. An empty value leaves the
+/// line ending at the colon. `None` gives the text unchanged.
+fn with_rotate(text: &str, v: Option<&str>) -> String {
+    let Some(v) = v else { return text.to_string() };
+    let line = if v.is_empty() { "  rotate_context_tokens:".to_string() } else { format!("  rotate_context_tokens: {v}") };
+    assert!(text.contains("  l_tokens: 1\n"), "the text has no `l_tokens` line to plant after");
+    text.replace("  l_tokens: 1\n", &format!("  l_tokens: 1\n{line}\n"))
+}
+
+/// A scratch copy of the public example; `v` is the value planted on the key (`None` = no line).
+fn example_file(t: &Tmp, v: Option<&str>) -> PathBuf {
+    t.file("rotate.yaml", with_rotate(&fs::read_to_string(EXAMPLE).unwrap(), v))
+}
+
+/// 1-based number of the `n`-th (0-based) line holding `rotate_context_tokens`.
+fn rotate_line(text: &str, n: usize) -> usize {
+    text.lines().enumerate().filter(|(_, l)| l.contains("rotate_context_tokens")).map(|(i, _)| i + 1).nth(n).expect("planted line")
+}
+
+#[test]
+fn rotate_context_tokens_present_is_read_from_the_file_and_printed_by_the_check() {
+    let t = Tmp::new();
+    let example = fs::read_to_string(EXAMPLE).unwrap();
+    assert_eq!(ROTATE_CONTEXT_TOKENS_RANGE, (10000, 1000000));
+    // both ends of the range and two values one apart: exit 0, exactly the two lines, nothing on stderr
+    for v in ["10000", "250000", "250001", "1000000"] {
+        let o = check(&example_file(&t, Some(v)), &[]);
+        assert_eq!(code(&o), 0, "{v}: {}", err(&o));
+        assert_eq!(out(&o), format!("config ok repos=0 shadow=ok\nrotate_context_tokens={v}\n"), "{v}");
+        assert!(err(&o).is_empty(), "{v}: {}", err(&o));
+        assert_eq!(Config::parse(&with_rotate(&example, Some(v))).unwrap().rotate_context_tokens(), v.parse::<u64>().ok(), "{v} is read from the text");
+    }
+    // the value is read again on each run: an edit shows on the next run, with no code change
+    let f = example_file(&t, Some("250000"));
+    assert_eq!(out(&check(&f, &[])), "config ok repos=0 shadow=ok\nrotate_context_tokens=250000\n");
+    fs::write(&f, with_rotate(&example, Some("250001"))).unwrap();
+    assert_eq!(out(&check(&f, &[])), "config ok repos=0 shadow=ok\nrotate_context_tokens=250001\n", "a compiled-in value would print the old number");
+    // with --budget the line sits between the ok line and the budget line
+    fs::write(&f, with_rotate(&example, Some("250000"))).unwrap();
+    let o = check(&f, &["--budget", "S"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "config ok repos=0 shadow=ok\nrotate_context_tokens=250000\nbudget size=S wall_seconds=1 tokens=1\n");
+}
+
+#[test]
+fn rotate_context_tokens_absent_sets_no_limit_and_prints_nothing() {
+    let t = Tmp::new();
+    // a file without the line loads and prints what it printed before the key existed
+    let o = check(&example_file(&t, None), &[]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert_eq!(out(&o), "config ok repos=0 shadow=ok\n");
+    // absent = no limit set: the library gives `None`, never a default
+    assert_eq!(Config::parse(&valid()).unwrap().rotate_context_tokens(), None);
+    assert_eq!(Config::parse(&fs::read_to_string(EXAMPLE).unwrap()).unwrap().rotate_context_tokens(), None, "the public example does not ship the key");
+}
+
+#[test]
+fn rotate_context_tokens_a_bad_value_refuses_naming_the_line_and_the_key_never_the_value() {
+    let t = Tmp::new();
+    // (label, the planted value, the reason)
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("nothing", "", SHAPE),
+        ("leading zero", "0250000", SHAPE),
+        ("a word", "250k", SHAPE),
+        ("an exponent", "1e5", SHAPE),
+        ("a plus sign", "+250000", SHAPE),
+        ("an underscore", "250_000", SHAPE),
+        ("a negative", "-250000", SHAPE),
+        ("zero", "0", SHAPE),
+        ("a fraction", "250000.0", SHAPE),
+        ("sixteen digits", "1234567890123456", SHAPE),
+        ("under the range", "40", RANGE),
+        ("under the range by one", "9999", RANGE),
+        ("over the range by one", "1000001", RANGE),
+        ("quoted", "\"250000\"", "a number must not be quoted"),
+        ("a space comment", "250000 #x", "value is outside the plain-value grammar"),
+        ("trailing space", "250000 ", "value is outside the plain-value grammar"),
+    ];
+    for (label, v, why) in &cases {
+        let text = with_rotate(&fs::read_to_string(EXAMPLE).unwrap(), Some(v));
+        let o = check(&t.file("bad.yaml", &text), &[]);
+        assert_eq!(code(&o), 2, "{label}: the check must refuse: stdout {:?} stderr {:?}", out(&o), err(&o));
+        assert!(out(&o).is_empty(), "{label}: stdout must be empty");
+        // one stderr line: the true line number, the section, the key and the reason
+        assert_eq!(err(&o), format!("harness: error: config: line {}: section `budgets` key `rotate_context_tokens`: {why}\n", rotate_line(&text, 0)), "{label}");
+    }
+    // the refusal never prints the value
+    for v in ["250k", "0250000"] {
+        let o = check(&t.file("bad.yaml", with_rotate(&fs::read_to_string(EXAMPLE).unwrap(), Some(v))), &[]);
+        assert!(!leaks(&o, v), "the refusal carried the value {v:?}: {}", err(&o));
+    }
+    // twin: the same file with an in-range value loads
+    let o = check(&t.file("twin.yaml", with_rotate(&fs::read_to_string(EXAMPLE).unwrap(), Some("1000000"))), &[]);
+    assert_eq!((code(&o), out(&o).as_str()), (0, "config ok repos=0 shadow=ok\nrotate_context_tokens=1000000\n"), "{}", err(&o));
+}
+
+#[test]
+fn rotate_context_tokens_twice_is_a_duplicate_naming_the_second_line_and_under_another_section_is_unknown() {
+    let t = Tmp::new();
+    let example = fs::read_to_string(EXAMPLE).unwrap();
+    // equal values, then different values: refused as a duplicate key, naming the SECOND line
+    for (first, second) in [("250000", "250000"), ("10000", "1000000")] {
+        let text = with_rotate(&with_rotate(&example, Some(first)), Some(second));
+        let o = check(&t.file("dup.yaml", &text), &[]);
+        assert_eq!(code(&o), 2, "stdout {:?} stderr {:?}", out(&o), err(&o));
+        assert!(out(&o).is_empty());
+        assert_eq!(err(&o), format!("harness: error: config: line {}: section `budgets` key `rotate_context_tokens`: duplicate key\n", rotate_line(&text, 1)), "{first} then {second}");
+    }
+    // the same key name under lanes or shadow is not this key: unknown key
+    for (sec, after) in [("lanes", "  count: 4\n"), ("shadow", "  p7_cap: 10\n")] {
+        let text = example.replace(after, &format!("{after}  rotate_context_tokens: 250000\n"));
+        assert_ne!(text, example);
+        let o = check(&t.file("bad.yaml", &text), &[]);
+        assert_eq!(code(&o), 2, "{sec}");
+        assert!(out(&o).is_empty());
+        assert_eq!(err(&o), format!("harness: error: config: line {}: section `{sec}` key `rotate_context_tokens`: unknown key\n", line_of(&text, "rotate_context_tokens")), "{sec}");
+    }
 }
