@@ -128,8 +128,8 @@ record, the transcript name, the transcript file.
 | config | the loader's own text for the file or a bad line: `file missing or unreadable`, `not a file`, `file is empty`, `file is not utf-8`, `file too large`, `line <n>: section ...` (for example `must be a whole number from 10000 to 1000000`) |
 | config | `missing key `budgets.rotate_context_tokens`` (the file sets no limit) |
 
-The config rows come only with `--config`: the caller asked for a mark that the file cannot judge, so the call is refused and never judged
-without the mark; leaving out the flag is the off switch. The file is read by the shared loader of `docs/config-contract.md`, which follows
+The config rows come only with `--config`: the caller asked for a mark that the file cannot judge, so the call is refused;
+leaving out the flag is the off switch. The file is read by the shared loader of `docs/config-contract.md`, which follows
 a link: its path checks are the loader's.
 
 The transcript path kind is checked without following links, and the opened file must be the file that check saw.
@@ -160,8 +160,7 @@ rotation due=yes reason=context compactions=0 start_day=2026-11-21 now_day=2026-
 ```
 
 exit 10: the peak (250000) is at the limit, and the small last message does not clear it. With `rotate_context_tokens: 250001` the same
-call prints `due=no reason=none max_context=250000 rotate_context_tokens=250001`, exit 0. The same call without `--config` prints the
-same line without its last two words, exit 0.
+call prints `due=no` and `reason=none`, exit 0.
 
 ## What it does not do
 

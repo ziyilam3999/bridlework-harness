@@ -12,7 +12,7 @@ The config is one text file. The program reads it. The ONLY write verb is `harne
 
 - Public: `config/harness.example.yaml` in this repo. Placeholders only (section 7).
 - Private: the operator's real file, kept outside this repo. It is named by `--config <file>`; when the flag is absent, by the environment variable `HARNESS_CONFIG`. The flag wins.
-- `harness session rotation-check` is the one exception (`docs/session-rotation-check.md`): its `--config <file>` is optional and must be absolute, and with no flag the verb reads no config at all, the variable included.
+- `harness session rotation-check` differs (`docs/session-rotation-check.md`): its `--config <file>` is optional and must be absolute, and with no flag the verb reads no config at all, the variable included.
 - There is no third source: no search, no default location, no file beside the binary, no fallback to the example, no current-folder lookup.
 - No source configured is a refusal, not a default. An empty `--config` value or an empty `HARNESS_CONFIG` is a refusal too; it never falls back to the other source or to the example.
 
