@@ -11,7 +11,7 @@ use std::path::Path;
 
 const MAX_BYTES: u64 = 1024 * 1024;
 
-/// Every required `section.key`, in contract order. The loader accepts exactly these (plus repo ids under `repos`).
+/// Every required numeric `section.key`, in contract order.
 pub const KEYS: [&str; 15] = [
     "budgets.s_wall_seconds",
     "budgets.s_tokens",
@@ -34,9 +34,8 @@ pub const KEYS: [&str; 15] = [
 /// value shape differs. A refusal over it never carries the value (the path names a private folder).
 pub const INBOX_KEY: &str = "friction.inbox";
 
-/// The one OPTIONAL key in the contract (ticket 192): `friction.pattern_threshold`, the N a pattern chain's
-/// repeat count must reach before `harness friction patterns` lists it. Absent means the default, 3. It is the
-/// first key in the contract a file may omit; every other key stays required.
+/// The first OPTIONAL key (ticket 192): `friction.pattern_threshold`, the N a pattern chain's
+/// repeat count must reach before `harness friction patterns` lists it. Absent means the default, 3.
 pub const PATTERN_THRESHOLD_KEY: &str = "friction.pattern_threshold";
 /// The default N when `friction.pattern_threshold` is absent.
 pub const PATTERN_THRESHOLD_DEFAULT: u64 = 3;
@@ -295,7 +294,7 @@ impl Config {
             } else if sec == "friction" {
                 let at = format!("section `{sec}` key `{}`", shown(key));
                 if key == "pattern_threshold" {
-                    // The one OPTIONAL key (ticket 192): a positive whole number exactly like every numeric
+                    // The first OPTIONAL key (ticket 192): a positive whole number exactly like every numeric
                     // key, but a file may omit it (absent = the default 3).
                     if pattern_threshold.is_some() {
                         return Err(refuse(n, &at, "duplicate key"));
@@ -519,8 +518,7 @@ impl Config {
     }
 
     /// The configured context size in tokens at which a boss session hands over (`budgets.rotate_context_tokens`,
-    /// optional; absent means no limit set, and there is no default). Read by `harness config check`, which
-    /// prints it; no other verb reads it yet.
+    /// optional; absent means no limit set, and there is no default).
     pub fn rotate_context_tokens(&self) -> Option<u64> {
         self.rotate_context_tokens
     }

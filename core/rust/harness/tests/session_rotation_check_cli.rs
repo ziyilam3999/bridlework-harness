@@ -896,6 +896,17 @@ fn config_usage_and_the_order_of_checks() {
     let mut v = fullc(&s, &now, "c1.yaml");
     v[3] = "x".to_string();
     check(&s, &v, "", &msg, 2);
+    // A usage error comes before the config is loaded: each bad flag value with a config that cannot be loaded.
+    let absent = s.p("no-such-file.yaml");
+    let mut v = fullc(&s, &now, &absent);
+    v[3] = "x".to_string();
+    check(&s, &v, "", &uerr("--session-id must be a uuid"), 2);
+    let mut v = fullc(&s, &now, &absent);
+    v[7] = "UTC".to_string();
+    check(&s, &v, "", &uerr(OFF_MSG), 2);
+    let mut v = fullc(&s, &now, &absent);
+    v[9] = "x".to_string();
+    check(&s, &v, "", &uerr(NOW_MSG), 2);
     // The config is loaded after the usage checks, before the start record is read and the transcript is touched.
     let missing = fullc(&s, &now, &s.p("no-such-file.yaml"));
     let mut bad = missing.clone();
