@@ -30,7 +30,7 @@ pub const KEYS: [&str; 15] = [
     "lanes.count",
 ];
 
-/// The one string-valued key (config v3): the friction inbox path. Required, exactly like every numeric key; only its
+/// A string-valued key (config v3): the friction inbox path. Required, exactly like every numeric key; only its
 /// value shape differs. A refusal over it never carries the value (the path names a private folder).
 pub const INBOX_KEY: &str = "friction.inbox";
 

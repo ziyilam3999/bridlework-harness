@@ -484,7 +484,7 @@ fn pin(text: &str) -> Result<(), String> {
     keys.sort();
     let mut want: Vec<String> = KEYS.iter().map(|k| k.to_string()).collect();
     want.push(INBOX_KEY.to_string());
-    // the contract's one optional key, shipped in the example at its default
+    // the first optional key (ticket 192), shipped in the example at its default
     want.push(PATTERN_THRESHOLD_KEY.to_string());
     // the second optional key (ticket 3601), also shipped at its default
     want.push(harness::config::TRIAGE_TOP_KEY.to_string());
