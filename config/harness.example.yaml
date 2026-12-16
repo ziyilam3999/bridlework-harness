@@ -28,7 +28,7 @@ lanes:
   min_free_gb: 50
 
 # The friction inbox (docs/friction-inbox.md) lives only in the private overlay; this path is a placeholder.
-# pattern_threshold (ticket 192) is the ONE OPTIONAL key in the contract: absent means 3. It is the N a
+# pattern_threshold (ticket 192) is the FIRST OPTIONAL key in the contract: absent means 3. It is the N a
 # pattern chain's repeat count must reach before `harness friction patterns` lists it.
 # triage_top (ticket 3601) is the SECOND optional key: absent means 3. It is the K of the top-K groups
 # `harness friction rank` lists and `harness friction triage` proposes.

@@ -289,7 +289,7 @@ patterns ok threshold=<N> listed=<k>
 ```
 
 Ids and counts only: a row's `text` is never printed, and the ids it prints have all passed the same privacy
-engine as the lint. N is `friction.pattern_threshold` from the config (the one optional key in the config
+engine as the lint. N is `friction.pattern_threshold` from the config (an optional key of the config
 contract; absent = 3). Being listed creates NOTHING: no skill, no ticket, no file under any skill or ticket path —
 the listing is a candidate list for the P8 factory, which judges what to build.
 
