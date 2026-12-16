@@ -78,8 +78,8 @@ equals the row's `date` by construction) and `impact` from one fixed table: `gat
 `medium`, `launch_refused` is `medium`. The mapper still reads no prose and leaves `why` and `proof` empty.
 
 The count of a pattern chain is mechanical, never judged: it is the number of rows whose `repeats` names the root,
-counted by the verb, remembered nowhere. When the count reaches N (`friction.pattern_threshold`, the config contract's one
-optional key; default 3), `harness friction patterns` lists the chain as a candidate for a reusable control — and listing it creates
+counted by the verb, remembered nowhere. When the count reaches N (`friction.pattern_threshold`, an
+optional key of the config contract; default 3), `harness friction patterns` lists the chain as a candidate for a reusable control — and listing it creates
 zero files under any skill or ticket path (the P8 factory judges what to build, later).
 
 The tag is the ROUTE chosen at capture, nothing more (K-1 rule 2):
