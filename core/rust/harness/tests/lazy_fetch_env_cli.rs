@@ -1,4 +1,4 @@
-//! Seven verbs run git with GIT_NO_LAZY_FETCH=1 (an inherited 0 is replaced): one object is gone, and a promisor remote's program makes a marker.
+//! Seven verbs set GIT_NO_LAZY_FETCH=1 on the git calls that read the missing object (an inherited 0 is replaced): one object is gone, and a promisor remote's program makes a marker.
 #![cfg(unix)]
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -151,7 +151,7 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
     git_with(repo, args, false)
 }
 
-/// `git`, and a missing object is not fetched from a remote.
+/// `git` with GIT_NO_LAZY_FETCH=1 set.
 pub(crate) fn git_no_fetch(repo: &Path, args: &[&str]) -> Option<String> {
     git_with(repo, args, true)
 }
