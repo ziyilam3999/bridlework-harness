@@ -1,4 +1,4 @@
-//! Settings of one clone (git config, a replace ref, a graft file) that changed what the privacy scan read. Each is planted here.
+//! Git settings of a clone, and a commit's encoding header, that the privacy scan must not follow.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -137,7 +137,7 @@ fn a_staged_scan_reads_the_index_and_not_a_work_file_of_the_same_stat() {
         };
         put(&format!("name {DENY}\n"));
         git(&r, &["add", "a.txt"]);
-        // git may compare the change time in whole seconds
+        // the work file gets a later change time
         std::thread::sleep(std::time::Duration::from_millis(1100));
         put("name cleanabc\n");
         assert!(!git(&r, &["diff", "--cached"]).contains(DENY), "{key}: the plant is not live");
@@ -151,7 +151,8 @@ fn a_range_scan_reads_a_message_under_a_foreign_encoding_header() {
     git(&r, &["-c", "i18n.commitEncoding=UTF-16LE", "commit", "-q", "-m", &format!("note {DENY}")]);
     assert!(!git(&r, &["log", "-1", "--format=%B"]).contains(DENY), "the plant is not live");
     let after = scan(&r, &["--range", "HEAD"]);
-    assert_eq!((after.0, after.1.lines().count()), (1, 2), "{after:?}");
+    let labels = (after.1.contains(".message:1:deny-token"), after.1.contains("a.txt:1:deny-token"));
+    assert_eq!((after.0, after.1.lines().count(), labels), (1, 2, (true, true)), "{after:?}");
 }
 
 #[test]
