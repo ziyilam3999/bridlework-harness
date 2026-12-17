@@ -1,8 +1,11 @@
 //! `harness session packet-check --packet <abs file>`: says whether a handover packet (the mirror is
 //! `schemas/handover-packet.schema.json`) is whole. Exit 0 whole, 10 a field is not filled (one stdout line), 2 a bad call, 3 a refusal.
-//! It writes nothing and starts no child process. `packet-write` below is the one writer of this file; `packet-resume` starts git calls.
+//! It writes nothing and starts no child process. `packet-write` below is the one writer of this file; `packet-resume` starts git calls and, with `--gate`, the named gates.
+use crate::gate_result::Status;
+use crate::gates::{to_check, Gates};
 use crate::launcher::{parse_json, J};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
+use crate::runner::run;
 use crate::workspace::{filter_refusal, git, git_no_fetch, CONFIG_KEYS};
 use crate::limit_check::rotation_check::judge as rotation_judge;
 use std::io::{ErrorKind, Read, Write};
@@ -10,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: harness session packet-check --packet <abs file>";
 const WRITE_USAGE: &str = "usage: harness session packet-write --draft <abs file> --out-dir <abs dir> <the flags of rotation-check>";
-const RESUME_USAGE: &str = "usage: harness session packet-resume --packet <abs file> --repo <abs dir>";
+const RESUME_USAGE: &str = "usage: harness session packet-resume --packet <abs file> --repo <abs dir> [--gate <id>]...";
 pub const CAP: usize = 65536;
 pub const FIELDS: [&str; 16] = ["objective", "focus_groups", "active_tickets", "acceptance_criteria", "completed_work", "decisions", "constraints", "blockers", "do_not_repeat", "wiki_pages", "controls", "git_state", "verification", "review_status", "main_plan", "next_action"];
 
@@ -132,20 +135,24 @@ fn sha(v: Option<&str>) -> Option<&str> {
 }
 
 /// `harness session packet-resume` (`docs/handover-packet.md`): exit 0 the next action is printed,
-/// 10 a reason is printed and the next action is not, 2 usage, 3 refusal.
+/// 10 a reason is printed and the next action is not, 11 a named gate is red, 2 usage, 3 refusal.
 pub fn packet_resume_cmd(a: &[String]) -> i32 {
-    let (packet, repo) = match a {
-        [p, packet, r, repo] if p == "--packet" && r == "--repo" && !packet.ends_with('/') && [packet, repo].iter().all(|p| Path::new(p).is_absolute()) => (packet, repo),
+    let (packet, repo, rest) = match a {
+        [p, packet, r, repo, rest @ ..] if p == "--packet" && r == "--repo" && !packet.ends_with('/') && [packet, repo].iter().all(|p| Path::new(p).is_absolute()) => (packet, repo, rest),
         _ => { eprintln!("{RESUME_USAGE}"); return 2; }
     };
-    match resume(Path::new(packet), Path::new(repo)) {
-        Ok((line, ok)) => { println!("{line}"); if ok { 0 } else { 10 } }
+    let gates: Vec<String> = match rest.chunks(2).map(|c| match c { [f, id] if f == "--gate" => Some(id.clone()), _ => None }).collect() {
+        Some(g) => g,
+        None => { eprintln!("{RESUME_USAGE}"); return 2; }
+    };
+    match resume(Path::new(packet), Path::new(repo), &gates) {
+        Ok((line, code)) => { println!("{line}"); code }
         Err(why) => { eprintln!("harness: packet-resume refused: {why}"); 3 }
     }
 }
 
 /// The packet is judged whole, then what it names is read, then the repo is asked: config keys first, then the top, HEAD, the index list and the tree.
-fn resume(packet: &Path, repo: &Path) -> Result<(String, bool), String> {
+fn resume(packet: &Path, repo: &Path, ids: &[String]) -> Result<(String, i32), String> {
     let bytes = read(packet).map_err(|why| format!("packet: {why}"))?;
     let gone = judge(&bytes).map_err(|why| format!("packet: {why}"))?;
     if !gone.is_empty() {
@@ -160,18 +167,41 @@ fn resume(packet: &Path, repo: &Path) -> Result<(String, bool), String> {
     if let Some(why) = filter_refusal(git(&top, &CONFIG_KEYS).as_deref()) { return Err(format!("repo: {why}")); }
     let named = git(&top, &["rev-parse", "--path-format=absolute", "--show-toplevel"]).and_then(|t| Path::new(&t).canonicalize().ok());
     if named.as_deref() != Some(top.as_path()) { return Err("repo: not the top of a git work tree".into()); }
-    let head = git(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok_or("repo: HEAD cannot be read")?;
+    let head_now = || git(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok_or("repo: HEAD cannot be read");
+    let head = head_now()?;
     let listed = git_no_fetch(&top, &["ls-files", "--stage", "-v"]).ok_or("repo: the tree cannot be read")?;
     if listed.lines().any(|l| l.contains(" 160000 ") || !l.starts_with(['H', 'M'])) { return Err("repo: a submodule, or a file git is told not to look at".into()); }
-    let changes = git_no_fetch(&top, &["--no-optional-locks", "--no-replace-objects", "status", "--porcelain", "--untracked-files=all"]).ok_or("repo: the tree cannot be read")?;
+    let changes = || git_no_fetch(&top, &["--no-optional-locks", "--no-replace-objects", "status", "--porcelain", "--untracked-files=all"]).ok_or("repo: the tree cannot be read");
     let mut off = Vec::new();
     if head != want { off.push("head"); }
-    if !changes.is_empty() { off.push("tree"); }
+    if !changes()?.is_empty() { off.push("tree"); }
     if result != "pass" || at != head { off.push("verification"); }
-    if off.is_empty() {
-        return Ok((format!("resume ok=yes next_action={}", text("next_action")), true));
+    if !off.is_empty() {
+        return Ok((format!("resume ok=no reason={}", off.join(",")), 10));
     }
-    Ok((format!("resume ok=no reason={}", off.join(",")), false))
+    let red = red_gates(&top, &head, ids)?;
+    if !red.is_empty() {
+        return Ok((format!("resume ok=no repair={}", red.join(",")), 11));
+    }
+    // Green gates speak for the tree the packet names, so it is asked again after them.
+    if !ids.is_empty() && (head_now()? != head || !changes()?.is_empty()) { return Err("gate: HEAD or the tree changed while the gates ran".into()); }
+    Ok((format!("resume ok=yes next_action={}", text("next_action")), 0))
+}
+
+/// Runs the named gates once each, one after the other in the order given; the ids of the red ones. All names are checked before the first run.
+fn red_gates(top: &Path, head: &str, named: &[String]) -> Result<Vec<String>, String> {
+    if named.is_empty() { return Ok(Vec::new()); }
+    let bad = |why: String| format!("gate: {why}");
+    let all = Gates::load(top).map_err(bad)?;
+    let mut checks = Vec::new();
+    for (i, id) in named.iter().enumerate() {
+        if id.is_empty() { return Err(bad("an empty id".into())); }
+        if named[..i].contains(id) { return Err(bad(format!("{id} is given twice"))); }
+        let gate = all.get(id).ok_or_else(|| bad(format!("{id} is not a gate of the repo")))?;
+        if gate.both_ends { return Err(bad(format!("{id} needs a base commit (both_ends), and this verb has none"))); }
+        checks.push(to_check(top, gate).map_err(|why| bad(format!("{id}: {why}")))?);
+    }
+    Ok(checks.iter().filter(|c| run(top, c, head).status != Status::Pass).map(|c| c.id.clone()).collect())
 }
 
 #[cfg(test)]
