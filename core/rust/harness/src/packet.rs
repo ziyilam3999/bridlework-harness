@@ -1,14 +1,16 @@
 //! `harness session packet-check --packet <abs file>`: says whether a handover packet (the mirror is
 //! `schemas/handover-packet.schema.json`) is whole. Exit 0 whole, 10 a field is not filled (one stdout line), 2 a bad call, 3 a refusal.
-//! It writes nothing and starts no child process. `packet-write` below is the one writer of this file.
+//! It writes nothing and starts no child process. `packet-write` below is the one writer of this file; `packet-resume` starts git calls.
 use crate::launcher::{parse_json, J};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
+use crate::workspace::{filter_refusal, git, CONFIG_KEYS};
 use crate::limit_check::rotation_check::judge as rotation_judge;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: harness session packet-check --packet <abs file>";
 const WRITE_USAGE: &str = "usage: harness session packet-write --draft <abs file> --out-dir <abs dir> <the flags of rotation-check>";
+const RESUME_USAGE: &str = "usage: harness session packet-resume --packet <abs file> --repo <abs dir>";
 pub const CAP: usize = 65536;
 pub const FIELDS: [&str; 16] = ["objective", "focus_groups", "active_tickets", "acceptance_criteria", "completed_work", "decisions", "constraints", "blockers", "do_not_repeat", "wiki_pages", "controls", "git_state", "verification", "review_status", "main_plan", "next_action"];
 
@@ -117,6 +119,59 @@ pub fn packet_write_cmd(a: &[String]) -> i32 {
             3
         }
     }
+}
+
+/// The one word that starts with `key` (`head=`), and what follows it; none when there is no such word or there are two.
+fn word<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut hits = text.split_whitespace().filter_map(|w| w.strip_prefix(key));
+    hits.next().filter(|_| hits.next().is_none())
+}
+
+fn sha(v: Option<&str>) -> Option<&str> {
+    v.filter(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// `harness session packet-resume` (`docs/handover-packet.md`): exit 0 the next action is printed,
+/// 10 a reason is printed and the next action is not, 2 usage, 3 refusal.
+pub fn packet_resume_cmd(a: &[String]) -> i32 {
+    let (packet, repo) = match a {
+        [p, packet, r, repo] if p == "--packet" && r == "--repo" && !packet.ends_with('/') && [packet, repo].iter().all(|p| Path::new(p).is_absolute()) => (packet, repo),
+        _ => { eprintln!("{RESUME_USAGE}"); return 2; }
+    };
+    match resume(Path::new(packet), Path::new(repo)) {
+        Ok((line, ok)) => { println!("{line}"); if ok { 0 } else { 10 } }
+        Err(why) => { eprintln!("harness: packet-resume refused: {why}"); 3 }
+    }
+}
+
+/// The packet is judged whole, then what it names is read, then the repo is asked: config keys first, then the top, HEAD, the index list and the tree.
+fn resume(packet: &Path, repo: &Path) -> Result<(String, bool), String> {
+    let bytes = read(packet).map_err(|why| format!("packet: {why}"))?;
+    let gone = judge(&bytes).map_err(|why| format!("packet: {why}"))?;
+    if !gone.is_empty() {
+        return Err(format!("packet: not filled: {}", gone.join(",")));
+    }
+    let J::Obj(kv) = parse_json(&bytes).map_err(|_| "packet: not one JSON object".to_string())? else { return Err("packet: not one JSON object".into()); };
+    let text = |f: &str| match get(&kv, f) { Some(J::Str(s)) => s.clone(), _ => String::new() };
+    let (state, check) = (text("git_state"), text("verification"));
+    let (Some(want), true) = (sha(word(&state, "head=")), word(&state, "tree=") == Some("clean")) else { return Err("git_state: needs one head=<40 hex> word and one tree=clean word".into()); };
+    let (Some(at), Some(result @ ("pass" | "fail"))) = (sha(word(&check, "at=")), word(&check, "result=")) else { return Err("verification: needs one at=<40 hex> word and one result=pass or result=fail word".into()); };
+    let top = repo.canonicalize().map_err(|_| "repo: cannot be read".to_string())?;
+    if let Some(why) = filter_refusal(git(&top, &CONFIG_KEYS).as_deref()) { return Err(format!("repo: {why}")); }
+    let named = git(&top, &["rev-parse", "--path-format=absolute", "--show-toplevel"]).and_then(|t| Path::new(&t).canonicalize().ok());
+    if named.as_deref() != Some(top.as_path()) { return Err("repo: not the top of a git work tree".into()); }
+    let head = git(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok_or("repo: HEAD cannot be read")?;
+    let listed = git(&top, &["--no-lazy-fetch", "ls-files", "--stage", "-v"]).ok_or("repo: the tree cannot be read")?;
+    if listed.lines().any(|l| l.contains(" 160000 ") || !l.starts_with(['H', 'M'])) { return Err("repo: a submodule, or a file git is told not to look at".into()); }
+    let changes = git(&top, &["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "status", "--porcelain", "--untracked-files=all"]).ok_or("repo: the tree cannot be read")?;
+    let mut off = Vec::new();
+    if head != want { off.push("head"); }
+    if !changes.is_empty() { off.push("tree"); }
+    if result != "pass" || at != head { off.push("verification"); }
+    if off.is_empty() {
+        return Ok((format!("resume ok=yes next_action={}", text("next_action")), true));
+    }
+    Ok((format!("resume ok=no reason={}", off.join(",")), false))
 }
 
 #[cfg(test)]
