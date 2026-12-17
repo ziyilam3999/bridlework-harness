@@ -4,8 +4,13 @@ use std::process::Command;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
+/// Reads the stored objects: no replace ref or graft of this clone, no fsmonitor, no work file that a weak stat check takes for the staged one.
 fn git(args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = Command::new("git").args(args).output().map_err(|_| "git not runnable".to_string())?;
+    let pins = [["core.fsmonitor", "false"], ["core.trustctime", "true"], ["core.checkStat", "default"], ["i18n.logOutputEncoding", "UTF-8"]];
+    let mut c = Command::new("git");
+    c.arg("--no-replace-objects").args(pins.iter().flat_map(|p| ["-c".to_string(), p.join("=")])).args(args);
+    c.env("GIT_GRAFT_FILE", "/dev/null");
+    let o = c.output().map_err(|_| "git not runnable".to_string())?;
     if !o.status.success() {
         return Err("git command failed".to_string());
     }
@@ -86,7 +91,9 @@ fn scan_diff(ctx: &Ctx, text: &str, out: &mut Vec<Hit>) -> Result<(), String> {
 
 pub fn staged(ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let qp = quotepath_off();
-    let d = utf8(git(&["-c", &qp, "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-renames"])?)?;
+    // The staged bytes: no textconv text, no diff run inside a submodule, no cut to the current folder.
+    let raw = ["--no-ext-diff", "--no-textconv", "--submodule=short", "--no-relative", "--no-renames"];
+    let d = utf8(git(&[&["-c", &qp, "diff", "--cached", "-U0", "--no-color"], &raw[..]].concat())?)?;
     let mut out = Vec::new();
     scan_diff(ctx, &d, &mut out)?;
     Ok(out)
@@ -108,10 +115,16 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
         return Err("bad metadata".to_string());
     }
     let s = short(sha);
-    let fields: [(&str, String); 3] = [
+    // The encoding a commit names can turn a plain token into other letters, so such a commit is read as stored too.
+    let mut stored = String::from_utf8_lossy(&git(&["cat-file", "commit", sha])?).into_owned();
+    if !stored.split("\n\n").next().is_some_and(|h| h.contains("\nencoding ")) {
+        stored.clear();
+    }
+    let fields: [(&str, String); 4] = [
         ("author", format!("{}\n{}", parts[0], parts[1])),
         ("committer", format!("{}\n{}", parts[2], parts[3])),
         ("message", parts[4].to_string()),
+        ("message", stored),
     ];
     for (f, t) in fields {
         if f == "committer" && webflow_committer(parts[2], parts[3]) {
@@ -169,7 +182,7 @@ pub fn tag(ctx: &Ctx, obj: &str) -> Result<Vec<Hit>, String> {
 
 /// Every tracked file at HEAD. Returns the hits and the file count.
 pub fn tree(ctx: &Ctx) -> Result<(Vec<Hit>, usize), String> {
-    let list = git(&["ls-tree", "-r", "-z", "--name-only", "HEAD"])?;
+    let list = git(&["ls-tree", "--full-tree", "-r", "-z", "--name-only", "HEAD"])?;
     let mut out = Vec::new();
     let mut n = 0;
     for p in list.split(|b| *b == 0).filter(|p| !p.is_empty()) {
