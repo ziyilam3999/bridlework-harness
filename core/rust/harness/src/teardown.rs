@@ -12,7 +12,7 @@
 use crate::events::{self, token_ok, Field, Kind, Record};
 use crate::manifest::{self, Class, Op, Target};
 use crate::supervisor::port_bind_check;
-use crate::workspace::{git, resolve_main_work_tree};
+use crate::workspace::{filter_refusal, git, resolve_main_work_tree, CONFIG_KEYS};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -182,6 +182,11 @@ fn remove_worktree(md: &Path, ticket: &str, id: &str, listed: &str, repo_top: &P
         }
     }
     if want == repo_top || !wts.contains(&want) || wts.first().map(|w| *w == want).unwrap_or(true) {
+        return false;
+    }
+    // Asked in the listed tree: it can hold config of its own (extensions.worktreeConfig), and `git worktree remove` reads an index.
+    if let Some(r) = filter_refusal(git(&want, &CONFIG_KEYS).as_deref()) {
+        eprintln!("harness: the worktree was not removed: {}", r);
         return false;
     }
     if !git_worktree_remove(repo_dir, &want) {

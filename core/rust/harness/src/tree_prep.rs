@@ -6,6 +6,7 @@
 //! The check at BOTH ends is the head commit's blob bytes at mode 0755, so a content filter or a file mode in either checkout cannot make the ends differ.
 
 use crate::runner::{run_ended, Check, Ended};
+use crate::workspace::{filter_refusal, CONFIG_KEYS};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -207,6 +208,10 @@ struct Tree {
 impl Tree {
     fn add(repo: &Repo, path: &Path, sha: &str) -> Result<Tree, String> {
         let p = path.to_str().ok_or("tree path not utf-8")?;
+        // Asked here, so once at base and again at head: a check can plant a filter while it runs.
+        if let Some(r) = filter_refusal(git(&repo.top, &CONFIG_KEYS).ok().as_deref()) {
+            return Err(r.to_string());
+        }
         let mut tree = Tree { repo: repo.top.clone(), common: repo.common.clone(), path: path.to_path_buf(), admin: None };
         git(&repo.top, &["worktree", "add", "--detach", p, sha]).map_err(|_| "could not create a worktree".to_string())?;
         // Record this tree's own admin entry now, as git itself resolves it (absolute, even when the pointer file is relative), before any check runs.

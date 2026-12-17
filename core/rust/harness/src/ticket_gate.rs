@@ -20,6 +20,7 @@ use crate::intake::{intake, RepoMap};
 use crate::path_map::{self, PathMap};
 use crate::runner::{self, Check};
 use crate::ticket::Ticket;
+use crate::workspace::{filter_refusal, CONFIG_KEYS};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -150,6 +151,11 @@ fn git_pinned(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
 
 /// The folder must BE the head: no modified, staged or untracked path (ignored files are not listed, by design).
 fn clean_tree(root: &Path) -> Result<(), Stop> {
+    // Asked before the status: a check can plant a filter in the repo's config while it runs.
+    let keys = git_pinned(root, &CONFIG_KEYS).map(|k| String::from_utf8_lossy(&k).into_owned());
+    if let Some(r) = filter_refusal(keys.as_deref()) {
+        return Err(err2(r));
+    }
     let out = git_pinned(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).ok_or_else(|| err2("git status could not be read"))?;
     if !out.is_empty() {
         return Err(err2("the repo folder is not clean (a changed or untracked path is present)"));
