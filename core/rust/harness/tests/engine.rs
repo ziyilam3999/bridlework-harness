@@ -281,8 +281,16 @@ fn explain_prints_placeholder_only() {
 
 // ---- git-backed modes ----
 
+/// Drops exported names that can point a git call of a test at another repo or config file.
+fn own_repo(mut c: Command) -> Command {
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG"] {
+        c.env_remove(k);
+    }
+    c
+}
+
 fn git(dir: &PathBuf, args: &[&str]) -> String {
-    let o = Command::new("git")
+    let o = own_repo(Command::new("git"))
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", j(&["1+t", "@", "users.", "noreply.example"]))
@@ -297,7 +305,7 @@ fn git(dir: &PathBuf, args: &[&str]) -> String {
 }
 
 fn scan_in(dir: &PathBuf, args: &[&str]) -> (i32, String, String) {
-    let o = base_cmd()
+    let o = own_repo(base_cmd())
         .current_dir(dir)
         .env("HARNESS_PRIVACY_LIST_SECRET", DENY)
         .args(["privacy", "scan"])
@@ -393,7 +401,7 @@ fn invalid_utf8_refused() {
 // ---- web-flow committer allowance ----
 
 fn commit_as(d: &PathBuf, author: (&str, &str), committer: (&str, &str)) {
-    let o = Command::new("git")
+    let o = own_repo(Command::new("git"))
         .current_dir(d)
         .env("GIT_AUTHOR_NAME", author.0)
         .env("GIT_AUTHOR_EMAIL", author.1)
@@ -450,4 +458,38 @@ fn webflow_committer_allowed_only_in_committer_field() {
     let (rc, out) = range_head("wf-d", ok_author, ("GitHub", &email()));
     assert_eq!(rc, 1);
     assert!(out.lines().any(|l| l.ends_with(".committer:1:email")));
+}
+
+/// The repo's own config names a marker-making signature program and asks git log to run it; HEAD holds a made-up signature. Each key
+/// is planted in its own repo. A plain git log starts the program (the twin); the range scan does not, and finds the same hits.
+#[test]
+fn range_scan_starts_no_planted_signature_program() {
+    for (n, (key, kind)) in [("gpg.program", "PGP SIGNATURE"), ("gpg.ssh.program", "SSH SIGNATURE"), ("gpg.x509.program", "SIGNED MESSAGE")].into_iter().enumerate() {
+        let d = tmp(&format!("sig-{n}"));
+        git(&d, &["init", "-q"]);
+        for (k, v) in [("maintenance.auto", "false"), ("gc.auto", "0"), ("gc.autoDetach", "false")] {
+            git(&d, &["config", k, v]);
+        }
+        git(&d, &["commit", "-q", "--allow-empty", "-m", &format!("note {}", email())]);
+        let (obj, prog, marker) = (d.join("signed"), d.join("sig.sh"), d.join("ran"));
+        let sig = format!("\ngpgsig -----BEGIN {kind}-----\n \n AAAA\n -----END {kind}-----\n\n");
+        std::fs::write(&obj, git(&d, &["cat-file", "commit", "HEAD"]).replacen("\n\n", &sig, 1)).unwrap();
+        let sha = git(&d, &["hash-object", "-t", "commit", "-w", obj.to_str().unwrap()]);
+        git(&d, &["update-ref", "HEAD", sha.trim()]);
+        let before = scan_in(&d, &["--range", "HEAD"]);
+        std::fs::write(&prog, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        assert!(Command::new("chmod").arg("755").arg(&prog).status().unwrap().success());
+        for (k, v) in [(key, prog.to_str().unwrap()), ("gpg.ssh.allowedSignersFile", obj.to_str().unwrap()), ("log.showSignature", "true")] {
+            git(&d, &["config", k, v]);
+        }
+        git(&d, &["log", "-1", "--format=%ct"]);
+        let live = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        let after = scan_in(&d, &["--range", "HEAD"]);
+        let ran = marker.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(live, "{key}: git log did not start the planted program, so the check below would prove nothing");
+        assert!(!ran, "{key}: the range scan started the planted program");
+        assert_eq!((before.0, &before), (1, &after), "{key}: the scan answers the same");
+    }
 }

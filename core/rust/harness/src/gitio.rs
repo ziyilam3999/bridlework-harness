@@ -108,8 +108,9 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
+/// No signature check: `log.showSignature` in the repo's config can start a program that config names.
 fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
-    let raw = utf8(git(&["log", "-1", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha])?)?;
+    let raw = utf8(git(&["log", "-1", "--no-show-signature", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha])?)?;
     let parts: Vec<&str> = raw.splitn(5, '\0').collect();
     if parts.len() != 5 {
         return Err("bad metadata".to_string());

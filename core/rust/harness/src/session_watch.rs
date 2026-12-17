@@ -274,7 +274,7 @@ fn tree_age(o: &Opts, now_s: u64) -> Result<u64, Fault> {
     if let Ok(t) = symlink_metadata(&ip).and_then(|m| m.modified()) {
         newest = newest.max(epoch(t));
     }
-    let head = git(&o.tree, &["log", "-1", "--format=%ct", "HEAD"])?;
+    let head = git(&o.tree, &["log", "--no-show-signature", "-1", "--format=%ct", "HEAD"])?;
     newest = newest.max(head.trim().parse::<u64>().map_err(|_| "git gave no HEAD time".to_string())?);
     Ok(now_s.saturating_sub(newest))
 }
@@ -303,7 +303,7 @@ struct Facts {
 
 /// Commits in base..HEAD with a committer time at or after the launch, and the gate facts from the status line.
 fn facts(o: &Opts, floor: u64) -> R<Facts> {
-    let log = git(&o.tree, &["log", "--format=%ct", &format!("{}..HEAD", o.base)])?;
+    let log = git(&o.tree, &["log", "--no-show-signature", "--format=%ct", &format!("{}..HEAD", o.base)])?;
     let mut commits = 0;
     for l in log.lines() {
         let t = l.trim().parse::<u64>().map_err(|_| "git gave a bad commit time".to_string())?;
