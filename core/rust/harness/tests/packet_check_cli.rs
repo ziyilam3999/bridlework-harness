@@ -114,6 +114,8 @@ fn keys_are_judged_twice_string_unknown_then_v() {
     let s = S::new();
     for (body, why) in [
         (plus(&packet(&[], &[]), "\"blockers\":null"), "a key is given twice"),
+        (plus(&packet(&[], &[]), "\"blockers\":\"x\""), "a key is given twice"),
+        (plus(&packet(&[], &[("blockers", "null")]), "\"blockers\":\"x\""), "a key is given twice"),
         (plus(&packet(&[], &[]), "\"v\":1"), "a key is given twice"),
         (plus(&plus(&packet(&[], &[]), "\"extra\":1"), "\"extra\":1"), "a key is given twice"),
         (packet(&[], &[("blockers", "null")]), "blockers is not a string"),
