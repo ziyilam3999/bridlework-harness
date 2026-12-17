@@ -148,6 +148,15 @@ fn parse_args(a: &[String]) -> Result<Args, Stop> {
 /// `core.hooksPath` turns off hook files, not the `hook.<name>` keys of the config: `filter_refusal` asks about those.
 /// fsmonitor off: a builder's linked tree shares this repo's config, and git runs the program named there on a call that reads the index.
 pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
+    git_with(repo, args, false)
+}
+
+/// `git` with GIT_NO_LAZY_FETCH=1 set.
+pub(crate) fn git_no_fetch(repo: &Path, args: &[&str]) -> Option<String> {
+    git_with(repo, args, true)
+}
+
+fn git_with(repo: &Path, args: &[&str], no_fetch: bool) -> Option<String> {
     // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
     let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
@@ -156,6 +165,9 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
         if k.to_string_lossy().starts_with("GIT_") {
             c.env_remove(k);
         }
+    }
+    if no_fetch {
+        c.env("GIT_NO_LAZY_FETCH", "1");
     }
     let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {

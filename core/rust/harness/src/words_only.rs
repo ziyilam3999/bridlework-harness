@@ -79,12 +79,13 @@ fn git(repo: &Path, args: &[&str]) -> Option<Output> {
     // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
     let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
-    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).arg("-c").arg(fsmonitor).args(args);
+    c.arg("--no-replace-objects").arg("-C").arg(repo).arg("-c").arg(fsmonitor).args(args);
     for (k, _) in std::env::vars_os() {
         if k.as_encoded_bytes().starts_with(b"GIT_") {
             c.env_remove(&k);
         }
     }
+    c.env("GIT_NO_LAZY_FETCH", "1");
     c.stdin(Stdio::null()).output().ok()
 }
 

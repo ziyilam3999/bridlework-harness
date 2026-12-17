@@ -40,8 +40,8 @@ fn stamp_ok(s: &str) -> bool {
 /// not fetched). None: git cannot run.
 fn git(repo: &Path, args: &[&str]) -> Option<Output> {
     let mut c = Command::new("git");
-    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).args(args);
-    c.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+    c.arg("--no-replace-objects").arg("-C").arg(repo).args(args);
+    c.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").env("GIT_NO_LAZY_FETCH", "1");
     c.stdin(Stdio::null()).output().ok()
 }
 

@@ -33,16 +33,13 @@ a Markdown file elsewhere are not words files.
 ## How git is read
 
 Each git call runs on the repo dir, removes each inherited variable whose name starts with `GIT_`, gets no
-stdin and runs with `--no-replace-objects` and `--no-lazy-fetch`. It reads only: no fetch, no ref, config,
+stdin and runs with `--no-replace-objects` and `GIT_NO_LAZY_FETCH=1`. It reads only: no fetch, no ref, config,
 index or work tree write. A blob that is missing from the object store (a partial clone) is not fetched: the
 call fails when that blob is read, and the answer is exit 2 `harness: error: a git call failed` (an earlier
 refused entry gives exit 1 first). Changed entries come from a raw tree
 compare with renames off and `--ignore-submodules=none`, so a `submodule.<name>.ignore` setting of
 `.gitmodules` does not hide a submodule entry. File contents come from the object store as raw bytes, so no text conversion,
-filter or diff driver runs. The work tree is not read.
-
-The verb needs a git that accepts `--no-lazy-fetch`. On an older git each call fails, and the verb fails
-with exit 2 (`harness: error: the repo dir is not a git repo`).
+filter or diff driver runs. The work tree is not read. The verb needs a git that honours `GIT_NO_LAZY_FETCH` (2.39.5 does).
 
 ## Order of steps
 

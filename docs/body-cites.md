@@ -11,7 +11,7 @@ harness ticket body-cites --repo-dir <absolute dir> --head <full sha> --base <fu
 
 `--head` and `--base` are 40 lowercase hex characters and commits of the repo. `--repo-dir` is absolute, has no
 `..` part and is a git work tree. Git runs read only: no inherited `GIT_` name, no stdin, `--no-replace-objects`,
-`--no-lazy-fetch`.
+`GIT_NO_LAZY_FETCH=1`.
 
 ## The cite form
 
