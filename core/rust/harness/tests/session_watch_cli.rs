@@ -47,7 +47,7 @@ fn git(dir: &Path, args: &[&str], date: Option<u64>) -> String {
     let mut c = Command::new("git");
     let contact = format!("user.email=t{}scratch", '@');
     c.arg("-C").arg(dir).args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", contact.as_str()]).args(args);
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
+    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG"] {
         c.env_remove(k);
     }
     if let Some(d) = date {
@@ -2101,4 +2101,30 @@ fn t22q_a_process_list_over_its_cap_is_a_refusal() {
     assert_eq!(r.code, 3, "stdout {:?} stderr {:?}", r.out, r.err);
     assert!(r.out.is_empty(), "{:?}", r.out);
     assert_eq!(r.err, "harness: session watch refused: the process list is over its cap\n");
+}
+
+/// The repo's own config asks git log to check signatures and names a marker-making program for it. HEAD holds a made-up signature,
+/// so a plain git log starts the program (the twin). The verb answers as it does with nothing planted.
+#[test]
+fn a_planted_signature_program_is_not_started() {
+    let p = live();
+    let fx = quiet(&p, false);
+    let raw = format!("{}\n", git(&fx.tree, &["cat-file", "commit", "HEAD"], None));
+    let obj = fx.root.join("signed");
+    fs::write(&obj, raw.replacen("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n", 1)).unwrap();
+    let sha = git(&fx.tree, &["hash-object", "-t", "commit", "-w", obj.to_str().unwrap()], None);
+    git(&fx.tree, &["update-ref", "HEAD", &sha], None);
+    fx.note(true);
+    let want = ["verdict=finished", "commits_since_launch=1", "gate=pass/yes"];
+    is(&fx.run(), 13, &want);
+    let marker = fx.root.join("program-ran");
+    script(&fx.root, "sig.sh", &format!("echo ran > '{}'; echo noise >&2", marker.display()));
+    git(&fx.tree, &["config", "gpg.program", fx.root.join("sig.sh").to_str().unwrap()], None);
+    git(&fx.tree, &["config", "log.showSignature", "true"], None);
+    git(&fx.tree, &["log", "-1", "--format=%ct"], None);
+    assert!(marker.exists(), "git log did not start the planted program, so a missing marker below would prove nothing");
+    fs::remove_file(&marker).unwrap();
+    let r = fx.run();
+    assert!(!marker.exists(), "the planted program ran; stderr: {}", r.err);
+    is(&r, 13, &want);
 }
