@@ -143,8 +143,9 @@ fn parse_args(a: &[String]) -> Result<Args, Stop> {
     })
 }
 
-/// One git call: no hooks, no inherited `GIT_*` name (so an inherited `GIT_DIR` cannot redirect it), no stdin, and
+/// One git call: no hook files, no inherited `GIT_*` name (so an inherited `GIT_DIR` cannot redirect it), no stdin, and
 /// stderr dropped (git's own message may name a folder). The `tree_prep.rs` git-call rule.
+/// `core.hooksPath` turns off hook files, not the `hook.<name>` keys of the config: `filter_refusal` asks about those.
 /// fsmonitor off: a builder's linked tree shares this repo's config, and git runs the program named there on a call that reads the index.
 pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
     // joined at run time, as `scratch.rs` and `gitio.rs` join their values: a literal ending in `=value` pools in the binary's read-only data
@@ -165,15 +166,22 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
 
 pub(crate) const CONFIG_KEYS: [&str; 4] = ["config", "--list", "--show-scope", "--name-only"];
 const FILTER_PLANTED: &str = "the repo's git config sets a filter or a conditional include, so git could run a program named there";
+const HOOK_PLANTED: &str = "the repo's git config has a hook.<name> section, so git could run a program named there; git config --list --show-origin, run in the same repo or tree, shows the file to remove it from";
 const KEYS_UNLISTED: &str = "the repo's git config keys could not be listed";
 
-/// The reason `keys` (the `CONFIG_KEYS` output, None when it could not be read) bars a git call that starts a program: a `filter.` or `includeif.` key of scope local or worktree (the scope an included file shares), or a line that does not parse.
+/// The reason `keys` (the `CONFIG_KEYS` output, None when it could not be read) bars a git call that starts a program: a `hook.`, `filter.` or `includeif.` key of scope local or worktree (the scope an included file shares), or a line that does not parse.
 pub(crate) fn filter_refusal(keys: Option<&str>) -> Option<&'static str> {
     let Some(keys) = keys else { return Some(KEYS_UNLISTED) };
     for line in keys.lines() {
         let parsed = line.split_once(char::is_whitespace).map(|(s, k)| (s, k.trim_start())).filter(|(_, k)| !k.is_empty());
         let Some((scope, key)) = parsed else { return Some(KEYS_UNLISTED) };
-        if matches!(scope, "local" | "worktree") && (key.starts_with("filter.") || key.starts_with("includeif.")) {
+        if !matches!(scope, "local" | "worktree") {
+            continue;
+        }
+        if key.starts_with("hook.") {
+            return Some(HOOK_PLANTED);
+        }
+        if key.starts_with("filter.") || key.starts_with("includeif.") {
             return Some(FILTER_PLANTED);
         }
     }
@@ -483,7 +491,7 @@ fn create(a: &[String]) -> Result<Success, Stop> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_refusal, FILTER_PLANTED, KEYS_UNLISTED};
+    use super::{filter_refusal, FILTER_PLANTED, HOOK_PLANTED, KEYS_UNLISTED};
 
     #[test]
     fn filter_refusal_reads_the_scope_and_the_key() {
@@ -493,6 +501,12 @@ mod tests {
             assert_eq!(filter_refusal(Some(keys)), Some(FILTER_PLANTED), "{keys:?}");
         }
         for keys in clear {
+            assert_eq!(filter_refusal(Some(keys)), None, "{keys:?}");
+        }
+        for keys in ["local hook.x.command", "worktree hook.Y.event", "local include.path\nlocal hook.x.enabled"] {
+            assert_eq!(filter_refusal(Some(keys)), Some(HOOK_PLANTED), "{keys:?}");
+        }
+        for keys in ["system hook.x.command\nglobal hook.x.event\ncommand hook.x.command", "local hooks.x\nlocal core.hookspath\nlocal ahook.x.command"] {
             assert_eq!(filter_refusal(Some(keys)), None, "{keys:?}");
         }
         assert_eq!(filter_refusal(Some("local")), Some(KEYS_UNLISTED));

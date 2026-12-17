@@ -232,3 +232,87 @@ fn filter_in_the_user_config_is_not_refused() {
     let torn = fx.teardown(Some(&fx.home));
     assert_eq!(parts(&torn), (0, "teardown=pass ticket=t1 manifest_left=0\n".to_string(), String::new()), "{}", parts(&torn).2);
 }
+
+const HOOK_REASON: &str = "the repo's git config has a hook.<name> section, so git could run a program named there; git config --list --show-origin, run in the same repo or tree, shows the file to remove it from";
+
+/// The marker shows that the plant is live, or this git is older than 2.54 and has no config hooks; the refusal is checked on both.
+fn hook_ran(fx: &Fx) -> bool {
+    let v = git(&fx.repo, &["version"]);
+    let mut n = v.trim_start_matches("git version ").split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let old = (n.next().unwrap_or(0), n.next().unwrap_or(0)) < (2, 54);
+    fs::remove_file(&fx.marker).is_ok() || old
+}
+
+/// Sets a config hook that starts the marker program; `key` says where it is set.
+fn plant_hook(fx: &Fx, dir: &Path, key: &str) {
+    let inc = fx.home.join("hook.inc");
+    write(&inc, &format!("[hook \"x\"]\n\tcommand = {}\n\tevent = post-checkout\n\tevent = reference-transaction\n", fx.script), false);
+    match key {
+        "include.path" => { git(dir, &["config", key, inc.to_str().unwrap()]); }
+        "worktree" => { git(dir, &["config", "--worktree", "hook.x.command", &fx.script]); git(dir, &["config", "--worktree", "hook.x.event", "post-index-change"]); }
+        _ => {
+            git(dir, &["config", key, &fx.script]);
+            git(dir, &["config", "--add", "hook.x.event", "post-checkout"]);
+        }
+    }
+}
+
+/// H1: `workspace create` refuses a repo whose own config sets a hook, directly, with a mixed-case section name or through an include, and writes nothing.
+#[test]
+fn hook_planted_workspace_create_refuses_and_writes_nothing() {
+    for (name, key) in [("a hook key", "hook.x.command"), ("a mixed-case section", "Hook.x.command"), ("include.path", "include.path")] {
+        let fx = fx("hcreate", &[("f.txt", "one", false)], &[]);
+        plant_hook(&fx, &fx.repo, key);
+        git(&fx.repo, &["worktree", "add", "-q", "--detach", fx.home.join("linked").to_str().unwrap(), "HEAD"]);
+        assert!(hook_ran(&fx), "{name}: the planted hook did not run, so a missing marker below would prove nothing");
+        let o = fx.create(None);
+        assert_eq!(parts(&o), (2, String::new(), format!("harness: error: {HOOK_REASON}\n")), "{name}");
+        assert!(["w", "m"].iter().all(|d| fs::read_dir(fx.t.0.join(d)).unwrap().count() == 0), "{name}: the workspace root or the manifest dir holds an entry");
+        assert_eq!(git(&fx.repo, &["branch", "--list", "ws/t1"]), "", "{name}: the branch ws/t1 was made");
+        assert!(!fx.marker.exists(), "{name}: the planted hook ran");
+    }
+}
+
+/// H2: teardown, the ticket gate and tree preparation refuse a planted hook as they refuse a filter; teardown asks in the tree, so a worktree-scope key shows.
+#[test]
+fn hook_planted_other_callers_refuse() {
+    let fx = fx("hteardown", &[("f.txt", "one", false)], &[]);
+    assert_eq!(parts(&fx.create(None)).0, 0);
+    let tree = fx.t.0.join("w/t1/tree");
+    git(&fx.repo, &["config", "extensions.worktreeConfig", "true"]);
+    plant_hook(&fx, &tree, "worktree");
+    assert!(!git(&fx.repo, &["config", "--list", "--name-only"]).contains("hook."), "the key shows in the repo folder");
+    let touch = || fs::OpenOptions::new().append(true).open(tree.join("f.txt")).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+    touch();
+    git(&tree, &["status", "--porcelain"]);
+    assert!(hook_ran(&fx), "the planted hook did not run, so a missing marker below would prove nothing");
+    touch();
+    let kept = fx.teardown(None);
+    assert!(!fx.marker.exists(), "the planted hook ran during teardown");
+    assert_eq!((parts(&kept).0, parts(&kept).1), (1, "teardown=fail ticket=t1 manifest_left=1\n".to_string()));
+    assert_eq!(parts(&kept).2.lines().next(), Some(format!("harness: the worktree was not removed: {HOOK_REASON}").as_str()));
+    assert!(tree.is_dir(), "the tree was removed");
+    git(&tree, &["config", "--worktree", "--remove-section", "hook.x"]);
+    assert_eq!(parts(&fx.teardown(None)).0, 0);
+    let fx = gate_fx("hgate", false);
+    plant_hook(&fx, &fx.repo, "hook.x.command");
+    let o = fx.gate("t1", None);
+    assert_eq!(parts(&o), (2, String::new(), format!("harness: error: {HOOK_REASON}\n")));
+    assert_eq!(fx.ran("p"), 0, "a check ran");
+    let spec = Spec { id: "ticket-test", program: "ci/check.sh", args: &[], budget: Duration::from_secs(20), max_output: 4000 };
+    let fx = prep_fx(false);
+    plant_hook(&fx, &fx.repo, "hook.x.command");
+    assert_eq!(prepare_and_run(&fx.repo, &fx.base, &fx.head, &fx.head, &spec).unwrap_err(), HOOK_REASON);
+    assert!(!fx.marker.exists() && fx.ran("ran") == 0, "the hook or the check ran");
+}
+
+/// H3: a hook section in the user's own config is not refused.
+#[test]
+fn hook_in_the_user_config_is_not_refused() {
+    let fx = fx("huser", &[("f.txt", "one", false)], &[]);
+    write(&fx.home.join(".gitconfig"), &format!("[hook \"u\"]\n\tcommand = {}\n\tevent = post-checkout\n", fx.script), false);
+    assert!(git_with(Some(&fx.home), &fx.repo, &["config", "--list", "--show-scope", "--name-only"]).contains("global\thook.u.command"));
+    let created = fx.create(Some(&fx.home));
+    assert_eq!(parts(&created).0, 0, "{}", parts(&created).2);
+    assert_eq!(parts(&fx.teardown(Some(&fx.home))).0, 0);
+}
