@@ -678,7 +678,7 @@ fn lower(s: &str) -> String {
 /// A git command in the repo: no inherited GIT_ name, no replace refs, no lazy fetch, no color, no external diff.
 fn git_cmd(repo: &Path) -> std::process::Command {
     let mut c = std::process::Command::new("git");
-    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo);
+    c.arg("--no-replace-objects").arg("-C").arg(repo);
     c.args(["-c", "color.ui=false", "-c", "diff.relative=false", "-c", "diff.external=", "-c", "core.fsmonitor=false"]);
     c.args(["-c", "diff.interHunkContext=0", "-c", "diff.suppressBlankEmpty=false"]);
     for (k, _) in std::env::vars_os() {
@@ -686,6 +686,7 @@ fn git_cmd(repo: &Path) -> std::process::Command {
             c.env_remove(&k);
         }
     }
+    c.env("GIT_NO_LAZY_FETCH", "1");
     c
 }
 

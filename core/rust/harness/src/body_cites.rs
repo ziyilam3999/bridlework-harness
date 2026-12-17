@@ -83,12 +83,13 @@ fn parse_args(a: &[String]) -> Option<Args> {
 /// One read-only git call on the repo: no inherited GIT_ name, no stdin, no replace refs, no lazy fetch.
 fn git(repo: &Path, args: &[&str]) -> Option<Output> {
     let mut c = Command::new("git");
-    c.arg("--no-replace-objects").arg("--no-lazy-fetch").arg("-C").arg(repo).args(args);
+    c.arg("--no-replace-objects").arg("-C").arg(repo).args(args);
     for (k, _) in std::env::vars_os() {
         if k.as_encoded_bytes().starts_with(b"GIT_") {
             c.env_remove(&k);
         }
     }
+    c.env("GIT_NO_LAZY_FETCH", "1");
     c.stdin(Stdio::null()).output().ok()
 }
 

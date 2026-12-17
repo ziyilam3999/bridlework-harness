@@ -3,7 +3,7 @@
 //! It writes nothing and starts no child process. `packet-write` below is the one writer of this file; `packet-resume` starts git calls.
 use crate::launcher::{parse_json, J};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
-use crate::workspace::{filter_refusal, git, CONFIG_KEYS};
+use crate::workspace::{filter_refusal, git, git_no_fetch, CONFIG_KEYS};
 use crate::limit_check::rotation_check::judge as rotation_judge;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -161,9 +161,9 @@ fn resume(packet: &Path, repo: &Path) -> Result<(String, bool), String> {
     let named = git(&top, &["rev-parse", "--path-format=absolute", "--show-toplevel"]).and_then(|t| Path::new(&t).canonicalize().ok());
     if named.as_deref() != Some(top.as_path()) { return Err("repo: not the top of a git work tree".into()); }
     let head = git(&top, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok_or("repo: HEAD cannot be read")?;
-    let listed = git(&top, &["--no-lazy-fetch", "ls-files", "--stage", "-v"]).ok_or("repo: the tree cannot be read")?;
+    let listed = git_no_fetch(&top, &["ls-files", "--stage", "-v"]).ok_or("repo: the tree cannot be read")?;
     if listed.lines().any(|l| l.contains(" 160000 ") || !l.starts_with(['H', 'M'])) { return Err("repo: a submodule, or a file git is told not to look at".into()); }
-    let changes = git(&top, &["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects", "status", "--porcelain", "--untracked-files=all"]).ok_or("repo: the tree cannot be read")?;
+    let changes = git_no_fetch(&top, &["--no-optional-locks", "--no-replace-objects", "status", "--porcelain", "--untracked-files=all"]).ok_or("repo: the tree cannot be read")?;
     let mut off = Vec::new();
     if head != want { off.push("head"); }
     if !changes.is_empty() { off.push("tree"); }
