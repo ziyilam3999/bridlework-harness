@@ -653,8 +653,8 @@ fn child_fails_after_the_plant() {
     panic!("stopped after the plant");
 }
 
-/// A run that fails after the plant leaves no scratch folder, and with one of the names exported it writes nothing in the repo or the
-/// file that name points at.
+/// A run that fails after the plant leaves nothing in its TMPDIR. With one of the names pointed at another repo, the git folder of that
+/// repo stays as it was.
 #[test]
 fn a_failed_run_leaves_no_scratch_and_writes_in_no_other_repo() {
     let fx = fixture("other", "bad", "good", true, GOOD_CHECK);
