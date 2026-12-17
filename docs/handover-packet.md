@@ -26,7 +26,7 @@ is fine). The verb starts git calls and asks the config keys first.
 
 | Exit | Answer |
 |------|--------|
-| 0 | no reason found: `resume ok=yes next_action=<the field>` |
+| 0 | no reason found, and every named gate green with the repo unchanged after them: `resume ok=yes next_action=<the field>` |
 | 10 | one reason or more: `resume ok=no reason=<head,tree,verification>`; no next action; no gate is started |
 | 11 | a named gate is red: `resume ok=no repair=<ids of the red gates, in the order given>`; no next action |
 | 2 | a bad call |
@@ -45,4 +45,4 @@ again, and a change gives exit 3, `gate: HEAD or the tree changed while the gate
 Without `--gate` the `gates/` folder is not read. The verb prints the answer and repairs nothing.
 
 The output of a gate is not shown. The verb sets none of the `HARNESS_GATE_*` values of `harness ticket gate`, so a gate that needs them
-(`test-ratchet`) is red here.
+(`test-ratchet`) is red here unless the environment of the caller already holds them.
