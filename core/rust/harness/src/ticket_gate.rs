@@ -128,7 +128,7 @@ fn git_pinned(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
     c.current_dir(root)
-        .args(["--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects"])
+        .args(["--no-optional-locks", "--no-replace-objects"])
         .arg("--git-dir")
         .arg(root.join(".git"))
         .arg("--work-tree")
@@ -142,6 +142,7 @@ fn git_pinned(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
             c.env_remove(k);
         }
     }
+    c.env("GIT_NO_LAZY_FETCH", "1");
     let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
