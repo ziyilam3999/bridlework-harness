@@ -1932,8 +1932,8 @@ fn reap_tree_git_refuses_exit_3() {
         assert!(!unlocked.contains("locked"), "the tree is unlocked: {unlocked}");
         let events_ahead = f.quarantined().len();
         assert_eq!(events_ahead, 1, "row (a): one event ahead of the re-run");
-        rerun_line(&f, "row (a), the re-run", "reap=done ticket=t1 moved=1 crossed=0 left=0");
         let run_1 = f.batches(T1)[0].clone();
+        rerun_line(&f, "row (a), the re-run", "reap=done ticket=t1 moved=1 crossed=0 left=0");
         let batches = f.batches(T1);
         assert_eq!(batches.len(), 2, "row (a): two batches");
         let fresh = batches.iter().find(|b| **b != run_1).expect("the batch that is not run 1's");
