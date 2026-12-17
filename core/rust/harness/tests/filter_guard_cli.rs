@@ -63,7 +63,7 @@ struct Fx {
     base: String,
     head: String,
 }
-/// A scratch world: `home` holds a marker-making filter program and its marker, `r` a repo with the commits `base` then `head`; `@HOME@` in a file body is the home folder, and `* filter=x` sits in the attributes file the repo's trees share.
+/// A scratch world: `home` holds a marker-making filter program and its marker, `r` a repo; `@HOME@` in a file body is the home folder, and `* filter=x` sits in the attributes file the repo's trees share.
 fn fx(tag: &str, base: &[(&str, &str, bool)], head: &[(&str, &str, bool)]) -> Fx {
     let raw = std::env::temp_dir().join(format!("fguard-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::SeqCst)));
     let _ = fs::remove_dir_all(&raw);
