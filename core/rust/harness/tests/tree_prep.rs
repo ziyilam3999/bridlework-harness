@@ -50,16 +50,43 @@ fn child_run() {
 
 // ---------- parent side ----------
 
-fn base_dir(name: &str) -> PathBuf {
+/// A scratch folder that goes when it drops, so also when the test that made it fails.
+struct Scratch(PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn base_dir(name: &str) -> Scratch {
     let p = std::env::temp_dir().join(format!("htp-{}-{}", name, std::process::id()));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
-    p
+    Scratch(p)
+}
+
+/// Inherited names that can send a git call of this file to another repo, index, object store or config file.
+const STRIPPED: [&str; 6] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_CONFIG"];
+
+fn gitcmd(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    for k in STRIPPED {
+        c.env_remove(k);
+    }
+    c.current_dir(dir);
+    c
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
-        .current_dir(dir)
+    let o = gitcmd(dir)
         .env("GIT_AUTHOR_NAME", "Tester")
         .env("GIT_AUTHOR_EMAIL", ["1+t", "@", "users.", "noreply.example"].concat())
         .env("GIT_COMMITTER_NAME", "Tester")
@@ -84,7 +111,7 @@ fn put(dir: &Path, rel: &str, body: &str, mode: u32) {
 
 /// A scratch world: `repo` (a git repo), `tmp` (the child's scratch root, starts empty), `work` (decoys, logs, markers).
 struct Fx {
-    root: PathBuf,
+    root: Scratch,
     repo: PathBuf,
     tmp: PathBuf,
     work: PathBuf,
@@ -243,7 +270,6 @@ fn red_at_base_green_at_head_reports_both_shas_and_exit_codes() {
     assert_eq!((o.head_sha.as_str(), o.head_end.as_str()), (fx.head.as_str(), "exit:0"));
     assert!(fx.base.len() >= 40 && fx.head.len() >= 40);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -255,7 +281,6 @@ fn a_check_added_by_the_fix_is_carried_to_base() {
     assert_eq!(o.head_end, "exit:0");
     assert_eq!(git(&fx.repo, &["status", "--porcelain"]), "");
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -288,7 +313,6 @@ fn a_symlinked_check_folder_at_base_never_writes_outside_the_tree() {
     assert!(o.err.is_some(), "{}", o.raw);
     assert_eq!(std::fs::read_to_string(outside.join("check.sh")).unwrap(), "victim\n");
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -327,7 +351,6 @@ fn a_dot_dot_check_path_never_writes_outside_the_trees() {
     assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "victim\n");
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -353,7 +376,6 @@ fn a_relative_tmpdir_is_refused_and_creates_nothing_in_the_repo() {
     assert!(!admin.exists() || std::fs::read_dir(&admin).unwrap().count() == 0);
     drop(guard);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -366,7 +388,6 @@ fn a_check_path_naming_dot_git_in_any_case_is_refused() {
         assert_clean(&fx);
     }
     drop(guard);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -377,7 +398,6 @@ fn a_check_that_breaks_its_own_dot_git_leaves_no_stale_entry() {
         assert!(o.ok, "{} {}", name, o.raw);
         assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:0", "exit:0"));
         assert_clean(&fx);
-        let _ = std::fs::remove_dir_all(fx.root);
     }
 }
 
@@ -410,7 +430,6 @@ fn the_check_sees_no_git_variables_and_cannot_touch_another_index() {
     assert_eq!(std::fs::read(&dindex).unwrap(), d0);
     assert_eq!(std::fs::read(&mindex).unwrap(), m0);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -426,8 +445,6 @@ fn both_ends_run_at_an_identical_path() {
     assert_eq!(lines.len(), 6, "{}", text);
     assert_eq!(lines[0..3], lines[3..6]);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -443,7 +460,6 @@ fn a_signal_at_base_is_reported_as_a_signal() {
         assert!(o.ok, "{} {}", name, o.raw);
         assert_eq!(o.base_end, want, "case {}", name);
         assert_clean(&fx);
-        let _ = std::fs::remove_dir_all(fx.root);
     }
 }
 
@@ -499,7 +515,6 @@ fn bad_inputs_are_refused_before_any_tree_exists() {
     assert!(!marker.exists(), "linked work tree: the check ran before the refusal");
     git(&fx.repo, &["worktree", "remove", "--force", linked.to_str().unwrap()]);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -511,7 +526,6 @@ fn git_hooks_never_fire_during_tree_preparation() {
     assert!(o.ok, "{}", o.raw);
     assert!(!marker.exists(), "a repo hook fired during tree preparation");
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -521,7 +535,6 @@ fn an_existing_non_executable_check_at_base_still_runs_there() {
     assert!(o.ok, "{}", o.raw);
     assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:1", "exit:0"));
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -533,7 +546,6 @@ fn relative_worktree_pointers_do_not_break_cleanup_between_the_ends() {
         assert!(o.ok, "{} {}", name, o.raw);
         assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:0", "exit:0"), "case {}", name);
         assert_clean(&fx);
-        let _ = std::fs::remove_dir_all(fx.root);
     }
 }
 
@@ -566,8 +578,6 @@ fn concurrent_runs_on_one_repo_see_the_same_pointer_at_both_ends() {
     }
     assert_clean(&fx);
     assert_eq!(std::fs::read_dir(&ta).unwrap().count() + std::fs::read_dir(&tb).unwrap().count(), 0, "scratch roots not empty");
-    let _ = std::fs::remove_dir_all(fx.root);
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -582,7 +592,6 @@ fn a_content_filter_at_head_does_not_change_what_runs() {
     assert!(o.ok, "{}", o.raw);
     assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:1", "exit:0"), "{}", o.raw);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 #[test]
@@ -592,7 +601,6 @@ fn read_only_folders_left_by_a_check_do_not_block_cleanup() {
     assert!(o.ok, "{}", o.raw);
     assert_eq!((o.base_end.as_str(), o.head_end.as_str()), ("exit:0", "exit:0"));
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
 }
 
 // ---------- a planted fsmonitor runs nothing ----------
@@ -610,7 +618,7 @@ fn plant_fsmonitor(repo: &Path, home: &Path) -> PathBuf {
     git(repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
     git(&linked, &["config", "core.fsmonitor", script.to_str().unwrap()]);
     // Twin: the plant is live. One plain call that reads the index, made outside the engine, leaves the marker.
-    let _ = Command::new("git").current_dir(&linked).args(["status", "--porcelain"]).stdin(std::process::Stdio::null()).output().unwrap();
+    let _ = gitcmd(&linked).args(["status", "--porcelain"]).stdin(std::process::Stdio::null()).output().unwrap();
     assert!(marker.exists(), "the planted fsmonitor did not run, so a missing marker below would prove nothing");
     std::fs::remove_file(&marker).unwrap();
     marker
@@ -634,7 +642,37 @@ fn fsmonitor_planted_tree_prep_runs_nothing_and_answers_the_same() {
     // The linked tree the plant was written from goes before the cleanup check, which counts the repo's work trees.
     git(&fx.repo, &["worktree", "remove", "--force", fx.work.join("linked").to_str().unwrap()]);
     assert_clean(&fx);
-    let _ = std::fs::remove_dir_all(fx.root);
+}
+
+/// The child of the test below: it stops after the plant, as a failed run does.
+#[test]
+#[ignore]
+fn child_fails_after_the_plant() {
+    let fx = fixture("stop", "bad", "good", true, GOOD_CHECK);
+    plant_fsmonitor(&fx.repo, &fx.work);
+    panic!("stopped after the plant");
+}
+
+/// A run that fails after the plant leaves no scratch folder, and with one of the names exported it writes nothing in the repo or the
+/// file that name points at.
+#[test]
+fn a_failed_run_leaves_no_scratch_and_writes_in_no_other_repo() {
+    let fx = fixture("other", "bad", "good", true, GOOD_CHECK);
+    let (gd, cfg) = (fx.repo.join(".git"), fx.repo.join(".git/other-config"));
+    std::fs::write(&cfg, "").unwrap();
+    let sums = || Command::new("sh").current_dir(&gd).args(["-c", "find . -type f | sort | xargs cksum"]).output().unwrap().stdout;
+    let before = sums();
+    assert!(!before.is_empty());
+    let at = [gd.clone(), fx.repo.clone(), gd.join("index"), gd.clone(), gd.join("objects"), cfg];
+    for (k, v) in STRIPPED.iter().zip(at) {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--exact", "child_fails_after_the_plant", "--nocapture"]).env("TMPDIR", &fx.tmp).env(k, &v);
+        let o = c.output().unwrap();
+        let text = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && text.contains("stopped after the plant"), "{k}: the child did not reach its stop: {text}");
+        assert!(sums() == before, "{k}: the child wrote in the other repo");
+        assert_eq!(std::fs::read_dir(&fx.tmp).unwrap().count(), 0, "{k}: the failed child left its scratch folder");
+    }
 }
 
 trait SpawnPiped {
