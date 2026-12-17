@@ -16,15 +16,22 @@ use std::path::Path;
 
 const USAGE: &str = "usage: harness session rotation-check --log <abs file> --session-id <uuid> --transcript <abs file> --utc-offset <+HH:MM|-HH:MM> [--now-ms <n>] [--config <abs file>]";
 
-fn bad(msg: &str) -> i32 {
-    eprintln!("harness: error: {msg}");
-    eprintln!("{USAGE}");
-    2
+/// Is the session due, the stdout line that says so, and the session id.
+pub struct Verdict {
+    pub due: bool,
+    pub line: String,
+    pub session_id: String,
 }
 
-fn refuse(what: &str, why: &str) -> i32 {
+fn bad(msg: &str) -> Result<Verdict, i32> {
+    eprintln!("harness: error: {msg}");
+    eprintln!("{USAGE}");
+    Err(2)
+}
+
+fn refuse(what: &str, why: &str) -> Result<Verdict, i32> {
     eprintln!("harness: rotation-check refused: {what}: {why}");
-    3
+    Err(3)
 }
 
 /// The local day number of a moment: floor((ms / 1000 + offset seconds) / 86400).
@@ -80,6 +87,18 @@ fn read_compactions(path: &Path) -> Result<crate::session_tokens::Totals, String
 }
 
 pub fn rotation_check_cmd(a: &[String]) -> i32 {
+    match judge(a) {
+        Ok(v) => {
+            println!("{}", v.line);
+            if v.due { 10 } else { 0 }
+        }
+        Err(code) => code,
+    }
+}
+
+/// The judgement from the flags of the verb. No stdout; an `Err` is an exit code whose
+/// stderr lines are printed.
+pub fn judge(a: &[String]) -> Result<Verdict, i32> {
     let mut log: Option<&str> = None;
     let mut sid: Option<&str> = None;
     let mut transcript: Option<&str> = None;
@@ -130,7 +149,7 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
             Ok(d) => d.as_millis() as i128,
             Err(_) => {
                 eprintln!("harness: error: clock is before the epoch");
-                return 2;
+                return Err(2);
             }
         },
     };
@@ -141,7 +160,7 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
             Ok(n) => Some(n),
             Err(e) => {
                 eprintln!("harness: rotation-check refused: {e}");
-                return 3;
+                return Err(3);
             }
         },
         None => None,
@@ -194,10 +213,18 @@ pub fn rotation_check_cmd(a: &[String]) -> i32 {
     if let Some(l) = limit {
         line.push_str(&format!(" max_context={} rotate_context_tokens={l}", totals.max_context));
     }
-    println!("{line}");
-    if marks.is_empty() {
-        0
-    } else {
-        10
+    Ok(Verdict { due: !marks.is_empty(), line, session_id: sid.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn judge_gives_the_exit_code_and_no_verdict() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let call = ["--log", "/none/log", "--session-id", id, "--transcript", "/none/t", "--utc-offset", "+08:00"].map(String::from);
+        assert_eq!(judge(&call[2..]).err(), Some(2), "a bad call");
+        assert_eq!(judge(&call).err(), Some(3), "a log that is not there");
     }
 }
