@@ -128,7 +128,7 @@ fn git_pinned(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let fsmonitor = ["core.fsmonitor", "false"].join("=");
     let mut c = Command::new("git");
     c.current_dir(root)
-        .arg("--no-optional-locks")
+        .args(["--no-optional-locks", "--no-replace-objects"])
         .arg("--git-dir")
         .arg(root.join(".git"))
         .arg("--work-tree")
@@ -142,6 +142,7 @@ fn git_pinned(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
             c.env_remove(k);
         }
     }
+    c.env("GIT_NO_LAZY_FETCH", "1");
     let out = c.stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
@@ -155,6 +156,10 @@ fn clean_tree(root: &Path) -> Result<(), Stop> {
     let keys = git_pinned(root, &CONFIG_KEYS).map(|k| String::from_utf8_lossy(&k).into_owned());
     if let Some(r) = filter_refusal(keys.as_deref()) {
         return Err(err2(r));
+    }
+    let listed = git_pinned(root, &["ls-files", "--stage", "-v"]).ok_or_else(|| err2("git ls-files could not be read"))?;
+    if String::from_utf8_lossy(&listed).lines().any(|l| !l.starts_with(['H', 'M']) || l.split(' ').nth(1) == Some("160000")) {
+        return Err(err2("the repo folder holds a submodule or a file git is told not to look at"));
     }
     let out = git_pinned(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).ok_or_else(|| err2("git status could not be read"))?;
     if !out.is_empty() {

@@ -316,3 +316,53 @@ fn hook_in_the_user_config_is_not_refused() {
     assert_eq!(parts(&created).0, 0, "{}", parts(&created).2);
     assert_eq!(parts(&fx.teardown(Some(&fx.home))).0, 0);
 }
+
+const NOT_CLEAN: &str = "harness: error: the repo folder is not clean (a changed or untracked path is present)\n";
+const MARKED: &str = "harness: error: the repo folder holds a submodule or a file git is told not to look at\n";
+
+/// L: the clean check works from local objects only.
+#[test]
+fn ticket_gate_clean_check_uses_local_objects_only() {
+    let fx = gate_fx("lazy", false);
+    let tree = git(&fx.repo, &["rev-parse", "HEAD^{tree}"]);
+    for (k, v) in [("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"), ("remote.origin.url", fx.home.to_str().unwrap()), ("remote.origin.promisor", "true"), ("remote.origin.uploadpack", fx.script.as_str())] {
+        git(&fx.repo, &["config", k, v]);
+    }
+    fs::remove_file(fx.repo.join(".git/objects").join(&tree[..2]).join(&tree[2..])).unwrap();
+    let o = fx.gate("t1", None);
+    assert!(!fx.marker.exists(), "the remote's program ran");
+    assert_eq!(parts(&o), (2, String::new(), "harness: error: git status could not be read\n".to_string()));
+}
+
+/// M: the clean check compares every tracked path with HEAD, or refuses; test G has the passing twin.
+#[test]
+fn ticket_gate_clean_check_covers_every_tracked_path() {
+    for how in ["assume-unchanged", "skip-worktree", "submodule", "replace"] {
+        let fx = gate_fx("tracked", false);
+        let edit = |body: &str| fs::write(fx.repo.join("src/value.txt"), body).unwrap();
+        let want = match how {
+            "assume-unchanged" | "skip-worktree" => {
+                git(&fx.repo, &["update-index", &format!("--{how}"), "src/value.txt"]);
+                edit("edited");
+                MARKED
+            }
+            "submodule" => {
+                git(&fx.repo, &["update-index", "--add", "--cacheinfo", &format!("160000,{},sm", fx.head)]);
+                git(&fx.repo, &["commit", "-q", "-m", "sm"]);
+                fs::create_dir(fx.repo.join("sm")).unwrap();
+                MARKED
+            }
+            _ => {
+                edit("edited");
+                git(&fx.repo, &["add", "-A"]);
+                let (tree, parent) = (git(&fx.repo, &["write-tree"]), git(&fx.repo, &["rev-parse", "HEAD^"]));
+                let swap = git(&fx.repo, &["commit-tree", &tree, "-p", &parent, "-m", "r"]);
+                git(&fx.repo, &["replace", "HEAD", &swap]);
+                NOT_CLEAN
+            }
+        };
+        let o = fx.gate("t1", None);
+        assert_eq!(parts(&o), (2, String::new(), want.to_string()), "{how}");
+        assert_eq!(fx.ran("p") + fx.ran("t"), 0, "{how}: a check ran");
+    }
+}
