@@ -60,6 +60,8 @@ pub mod owed;
 #[cfg(unix)]
 pub(crate) mod open_flags;
 pub mod overlay;
+#[cfg(unix)]
+pub mod packet;
 pub mod permission;
 pub mod path_map;
 #[cfg(unix)]
