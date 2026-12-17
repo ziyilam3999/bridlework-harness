@@ -1,0 +1,26 @@
+{
+  "title": "handover packet",
+  "description": "One handover packet, the file of `harness session packet-check`: a version and 16 text fields, where an absent or white space field counts as not filled and a field with nothing to say holds the word none.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["v", "objective", "focus_groups", "active_tickets", "acceptance_criteria", "completed_work", "decisions", "constraints", "blockers", "do_not_repeat", "wiki_pages", "controls", "git_state", "verification", "review_status", "main_plan", "next_action"],
+  "properties": {
+    "v": { "const": 1 },
+    "objective": { "type": "string", "pattern": "\\S", "description": "What the work is to reach." },
+    "focus_groups": { "type": "string", "pattern": "\\S", "description": "The focus groups of the work, as the session states them." },
+    "active_tickets": { "type": "string", "pattern": "\\S", "description": "The tickets the session has in hand." },
+    "acceptance_criteria": { "type": "string", "pattern": "\\S", "description": "What done looks like for the work." },
+    "completed_work": { "type": "string", "pattern": "\\S", "description": "The work the session has finished." },
+    "decisions": { "type": "string", "pattern": "\\S", "description": "The decisions the session took." },
+    "constraints": { "type": "string", "pattern": "\\S", "description": "The limits the work has to hold." },
+    "blockers": { "type": "string", "pattern": "\\S", "description": "What stops the work, or none." },
+    "do_not_repeat": { "type": "string", "pattern": "\\S", "description": "What a fresh worker is not to do again." },
+    "wiki_pages": { "type": "string", "pattern": "\\S", "description": "The wiki pages the work has read or written." },
+    "controls": { "type": "string", "pattern": "\\S", "description": "The skills, hooks and gates that bear on the work." },
+    "git_state": { "type": "string", "pattern": "\\S", "description": "The state of the branch and its commits." },
+    "verification": { "type": "string", "pattern": "\\S", "description": "How the work was checked, and with what result." },
+    "review_status": { "type": "string", "pattern": "\\S", "description": "Where the review of the work stands." },
+    "main_plan": { "type": "string", "pattern": "\\S", "description": "The plan row the work belongs to." },
+    "next_action": { "type": "string", "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029])[\\s\\S]*\\S", "description": "The next action of the work, on one line: no control character, U+2028 or U+2029." }
+  }
+}
