@@ -4,7 +4,7 @@ use std::process::Command;
 
 const MAX_BYTES: usize = 1024 * 1024;
 
-/// Reads the stored objects: no replace ref or graft of this clone, no fsmonitor, no work file that a weak stat check takes for the staged one.
+/// No replace ref or graft of this clone, no fsmonitor, no work file that a weak stat check takes for the staged one.
 fn git(args: &[&str]) -> Result<Vec<u8>, String> {
     let pins = [["core.fsmonitor", "false"], ["core.trustctime", "true"], ["core.checkStat", "default"], ["i18n.logOutputEncoding", "UTF-8"]];
     let mut c = Command::new("git");

@@ -99,6 +99,7 @@ fn a_staged_scan_runs_no_diff_in_a_submodule() {
     git(&r, &["commit", "-q", "-m", "gitlink"]);
     git(&r, &["update-index", "--cacheinfo", &tips[1]]);
     let before = scan(&r, &["--staged"]);
+    assert_eq!((before.0, before.1.as_str()), (0, ""));
     let (prog, marker) = program(&s);
     git(&sub, &["config", "diff.x.textconv", &prog]);
     attribute(&sub);
@@ -158,7 +159,8 @@ fn a_range_or_tree_scan_reads_the_stored_commit() {
     for plant in ["encoding", "replace", "graft"] {
         let (_s, r) = fixture(plant, true);
         let before = (scan(&r, &["--range", "HEAD"]), scan(&r, &["--tree"]));
-        assert_eq!((before.0 .0, before.1 .0, before.0 .1.lines().count()), (1, 1, 2), "{:?}", before);
+        let hits = (before.0 .1.lines().count(), before.1 .1.lines().count());
+        assert_eq!((before.0 .0, before.1 .0, hits), (1, 1, (2, 1)), "{:?}", before);
         let empty = git(&r, &["rev-parse", "HEAD~1^{tree}"]);
         let clean = git(&r, &["commit-tree", "-m", "clean", &empty]);
         match plant {
