@@ -115,7 +115,10 @@ fn keys_are_judged_twice_string_unknown_then_v() {
     for (body, why) in [
         (plus(&packet(&[], &[]), "\"blockers\":null"), "a key is given twice"),
         (plus(&packet(&[], &[]), "\"v\":1"), "a key is given twice"),
+        (plus(&plus(&packet(&[], &[]), "\"extra\":1"), "\"extra\":1"), "a key is given twice"),
         (packet(&[], &[("blockers", "null")]), "blockers is not a string"),
+        (plus(&packet(&[], &[("blockers", "null")]), "\"extra\":1"), "blockers is not a string"),
+        (packet(&[], &[("v", "2"), ("blockers", "null")]), "blockers is not a string"),
         (packet(&[], &[("blockers", "[]")]), "blockers is not a string"),
         (plus(&packet(&[], &[]), "\"extra\":\"zebrafish\""), "an unknown key"),
         (plus(&packet(&["blockers"], &[]), "\"extra\":\"zebrafish\""), "an unknown key"),
