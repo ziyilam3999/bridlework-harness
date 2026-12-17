@@ -50,7 +50,7 @@ fn child_run() {
 
 // ---------- parent side ----------
 
-/// A scratch folder that goes when it drops, so also when the test that made it fails.
+/// A scratch folder that goes when it drops, a read-only folder in it too.
 struct Scratch(PathBuf);
 
 impl std::ops::Deref for Scratch {
@@ -62,7 +62,10 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if std::fs::remove_dir_all(&self.0).is_err() {
+            let _ = Command::new("chmod").args(["-R", "u+rwx"]).arg(&self.0).output();
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -650,6 +653,8 @@ fn fsmonitor_planted_tree_prep_runs_nothing_and_answers_the_same() {
 fn child_fails_after_the_plant() {
     let fx = fixture("stop", "bad", "good", true, GOOD_CHECK);
     plant_fsmonitor(&fx.repo, &fx.work);
+    put(&fx.work, "locked/file", "x", 0o644);
+    std::fs::set_permissions(fx.work.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
     panic!("stopped after the plant");
 }
 
@@ -663,8 +668,15 @@ fn a_failed_run_leaves_no_scratch_and_writes_in_no_other_repo() {
     let sums = || Command::new("sh").current_dir(&gd).args(["-c", "find . -type f | sort | xargs cksum"]).output().unwrap().stdout;
     let before = sums();
     assert!(!before.is_empty());
-    let at = [gd.clone(), fx.repo.clone(), gd.join("index"), gd.clone(), gd.join("objects"), cfg];
-    for (k, v) in STRIPPED.iter().zip(at) {
+    let at = [
+        ("GIT_DIR", gd.clone()),
+        ("GIT_WORK_TREE", fx.repo.clone()),
+        ("GIT_INDEX_FILE", gd.join("index")),
+        ("GIT_COMMON_DIR", gd.clone()),
+        ("GIT_OBJECT_DIRECTORY", gd.join("objects")),
+        ("GIT_CONFIG", cfg),
+    ];
+    for (k, v) in at {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--ignored", "--exact", "child_fails_after_the_plant", "--nocapture"]).env("TMPDIR", &fx.tmp).env(k, &v);
         let o = c.output().unwrap();
