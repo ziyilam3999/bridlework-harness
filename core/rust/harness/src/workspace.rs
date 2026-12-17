@@ -163,6 +163,23 @@ pub(crate) fn git(repo: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+pub(crate) const CONFIG_KEYS: [&str; 4] = ["config", "--list", "--show-scope", "--name-only"];
+const FILTER_PLANTED: &str = "the repo's git config sets a filter or a conditional include, so git could run a program named there";
+const KEYS_UNLISTED: &str = "the repo's git config keys could not be listed";
+
+/// The reason `keys` (the `CONFIG_KEYS` output, None when it could not be read) bars a git call that starts a program: a `filter.` or `includeif.` key of scope local or worktree (the scope an included file shares), or a line that does not parse.
+pub(crate) fn filter_refusal(keys: Option<&str>) -> Option<&'static str> {
+    let Some(keys) = keys else { return Some(KEYS_UNLISTED) };
+    for line in keys.lines() {
+        let parsed = line.split_once(char::is_whitespace).map(|(s, k)| (s, k.trim_start())).filter(|(_, k)| !k.is_empty());
+        let Some((scope, key)) = parsed else { return Some(KEYS_UNLISTED) };
+        if matches!(scope, "local" | "worktree") && (key.starts_with("filter.") || key.starts_with("includeif.")) {
+            return Some(FILTER_PLANTED);
+        }
+    }
+    None
+}
+
 /// The repo the ticket names, resolved once the `tree_prep.rs` way: canonical, the top level of its work tree, and
 /// a MAIN work tree (git dir == common dir), so a workspace is never made from another ticket's workspace.
 pub(crate) struct Repo {
@@ -368,6 +385,10 @@ fn create(a: &[String]) -> Result<Success, Stop> {
     if git(&repo.top, &["check-ref-format", "--branch", &branch]).is_none() {
         return Err(err2("the ticket id is not a legal branch name"));
     }
+    // Asked while nothing is written yet: a filter named in the repo's own config would run at the worktree add below.
+    if let Some(r) = filter_refusal(git(&repo.top, &CONFIG_KEYS).as_deref()) {
+        return Err(err2(r));
+    }
     // P1B-04: the node_modules link decision, still read-only, still before anything is written. A refusal here
     // leaves the folders empty, exactly like every other pre-write check.
     let nm = node_modules_decision(&repo, &base)?;
@@ -458,4 +479,24 @@ fn create(a: &[String]) -> Result<Success, Stop> {
         }
     }
     Ok(Success { ticket: ticket.id, repo_id: accepted.repo_id.as_str().to_string(), base, branch })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{filter_refusal, FILTER_PLANTED, KEYS_UNLISTED};
+
+    #[test]
+    fn filter_refusal_reads_the_scope_and_the_key() {
+        let planted = ["local filter.x.clean", "worktree filter.x.process", "local includeif.onbranch:a.path", "system a.b\nlocal\tfilter.x.smudge"];
+        let clear = ["", "system filter.x.clean\nglobal filter.x.smudge\ncommand filter.x.process", "local include.path\nlocal afilter.x.clean\nworktree filter"];
+        for keys in planted {
+            assert_eq!(filter_refusal(Some(keys)), Some(FILTER_PLANTED), "{keys:?}");
+        }
+        for keys in clear {
+            assert_eq!(filter_refusal(Some(keys)), None, "{keys:?}");
+        }
+        assert_eq!(filter_refusal(Some("local")), Some(KEYS_UNLISTED));
+        assert_eq!(filter_refusal(Some("worktree ")), Some(KEYS_UNLISTED));
+        assert_eq!(filter_refusal(None), Some(KEYS_UNLISTED));
+    }
 }
