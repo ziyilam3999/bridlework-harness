@@ -1,12 +1,14 @@
 //! `harness session packet-check --packet <abs file>`: says whether a handover packet (the mirror is
 //! `schemas/handover-packet.schema.json`) is whole. Exit 0 whole, 10 a field is not filled (one stdout line), 2 a bad call, 3 a refusal.
-//! It writes nothing and starts no child process.
+//! It writes nothing and starts no child process. `packet-write` below is the one writer of this file.
 use crate::launcher::{parse_json, J};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
-use std::io::Read;
-use std::path::Path;
+use crate::limit_check::rotation_check::judge as rotation_judge;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: harness session packet-check --packet <abs file>";
+const WRITE_USAGE: &str = "usage: harness session packet-write --draft <abs file> --out-dir <abs dir> <the flags of rotation-check>";
 pub const CAP: usize = 65536;
 pub const FIELDS: [&str; 16] = ["objective", "focus_groups", "active_tickets", "acceptance_criteria", "completed_work", "decisions", "constraints", "blockers", "do_not_repeat", "wiki_pages", "controls", "git_state", "verification", "review_status", "main_plan", "next_action"];
 
@@ -55,6 +57,65 @@ pub fn packet_check_cmd(a: &[String]) -> i32 {
             if missing.is_empty() { 0 } else { 10 }
         }
         Err(why) => { eprintln!("harness: packet-check refused: {why}"); 3 }
+    }
+}
+
+/// Puts `bytes` down as `<dir>/<name>`: a temp file with a name of its own, synced, then a hard link, which fails when
+/// anything has the final name. A stop before the link leaves the temp file at most.
+fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let io = |e: std::io::Error| format!("the packet cannot be written: {}", e.kind());
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io)?;
+    let written = f.write_all(bytes).and_then(|()| f.sync_all()).map_err(io);
+    let taken = |e: std::io::Error| if e.kind() == ErrorKind::AlreadyExists { format!("{name} is already there") } else { io(e) };
+    let linked = written.and_then(|()| std::fs::hard_link(&tmp, dir.join(name)).map_err(taken));
+    let _ = std::fs::remove_file(&tmp);
+    linked
+}
+
+/// Judges the draft, then the out folder, then writes. The stdout line of a packet that is written.
+fn write(draft: &Path, out: &Path, name: &str) -> Result<String, String> {
+    let bytes = read(draft).map_err(|why| format!("draft: {why}"))?;
+    let gone = judge(&bytes).map_err(|why| format!("draft: {why}"))?;
+    if !gone.is_empty() {
+        return Err(format!("draft: not filled: {}", gone.join(",")));
+    }
+    if !std::fs::symlink_metadata(out).is_ok_and(|m| m.is_dir()) {
+        return Err("out folder: missing, a link or not a folder".to_string());
+    }
+    put(out, name, &bytes).map_err(|why| format!("out folder: {why}"))?;
+    Ok(format!("packet written={name} bytes={}", bytes.len()))
+}
+
+/// `harness session packet-write` (`docs/handover-packet.md`): exit 0 not due and nothing written, 10 due and written, 2 usage, 3 refusal. `rotation_judge` prints its own refusals.
+pub fn packet_write_cmd(a: &[String]) -> i32 {
+    let (draft, out, rest) = match a {
+        [d, draft, o, out, rest @ ..] if d == "--draft" && o == "--out-dir" && [draft, out].iter().all(|p| Path::new(p).is_absolute()) => (draft, out, rest),
+        _ => {
+            eprintln!("{WRITE_USAGE}");
+            return 2;
+        }
+    };
+    let v = match rotation_judge(rest) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    if !v.due {
+        println!("{}", v.line);
+        return 0;
+    }
+    // Put together from its parts, so an end slash does not make the link check follow a link.
+    let out: PathBuf = Path::new(out).components().collect();
+    match write(Path::new(draft), &out, &format!("{}.json", v.session_id)) {
+        Ok(line) => {
+            println!("{}\n{line}", v.line);
+            10
+        }
+        Err(why) => {
+            eprintln!("harness: packet-write refused: {why}");
+            3
+        }
     }
 }
 
