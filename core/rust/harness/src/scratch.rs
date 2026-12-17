@@ -274,6 +274,24 @@ pub struct Run {
 /// A run that stopped: the exit code, the stderr line after the `scratch: ` prefix, and the lines printed so far.
 struct Halt(i32, String, Vec<String>);
 
+/// The run lock: a `flock` on the jobs root, let go by an unlock call on drop. A close alone does not let go of it
+/// while a child between its fork and its exec holds a copy of the descriptor.
+struct RunLock(File);
+
+impl RunLock {
+    fn take(root: &Path) -> std::io::Result<RunLock> {
+        let f = File::open(root)?;
+        f.try_lock()?;
+        Ok(RunLock(f))
+    }
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 type Res<T> = Result<T, Halt>;
 
 /// A refusal (exit 2) or a stop (exit 3) with the lines printed so far: what `map_err` builds.
@@ -653,8 +671,7 @@ fn run(a: &CleanArgs, limits: Limits, ql: QuarantineLimits, step: &dyn Fn(&Path)
         }
     }
     // ---- the run lock (no lock file): a second run is busy and deletes nothing
-    let locked = File::open(&jobs_root).and_then(|f| Ok(f.try_lock().map(|_| f)?));
-    let _lock = locked.map_err(|_| Halt(3, "busy".to_string(), Vec::new()))?;
+    let _lock = RunLock::take(&jobs_root).map_err(|_| Halt(3, "busy".to_string(), Vec::new()))?;
     // ---- the record is opened before any delete; a file that cannot be opened (or of a refused kind) refuses the run
     let mut record: Option<File> = None;
     if let Some(r) = &a.record {
@@ -2260,7 +2277,7 @@ fn judge(c: &Cand, x: &Ctx, live: &[String], measure: bool) -> (Verdict, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{alternates_line, read_shared, read_store_alternates, unquote_c};
+    use super::{alternates_line, clean_with_step_before_each_delete, read_shared, read_store_alternates, unquote_c, CleanArgs, RunLock, LIMITS};
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
@@ -2364,5 +2381,39 @@ mod tests {
         let out = read_store_alternates(&objects);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(out.ok(), Some(vec![PathBuf::from(OsString::from_vec(v(b"/no-such-store/\xff/x")))]));
+    }
+
+    #[test]
+    fn run_lock_is_let_go_while_a_copy_of_its_descriptor_is_open() {
+        // the copy stands for the one a child holds between its fork and its exec
+        let dir = std::env::temp_dir().join(format!("harness-scratch-unit-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = RunLock::take(&dir).unwrap();
+        let copy = first.0.try_clone().unwrap();
+        let held = RunLock::take(&dir).is_err();
+        drop(first);
+        let free = RunLock::take(&dir).is_ok();
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(held, "a second run is busy while the first one runs");
+        assert!(free, "the lock outlived its run");
+    }
+
+    #[test]
+    fn run_lock_is_held_at_the_delete_step_of_a_run() {
+        let dir = std::env::temp_dir().join(format!("harness-scratch-unit-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (jobs, lanes, q, cfg) = (dir.join("jobs"), dir.join("lanes"), dir.join("q"), dir.join("harness.yaml"));
+        for d in [&jobs, &lanes, &q.join("old-orch-chats-20200101")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let base = "repos:\n\nbudgets:\n  s_wall_seconds: 1\n  s_tokens: 1\n  m_wall_seconds: 1\n  m_tokens: 1\n  l_wall_seconds: 1\n  l_tokens: 1\n\nshadow:\n  p1a_cap: 5\n  p4a_cap: 10\n  d2a_cap: 20\n  p7_cap: 10\n  p1a_token_budget: 1\n  p4a_token_budget: 1\n  d2a_token_budget: 1\n  p7_token_budget: 1\n\nlanes:\n  count: 4\n\nfriction:\n  inbox: /synthetic-inbox.jsonl\n\nfactory:\n  design_tier: T3\n";
+        std::fs::write(&cfg, format!("{base}\ncleanup:\n  jobs_root: {}\n  quarantine_dir: {}\n  quarantine_age_days: 3\n", jobs.display(), q.display())).unwrap();
+        let a = CleanArgs { config: cfg.clone(), lanes_dir: lanes, lanes_config: cfg, job_tmp: None, quarantine: true, only: Vec::new(), apply: true, record: Some(dir.join("rec")), ts_ms: 1_800_000_000_000 };
+        let held = std::cell::Cell::new(None);
+        let r = clean_with_step_before_each_delete(&a, LIMITS, &|_| held.set(Some(RunLock::take(&jobs).is_err())));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(held.get(), Some(true), "the lock is held at the step: {:?}", r.stderr);
     }
 }
