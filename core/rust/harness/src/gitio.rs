@@ -120,6 +120,18 @@ fn wide(b: &[u8], be: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Where the message of a stored commit starts: after the first line that is empty or holds only spaces and CR.
+fn message_start(obj: &[u8]) -> usize {
+    let mut at = 0;
+    for line in obj.split_inclusive(|b| *b == b'\n') {
+        at += line.len();
+        if line.iter().all(|b| matches!(b, b' ' | b'\r' | b'\n')) {
+            break;
+        }
+    }
+    at
+}
+
 /// An object id line (tree, parent): hex digits only.
 fn id_line(l: &str) -> bool {
     ["tree ", "parent "].iter().any(|k| l.strip_prefix(k).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())))
@@ -181,7 +193,7 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
     // UTF-16 text can have no NUL byte, and read as UTF-8 it hides the token. A commit that names an encoding
     // has its message read as UTF-16 too: both byte orders, starting at either of its first two bytes.
     if !encs.is_empty() {
-        let cut = obj.windows(2).position(|w| w == b"\n\n").map_or(obj.len(), |i| i + 2);
+        let cut = message_start(&obj);
         for skip in 0..2 {
             for be in [false, true] {
                 fields.push(("message", wide(obj.get(cut + skip..).unwrap_or_default(), be)));

@@ -356,6 +356,21 @@ fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
             assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{label} be={be} lead={lead} tail={tail} bom={bom} {id}: {after:?}");
         }
     }
+    // A blank line that holds a CR or a space, or header lines that end in CR, leave the stored commit with no "\n\n".
+    // The wide text is read all the same.
+    let who = ["Tester <1+t", "@", "users.noreply.example> 1 +0000"].concat();
+    let enc = format!("author {who}\ncommitter {who}\nencoding UTF-16LE");
+    let crlf = format!("author {who}\r\ncommitter {who}\r\nencoding UTF-16LE");
+    for (header, gap, tail) in [(enc.as_str(), b"\r\n".to_vec(), false), (enc.as_str(), b" \n".to_vec(), false), (enc.as_str(), b"\r\r\n".to_vec(), false), (enc.as_str(), b" \r\n".to_vec(), false), (enc.as_str(), b"\r\n".to_vec(), true), (crlf.as_str(), b"\r\n".to_vec(), false)] {
+        let mut msg = gap;
+        msg.extend(utf16(WIDE, false));
+        if tail {
+            msg.push(b'\n');
+        }
+        let id = raw_commit_after_tree(&r, header, &msg);
+        let after = scan_list(&r, WIDE, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{header:?} {msg:?} {id}: {after:?}");
+    }
     // The token between other wide letters is read too, and those letters alone are clean.
     let pad = "\u{5907}\u{6CE8}";
     let id = raw_commit(&r, "encoding UTF-16LE\n", &utf16(&format!("{pad}{WIDE}{pad}"), false));
