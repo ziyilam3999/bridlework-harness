@@ -383,8 +383,7 @@ fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
 
 #[test]
 fn a_range_scan_reads_header_lines_git_log_does_not_report() {
-    // git log reports one author and one committer line, the last of each, by name and email. A token on such a line that git log does not
-    // report in full, or on a tree or parent line that is not hex, is found in the header field.
+    // git log reports one author and one committer line, the last of each, by name and email. A tree, parent, author or committer line that holds more is read in the header field.
     let (_s, r) = fixture("lines", false);
     let mail = ["1+t", "@", "users.noreply.example"].concat();
     let who = format!("Tester <{mail}> 1 +0000");
