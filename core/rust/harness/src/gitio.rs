@@ -108,10 +108,17 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
-/// An encoding name that keeps ASCII letters as ASCII bytes. UTF-16 and UTF-32 text has NUL bytes and is refused earlier.
+/// An encoding name that keeps ASCII letters as ASCII bytes, or is UTF-16 or UTF-32. UTF-32 text always has a NUL byte (refused
+/// earlier); a UTF-16 message is read as stored and as wide text (see `meta`).
 fn plain_encoding(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
+}
+
+/// The bytes read as UTF-16 in this byte order; an odd last byte is dropped.
+fn wide(b: &[u8], be: bool) -> String {
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| if be { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) }).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// No signature check: `log.showSignature` in the repo's config can start a program that config names.
@@ -139,13 +146,23 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
     if encs.is_empty() {
         stored.clear();
     }
-    let fields: [(&str, String); 5] = [
+    let mut fields: Vec<(&str, String)> = vec![
         ("author", format!("{}\n{}", parts[0], parts[1])),
         ("committer", format!("{}\n{}", parts[2], parts[3])),
         ("message", parts[4].to_string()),
         ("message", stored),
         ("header", extra.join("\n")),
     ];
+    // UTF-16 text of letters past U+00FF has no NUL byte, and git log and the stored reading show other letters or nothing of it.
+    // Such a message is read as UTF-16 in either byte order, starting at either of its first two bytes.
+    if encs.iter().any(|e| e.trim().to_ascii_lowercase().starts_with("utf-16")) {
+        let cut = obj.windows(2).position(|w| w == b"\n\n").map_or(obj.len(), |i| i + 2);
+        for skip in 0..2 {
+            for be in [false, true] {
+                fields.push(("message", wide(obj.get(cut + skip..).unwrap_or_default(), be)));
+            }
+        }
+    }
     for (f, t) in fields {
         if f == "committer" && webflow_committer(parts[2], parts[3]) {
             continue;
