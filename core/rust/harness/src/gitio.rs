@@ -108,6 +108,12 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
+/// An encoding name that keeps ASCII letters as ASCII bytes. UTF-16 and UTF-32 text has NUL bytes and is refused earlier.
+fn plain_encoding(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
+}
+
 /// No signature check: `log.showSignature` in the repo's config can start a program that config names.
 fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
     let raw = utf8(git(&["log", "-1", "--no-show-signature", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha])?)?;
@@ -116,16 +122,29 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
         return Err("bad metadata".to_string());
     }
     let s = short(sha);
+    let obj = git(&["cat-file", "commit", sha])?;
+    // git log cuts a message at a NUL byte, and a NUL-spaced (UTF-16) message hides a token: refuse.
+    if obj.contains(&0) {
+        return Err(format!("NUL byte in commit {s}"));
+    }
+    let mut stored = String::from_utf8_lossy(&obj).into_owned();
+    let head = stored.split("\n\n").next().unwrap_or("").to_string();
+    let encs: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("encoding ")).collect();
+    if !encs.iter().all(|e| plain_encoding(e)) {
+        return Err(format!("unsupported encoding in commit {s}"));
+    }
+    // Header lines past tree, parent, author and committer (mergetag, custom fields) are scanned too.
+    let extra: Vec<&str> = head.lines().filter(|l| !["tree ", "parent ", "author ", "committer "].iter().any(|k| l.starts_with(k))).collect();
     // The encoding a commit names can turn a plain token into other letters, so such a commit is read as stored too.
-    let mut stored = String::from_utf8_lossy(&git(&["cat-file", "commit", sha])?).into_owned();
-    if !stored.split("\n\n").next().is_some_and(|h| h.contains("\nencoding ")) {
+    if encs.is_empty() {
         stored.clear();
     }
-    let fields: [(&str, String); 4] = [
+    let fields: [(&str, String); 5] = [
         ("author", format!("{}\n{}", parts[0], parts[1])),
         ("committer", format!("{}\n{}", parts[2], parts[3])),
         ("message", parts[4].to_string()),
         ("message", stored),
+        ("header", extra.join("\n")),
     ];
     for (f, t) in fields {
         if f == "committer" && webflow_committer(parts[2], parts[3]) {
@@ -169,7 +188,11 @@ pub fn tag(ctx: &Ctx, obj: &str) -> Result<Vec<Hit>, String> {
         return Err("not a tag object".to_string());
     }
     let sha = utf8(git(&["rev-parse", obj])?)?;
-    let body = utf8(git(&["cat-file", "-p", obj])?)?;
+    let raw = git(&["cat-file", "-p", obj])?;
+    if raw.contains(&0) {
+        return Err(format!("NUL byte in tag {}", short(sha.trim())));
+    }
+    let body = utf8(raw)?;
     let name = format!("{}.tag", short(sha.trim()));
     let mut out = Vec::new();
     for h in scan_text(ctx, &name, &body) {
