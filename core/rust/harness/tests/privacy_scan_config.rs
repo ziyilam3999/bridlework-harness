@@ -1,8 +1,11 @@
-//! Git settings of a clone, and a commit's encoding header, that the privacy scan must not follow.
+//! Git settings and odd commit or tag objects the privacy scan must not follow or miss.
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const DENY: &str = "zzdenyzz";
+/// Two letters past U+00FF (U+4E1A U+4E3B): in UTF-16 they have no NUL byte.
+const WIDE: &str = "\u{4E1A}\u{4E3B}";
 
 struct Scratch(PathBuf);
 
@@ -53,7 +56,12 @@ fn fixture(name: &str, commit: bool) -> (Scratch, PathBuf) {
 }
 
 fn scan(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let o = at(dir, env!("CARGO_BIN_EXE_harness")).env("HARNESS_PRIVACY_LIST_SECRET", DENY).args(["privacy", "scan"]).args(args).output().unwrap();
+    scan_list(dir, DENY, args)
+}
+
+/// A scan with this deny list.
+fn scan_list(dir: &Path, list: &str, args: &[&str]) -> (i32, String, String) {
+    let o = at(dir, env!("CARGO_BIN_EXE_harness")).env("HARNESS_PRIVACY_LIST_SECRET", list).args(["privacy", "scan"]).args(args).output().unwrap();
     (o.status.code().unwrap(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
@@ -189,5 +197,210 @@ fn the_scan_starts_no_fsmonitor_program() {
     for args in [&["--staged"][..], &["--range", "HEAD"]] {
         scan(&r, args);
         assert!(!marker.exists(), "{args:?} started the fsmonitor program");
+    }
+}
+
+/// Writes these bytes as an object with hash-object --literally; returns its id.
+fn raw_object(dir: &Path, ty: &str, body: &[u8]) -> String {
+    let mut c = at(dir, "git").args(["hash-object", "-t", ty, "-w", "--literally", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(body).unwrap();
+    String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim().to_string()
+}
+
+/// A commit: its tree line, then this header text and one newline, then these message bytes (end the header in a newline for a
+/// blank line); `damaged` points at it.
+fn raw_commit_after_tree(dir: &Path, header: &str, msg: &[u8]) -> String {
+    let mut body = format!("tree {}\n{header}\n", git(dir, &["rev-parse", "HEAD^{tree}"])).into_bytes();
+    body.extend_from_slice(msg);
+    let id = raw_object(dir, "commit", &body);
+    git(dir, &["update-ref", "refs/heads/damaged", &id]);
+    id
+}
+
+/// A commit with this header text (each line ends in a newline) after its author and committer lines, and message bytes.
+fn raw_commit(dir: &Path, header: &str, msg: &[u8]) -> String {
+    let who = ["Tester <1+t", "@", "users.noreply.example> 1 +0000"].concat();
+    raw_commit_after_tree(dir, &format!("author {who}\ncommitter {who}\n{header}"), msg)
+}
+
+/// The text in UTF-16, in this byte order.
+fn utf16(text: &str, be: bool) -> Vec<u8> {
+    text.encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect()
+}
+
+fn refused(out: &(i32, String, String), why: &str, id: &str) -> bool {
+    *out == (2, String::new(), format!("harness: error: {why} {}\n", &id[..12]))
+}
+
+#[test]
+fn a_range_scan_refuses_a_commit_with_a_nul_byte() {
+    let (_s, r) = fixture("nul", false);
+    raw_commit(&r, "", format!("note {DENY}\n").as_bytes());
+    let plain = scan(&r, &["--range", "damaged"]);
+    assert_eq!((plain.0, plain.1.contains(".message:1:deny-token")), (1, true), "{plain:?}");
+    let cases = [
+        ("", format!("before\0 {DENY} after\n").into_bytes()),
+        ("encoding UTF-16LE\n", utf16(&format!("note {DENY}\n"), false)),
+        (&format!("x-extra a\0 {DENY}\n"), b"clean\n".to_vec()),
+        // UTF-32 letters hold a NUL byte.
+        ("encoding UTF-32LE\n", WIDE.chars().flat_map(|c| (c as u32).to_le_bytes()).collect()),
+    ];
+    for (header, msg) in cases {
+        let id = raw_commit(&r, header, &msg);
+        let after = scan(&r, &["--range", "damaged"]);
+        assert!(refused(&after, "NUL byte in commit", &id), "{header:?}: {after:?}");
+    }
+}
+
+#[test]
+fn a_range_scan_refuses_an_encoding_that_hides_a_token() {
+    let (_s, r) = fixture("enc", false);
+    let ebcdic = [0xA9, 0xA9, 0x84, 0x85, 0x95, 0xA8, 0xA9, 0xA9, 0x15];
+    let cases = [("encoding UTF-7\n", b"note +AHoAegBkAGUAbgB5AHoAeg-\n".to_vec()), ("encoding IBM037\n", ebcdic.to_vec()), ("encoding UTF-16LE\nencoding UTF-7\n", b"clean\n".to_vec())];
+    for (header, msg) in cases {
+        let id = raw_commit(&r, header, &msg);
+        let after = scan(&r, &["--range", "damaged"]);
+        assert!(refused(&after, "unsupported encoding in commit", &id), "{header:?}: {after:?}");
+    }
+    for label in ["ISO-8859-1", "windows-1252", "US-ASCII"] {
+        let id = raw_commit(&r, &format!("encoding {label}\n"), format!("note {DENY}\n").as_bytes());
+        let after = scan(&r, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{label} {id}: {after:?}");
+    }
+}
+
+#[test]
+fn a_range_scan_reads_the_header_lines_of_a_commit() {
+    let cases = ["x-extra {T}\n", "x-sig first\n  second {T}\n", "encoding UTF-8\nx-extra {T}\n", "mergetag object abc\n type commit\n \n note {T}\n"];
+    for header in cases {
+        let (_s, r) = fixture("hdr", false);
+        raw_commit(&r, &header.replace("{T}", DENY), b"clean\n");
+        let after = scan(&r, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(".header:1:deny-token")), (1, true), "{header:?}: {after:?}");
+    }
+    // A token only in the one author line and the one committer line stays in those two fields.
+    let (_s, r) = fixture("hdr", false);
+    let who = format!("{DENY} <1+t{}users.noreply.example> 1 +0000", "@");
+    let id = raw_commit_after_tree(&r, &format!("author {who}\ncommitter {who}"), b"clean\n");
+    let after = scan(&r, &["--range", "damaged"]);
+    let id = &id[..12];
+    assert_eq!(after.1.lines().collect::<Vec<_>>(), [format!("{id}.author:1:deny-token"), format!("{id}.committer:1:deny-token")], "{after:?}");
+    assert_eq!(after.0, 1);
+}
+
+#[test]
+fn a_tag_scan_refuses_a_tag_with_a_nul_byte() {
+    let (_s, r) = fixture("tag", false);
+    let who = ["Tester <1+t", "@", "users.noreply.example> 1 +0000"].concat();
+    let head = format!("object {}\ntype commit\ntag t\ntagger {who}\n\n", git(&r, &["rev-parse", "HEAD"]));
+    let plain = raw_object(&r, "tag", format!("{head}note {DENY}\n").as_bytes());
+    let out = scan(&r, &["--tag", &plain]);
+    assert_eq!((out.0, out.1.contains(".tag:1:deny-token")), (1, true), "{out:?}");
+    for msg in [utf16(&format!("note {DENY}\n"), false), format!("before\0 {DENY}\n").into_bytes()] {
+        let id = raw_object(&r, "tag", &[head.as_bytes(), &msg].concat());
+        let out = scan(&r, &["--tag", &id]);
+        assert!(refused(&out, "NUL byte in tag", &id), "{out:?}");
+    }
+}
+
+#[test]
+fn a_range_scan_reads_a_message_that_is_odd_but_has_no_nul() {
+    let cases: [(&str, String, i32); 6] = [
+        ("", format!("note {DENY}"), 1),
+        ("", format!("note {DENY}\r\n"), 1),
+        ("", format!("\n\n  \nnote {DENY}\n"), 1),
+        ("extra-field x\n", format!("note {DENY}\n"), 1),
+        ("", String::new(), 0),
+        ("encoding UTF-16LE\n", String::new(), 0),
+    ];
+    for (header, msg, code) in cases {
+        let (_s, r) = fixture("odd", false);
+        raw_commit(&r, header, msg.as_bytes());
+        let after = scan(&r, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(".message:1:deny-token") || code == 0), (code, true), "{header:?} {msg:?}: {after:?}");
+    }
+}
+
+#[test]
+fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
+    // These letters in UTF-16 have no NUL byte, and read as UTF-8 they hide the token.
+    let (_s, r) = fixture("wide", false);
+    for (tok, be) in [(WIDE, false), (WIDE, true), ("\u{0416}\u{0416}", false), ("\u{0416}\u{0416}", true)] {
+        // (encoding named, a stray byte before the text, one after it, a byte order mark first)
+        for (label, lead, tail, bom) in [
+            ("UTF-16LE", false, false, false),
+            ("UTF-16BE", false, false, false),
+            ("UTF-16", false, false, false),
+            ("utf-16le", false, false, false),
+            ("ISO-8859-1", false, false, false),
+            ("UTF-32", false, false, false),
+            ("UTF-8", false, false, false),
+            ("UTF-16LE", true, false, false),
+            ("UTF-16LE", false, true, false),
+            ("UTF-16LE", true, true, false),
+            ("UTF-16", false, false, true),
+        ] {
+            let mut msg = utf16(tok, be);
+            if bom {
+                msg.splice(0..0, if be { [0xFE, 0xFF] } else { [0xFF, 0xFE] });
+            }
+            if lead {
+                msg.insert(0, b'x');
+            }
+            if tail {
+                msg.push(b'x');
+            }
+            assert!(!msg.contains(&0), "{label}: the plant has a NUL byte");
+            let id = raw_commit(&r, &format!("encoding {label}\n"), &msg);
+            let after = scan_list(&r, tok, &["--range", "damaged"]);
+            assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{label} be={be} lead={lead} tail={tail} bom={bom} {id}: {after:?}");
+        }
+    }
+    // The token between other wide letters is read too, and those letters alone are clean.
+    let pad = "\u{5907}\u{6CE8}";
+    let id = raw_commit(&r, "encoding UTF-16LE\n", &utf16(&format!("{pad}{WIDE}{pad}"), false));
+    let after = scan_list(&r, WIDE, &["--range", "damaged"]);
+    assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{id}: {after:?}");
+    raw_commit(&r, "encoding UTF-16LE\n", &utf16(&format!("{pad}{pad}"), false));
+    let clean = scan_list(&r, WIDE, &["--range", "damaged"]);
+    assert_eq!((clean.0, clean.1.as_str()), (0, ""), "{clean:?}");
+}
+
+#[test]
+fn a_range_scan_reads_header_lines_git_log_does_not_report() {
+    // git log reports one author and one committer line, the last of each, by name and email. A token on such a line that git log does not
+    // report in full, or on a tree or parent line that is not hex, is found in the header field.
+    let (_s, r) = fixture("lines", false);
+    let mail = ["1+t", "@", "users.noreply.example"].concat();
+    let who = format!("Tester <{mail}> 1 +0000");
+    let token = format!("zzdenyzz <{mail}> 1 +0000");
+    let web = ["GitHub <no", "reply", "@", "github", ".com"].concat();
+    // (header lines after the tree line, the field that reports the token)
+    let cases = [
+        (format!("author {token}\nauthor {who}\ncommitter {who}"), "header"),
+        (format!("author {who}\nauthor {token}\nauthor {who}\ncommitter {who}"), "header"),
+        (format!("author {who}\nauthor {token}\ncommitter {who}"), "author"),
+        (format!("author {who}\ncommitter {token}\ncommitter {who}"), "header"),
+        (format!("author {who}\ncommitter {token}\ncommitter {web} 1 +0000"), "header"),
+        (format!("author {who}\ncommitter {who}\ncommitter {token}"), "committer"),
+        (format!("author Tester <{mail}> zzdenyzz\ncommitter {who}"), "header"),
+        (format!("author Tester <{mail}> zzdenyzz 1 +0000\ncommitter {who}"), "header"),
+        (format!("author Tester <{mail}> zzdenyzz +0000\ncommitter {who}"), "header"),
+        (format!("author Tester <{mail}> 1 zzdenyzz\ncommitter {who}"), "header"),
+        (format!("author Tester <{mail}> 1 +0000 zzdenyzz\ncommitter {who}"), "header"),
+        (format!("author {who}\ncommitter {web} 1 +0000 zzdenyzz"), "header"),
+        (format!("author {who}\ncommitter {who}\ntree zzdenyzz"), "header"),
+        (format!("author {who}\ncommitter {who}\nparent zzdenyzz"), "header"),
+    ];
+    for (header, label) in cases {
+        let id = raw_commit_after_tree(&r, &header, b"clean\n");
+        let after = scan(&r, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(&format!(".{label}:1:deny-token"))), (1, true), "{header:?}{id}: {after:?}");
+    }
+    // An author line without a time is skipped; one with an extra space is scanned as a header line; neither holds a token.
+    for header in [format!("author Tester <{mail}>\ncommitter {who}"), format!("author Tester  <{mail}> 1 +0000\ncommitter {who}")] {
+        raw_commit_after_tree(&r, &header, b"clean\n");
+        let after = scan(&r, &["--range", "damaged"]);
+        assert_eq!(after, (0, String::new(), "scanned_commits=1\n".to_string()), "{header:?}");
     }
 }

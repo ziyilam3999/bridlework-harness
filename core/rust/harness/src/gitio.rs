@@ -108,6 +108,39 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
+/// Encodings let through: UTF-8, ASCII, ISO-8859-*, Windows-125x, UTF-16, UTF-32.
+fn plain_encoding(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
+}
+
+/// The bytes read as UTF-16 in this byte order; an odd last byte is dropped.
+fn wide(b: &[u8], be: bool) -> String {
+    let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| if be { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) }).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// An object id line (tree, parent): hex digits only.
+fn id_line(l: &str) -> bool {
+    ["tree ", "parent "].iter().any(|k| l.strip_prefix(k).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// `true` when git log's name and email hold all of this stored line: `kind name <email>`, then nothing, a time, or a time and a zone.
+fn reports(k: &str, line: &str, name: &str, email: &str) -> bool {
+    let Some(t) = line.strip_prefix(&format!("{k}{name} <{email}>")) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let zone = |z: &str| z.strip_prefix(['+', '-']).is_some_and(|z| digits(z) || z.split_once(':').is_some_and(|(h, m)| digits(h) && digits(m)));
+    let mut w = t.split_whitespace();
+    match (w.next(), w.next(), w.next()) {
+        (None, _, _) => true,
+        (Some(t), None, _) => digits(t),
+        (Some(t), Some(z), None) => digits(t) && zone(z),
+        _ => false,
+    }
+}
+
 /// No signature check: `log.showSignature` in the repo's config can start a program that config names.
 fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
     let raw = utf8(git(&["log", "-1", "--no-show-signature", "--format=%an%x00%ae%x00%cn%x00%ce%x00%B", sha])?)?;
@@ -116,17 +149,45 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
         return Err("bad metadata".to_string());
     }
     let s = short(sha);
+    let obj = git(&["cat-file", "commit", sha])?;
+    // git log cuts a message at a NUL byte, so refuse any NUL in the commit.
+    if obj.contains(&0) {
+        return Err(format!("NUL byte in commit {s}"));
+    }
+    let mut stored = String::from_utf8_lossy(&obj).into_owned();
+    let head = stored.split("\n\n").next().unwrap_or("").to_string();
+    let encs: Vec<&str> = head.lines().filter_map(|l| l.strip_prefix("encoding ")).collect();
+    if !encs.iter().all(|e| plain_encoding(e)) {
+        return Err(format!("unsupported encoding in commit {s}"));
+    }
+    // A stored header line is scanned as stored unless it is an object id line, or an author or committer line that the name and email
+    // git log reports hold in full (then a time and a zone at most). So mergetag and custom fields are read, and so is a tree,
+    // parent, author or committer line that holds more.
+    let extra: Vec<&str> = head
+        .lines()
+        .filter(|l| !id_line(l) && !reports("author ", l, parts[0], parts[1]) && !reports("committer ", l, parts[2], parts[3]))
+        .collect();
     // The encoding a commit names can turn a plain token into other letters, so such a commit is read as stored too.
-    let mut stored = String::from_utf8_lossy(&git(&["cat-file", "commit", sha])?).into_owned();
-    if !stored.split("\n\n").next().is_some_and(|h| h.contains("\nencoding ")) {
+    if encs.is_empty() {
         stored.clear();
     }
-    let fields: [(&str, String); 4] = [
+    let mut fields: Vec<(&str, String)> = vec![
         ("author", format!("{}\n{}", parts[0], parts[1])),
         ("committer", format!("{}\n{}", parts[2], parts[3])),
         ("message", parts[4].to_string()),
         ("message", stored),
+        ("header", extra.join("\n")),
     ];
+    // UTF-16 text can have no NUL byte, and read as UTF-8 it hides the token. A commit that names an encoding
+    // has its message read as UTF-16 too: both byte orders, starting at either of its first two bytes.
+    if !encs.is_empty() {
+        let cut = obj.windows(2).position(|w| w == b"\n\n").map_or(obj.len(), |i| i + 2);
+        for skip in 0..2 {
+            for be in [false, true] {
+                fields.push(("message", wide(obj.get(cut + skip..).unwrap_or_default(), be)));
+            }
+        }
+    }
     for (f, t) in fields {
         if f == "committer" && webflow_committer(parts[2], parts[3]) {
             continue;
@@ -169,7 +230,11 @@ pub fn tag(ctx: &Ctx, obj: &str) -> Result<Vec<Hit>, String> {
         return Err("not a tag object".to_string());
     }
     let sha = utf8(git(&["rev-parse", obj])?)?;
-    let body = utf8(git(&["cat-file", "-p", obj])?)?;
+    let raw = git(&["cat-file", "-p", obj])?;
+    if raw.contains(&0) {
+        return Err(format!("NUL byte in tag {}", short(sha.trim())));
+    }
+    let body = utf8(raw)?;
     let name = format!("{}.tag", short(sha.trim()));
     let mut out = Vec::new();
     for h in scan_text(ctx, &name, &body) {
