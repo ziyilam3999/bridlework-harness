@@ -852,7 +852,8 @@ mod tests {
         rows[2].zombie = true;
         rows[3].etime = 5;
         rows[4].etime = 1;
-        let under = descend(&rows, 100, std::process::id()).unwrap();
+        // the skipped pid is a fixed one outside the rows: the test's own pid can be 100 to 105 after a pid wrap
+        let under = descend(&rows, 100, 4_000_000_000).unwrap();
         assert_eq!(fresh_under(&rows, &under, 0, 60), Some(5), "the newest live process at depth 2 or more: no helper, no zombie");
         assert_eq!(fresh_under(&rows, &under, 4, 1), Some(5), "a start at transcript time minus the slack counts");
         assert_eq!(fresh_under(&rows, &under, 2, 1), None, "older than that counts for nothing");
