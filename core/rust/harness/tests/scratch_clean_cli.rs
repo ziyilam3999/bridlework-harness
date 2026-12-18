@@ -1971,6 +1971,8 @@ fn sc_busy_run_a_second_run_on_the_same_jobs_root_is_busy_and_deletes_nothing() 
     assert!(out(&o).is_empty());
     assert_eq!(err(&o), "scratch: busy\n");
     assert!(a.is_dir());
+    // unlock by call: a close alone leaves the lock while another test's child, between fork and exec, holds a copy
+    held.unlock().unwrap();
     drop(held);
     // twin: with the lock released the same run deletes the clone
     let o = f.apply(&[]);
