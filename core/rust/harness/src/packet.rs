@@ -17,6 +17,11 @@ const RESUME_USAGE: &str = "usage: harness session packet-resume --packet <abs f
 pub const CAP: usize = 65536;
 pub const FIELDS: [&str; 16] = ["objective", "focus_groups", "active_tickets", "acceptance_criteria", "completed_work", "decisions", "constraints", "blockers", "do_not_repeat", "wiki_pages", "controls", "git_state", "verification", "review_status", "main_plan", "next_action"];
 
+/// Write to stdout; a broken stdout is no failure of the verb, the exit code stays the verdict.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
 fn get<'a>(kv: &'a [(String, J)], key: &str) -> Option<&'a J> {
     kv.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
@@ -48,7 +53,8 @@ fn judge(bytes: &[u8]) -> Result<Vec<&'static str>, String> {
     if kv.iter().any(|(k, _)| k != "v" && !FIELDS.contains(&k.as_str())) { return Err("an unknown key".into()); }
     if get(&kv, "v") != Some(&J::Num(1)) { return Err("v is not 1".into()); }
     let text = |f: &str| match get(&kv, f) { Some(J::Str(s)) => Some(s.as_str()), _ => None };
-    let blank = |s: &str| s.trim().is_empty();
+    // Blank as the schema pattern `\S` judges it: U+FEFF is white space there and U+0085 is not.
+    let blank = |s: &str| s.chars().all(|c| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
     if text("next_action").is_some_and(|s| !blank(s) && s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))) { return Err("next_action is not one line".into()); }
     Ok(FIELDS.iter().copied().filter(|f| !text(f).is_some_and(|s| !blank(s))).collect())
 }
@@ -58,7 +64,7 @@ pub fn packet_check_cmd(a: &[String]) -> i32 {
     let Some(packet) = call else { eprintln!("{USAGE}"); return 2; };
     match read(Path::new(packet)).and_then(|b| judge(&b).map(|missing| (b.len(), missing))) {
         Ok((bytes, missing)) => {
-            println!("packet fields={} of=16 bytes={bytes} missing={}", FIELDS.len() - missing.len(), if missing.is_empty() { "none".to_string() } else { missing.join(",") });
+            say(&format!("packet fields={} of=16 bytes={bytes} missing={}", FIELDS.len() - missing.len(), if missing.is_empty() { "none".to_string() } else { missing.join(",") }));
             if missing.is_empty() { 0 } else { 10 }
         }
         Err(why) => { eprintln!("harness: packet-check refused: {why}"); 3 }
@@ -107,14 +113,14 @@ pub fn packet_write_cmd(a: &[String]) -> i32 {
         Err(code) => return code,
     };
     if !v.due {
-        println!("{}", v.line);
+        say(&v.line);
         return 0;
     }
     // Put together from its parts, so an end slash does not make the link check follow a link.
     let out: PathBuf = Path::new(out).components().collect();
     match write(Path::new(draft), &out, &format!("{}.json", v.session_id)) {
         Ok(line) => {
-            println!("{}\n{line}", v.line);
+            say(&format!("{}\n{line}", v.line));
             10
         }
         Err(why) => {

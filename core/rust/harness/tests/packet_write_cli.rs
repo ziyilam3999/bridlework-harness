@@ -175,3 +175,34 @@ fn a_bad_call_is_exit_2() {
     }
     assert!(answer(Command::new(BIN).arg("session")).2.contains(&USAGE["usage: harness ".len()..]));
 }
+
+#[test]
+fn a_closed_stdout_still_writes_the_packet_and_exits_10() {
+    let c = Case::new("closed");
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(NEXT_DAY, "draft", "out")).stdout(std::process::Stdio::from(w)).output().unwrap();
+    assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), c.names()), (Some(10), String::new(), vec![NAME.to_string()]));
+}
+
+#[test]
+fn a_closed_stdout_leaves_a_not_due_run_at_exit_0() {
+    let c = Case::new("closed-idle");
+    let (r, w) = std::io::pipe().unwrap();
+    drop(r);
+    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(START, "draft", "out")).stdout(std::process::Stdio::from(w)).output().unwrap();
+    assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), c.names()), (Some(0), String::new(), Vec::<String>::new()));
+}
+
+#[test]
+fn the_draft_is_judged_blank_as_the_schema_judges_it() {
+    let c = Case::new("odd");
+    let base = c.draft("x", 0);
+    let with = |v: &str| fs::write(c.p("odd"), base.replace("\"blockers\":\"x\"", &format!("\"blockers\":\"{v}\""))).unwrap();
+    with("\u{feff}");
+    c.idle(&c.args(NEXT_DAY, "odd", "out"), refused("draft: not filled: blockers"));
+    assert!(c.names().is_empty());
+    with("\u{85}");
+    let (code, _, err) = run(&c.args(NEXT_DAY, "odd", "out"));
+    assert_eq!((code, err, c.names()), (Some(10), String::new(), vec![NAME.to_string()]));
+}

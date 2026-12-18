@@ -180,3 +180,25 @@ fn usage_line_of_the_session_verb_group_names_the_verb() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("session packet-check --packet <abs file>"));
 }
+#[test]
+fn white_is_judged_as_the_schema_pattern_judges_it() {
+    let s = S::new();
+    // U+FEFF is white to the schema `\S`, U+0085 is not; a field of only the first is not filled, of only the second is (next_action is the exception, tested after the loop).
+    for f in FIELDS.iter().filter(|f| **f != "next_action") {
+        for w in ["\u{feff}", "\\ufeff", " \u{feff}\u{a0}\\n"] { whole(&s, packet(&[], &[(f, &format!("\"{w}\""))]).as_bytes(), f); }
+        for w in ["\u{85}", "\\u0085", "\u{85} "] { whole(&s, packet(&[], &[(f, &format!("\"{w}\""))]).as_bytes(), "none"); }
+    }
+    whole(&s, packet(&[], &[("next_action", "\"\u{feff}\"")]).as_bytes(), "next_action");
+    refused(&s, packet(&[], &[("next_action", "\"\u{85}\"")]).as_bytes(), "next_action is not one line");
+}
+#[test]
+fn a_closed_stdout_leaves_the_exit_code_and_stderr_as_they_are() {
+    let s = S::new();
+    for (body, code) in [(packet(&[], &[]), 0), (packet(&["blockers"], &[]), 10)] {
+        let p = s.put("p.json", body.as_bytes());
+        let (r, w) = std::io::pipe().unwrap();
+        drop(r);
+        let o = Command::new(BIN).args(["session", "packet-check", "--packet", &p]).stdout(Stdio::from(w)).output().unwrap();
+        assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned()), (Some(code), String::new()));
+    }
+}
