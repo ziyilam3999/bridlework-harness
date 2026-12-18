@@ -5,6 +5,8 @@ What a session leaves for the one that takes over: one JSON file with `v` 1 and 
 `harness session packet-write --draft <abs file> --out-dir <abs dir> <the flags of rotation-check>` first asks `rotation-check`
 (`docs/session-rotation-check.md`; `--config` brings the context mark). Not due: the draft is not read. Due: it judges the draft as
 `packet-check` does, then the out folder, and puts the same bytes down as `<out-dir>/<session-id>.json`.
+A field is blank when it holds only white space as the schema pattern `\S` sees it (U+FEFF is white, U+0085 is not);
+`packet-check`, `packet-write` and `packet-resume` all judge so.
 
 | Exit | `packet-check` | `packet-write` |
 |------|----------------|----------------|

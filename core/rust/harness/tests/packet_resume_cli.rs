@@ -339,3 +339,13 @@ fn the_five_answers_have_five_exit_codes() {
     let codes = [c.gates(&["ok"]).0, c.run(&["--packet", &old, "--repo", &c.p("repo"), "--gate", "ok"]).0, c.gates(&["bad"]).0, c.run(&[]).0, c.gates(&["nope"]).0];
     assert_eq!(codes, [Some(0), Some(10), Some(11), Some(2), Some(3)]);
 }
+
+#[test]
+fn the_packet_is_judged_blank_as_the_schema_judges_it() {
+    let c = Case::new("odd");
+    let (state, check) = c.fit();
+    let base = fs::read_to_string(c.packet("p", &state, &check, "n")).unwrap();
+    let with = |v: &str| { fs::write(c.p("odd"), base.replace("\"blockers\":\"x\"", &format!("\"blockers\":\"{v}\""))).unwrap(); c.p("odd") };
+    assert_eq!(c.resume(&with("\u{feff}")), refused("packet: not filled: blockers"));
+    assert_eq!(c.resume(&with("\u{85}")), (Some(0), "resume ok=yes next_action=n\n".to_string(), String::new()));
+}
