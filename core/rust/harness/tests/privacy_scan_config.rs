@@ -412,7 +412,7 @@ fn a_range_scan_reads_header_lines_git_log_does_not_report() {
         let after = scan(&r, &["--range", "damaged"]);
         assert_eq!((after.0, after.1.contains(&format!(".{label}:1:deny-token"))), (1, true), "{header:?}{id}: {after:?}");
     }
-    // An author line without a time is skipped; one with an extra space is scanned as a header line; neither holds a token.
+    // Neither of these author lines holds a token, so the scan passes.
     for header in [format!("author Tester <{mail}>\ncommitter {who}"), format!("author Tester  <{mail}> 1 +0000\ncommitter {who}")] {
         raw_commit_after_tree(&r, &header, b"clean\n");
         let after = scan(&r, &["--range", "damaged"]);

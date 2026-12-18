@@ -173,8 +173,7 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
         return Err(format!("unsupported encoding in commit {s}"));
     }
     // A stored header line is scanned as stored unless it is an object id line, or an author or committer line that the name and email
-    // git log reports hold in full (then a time and a zone at most). So mergetag and custom fields are read, and so is a tree,
-    // parent, author or committer line that holds more.
+    // git log reports hold in full (then a time and a zone at most).
     let extra: Vec<&str> = head
         .lines()
         .filter(|l| !id_line(l) && !reports("author ", l, parts[0], parts[1]) && !reports("committer ", l, parts[2], parts[3]))
