@@ -1,4 +1,4 @@
-//! Git settings of a clone, and a commit's encoding header, that the privacy scan must not follow.
+//! Git settings and odd commit or tag objects the privacy scan must not follow or miss.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -193,7 +193,7 @@ fn the_scan_starts_no_fsmonitor_program() {
     }
 }
 
-/// An object written as stored (git commit takes no NUL and no odd encoding); returns its id.
+/// Writes these bytes as an object with hash-object --literally; returns its id.
 fn raw_object(dir: &Path, ty: &str, body: &[u8]) -> String {
     let mut c = at(dir, "git").args(["hash-object", "-t", ty, "-w", "--literally", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     c.stdin.take().unwrap().write_all(body).unwrap();

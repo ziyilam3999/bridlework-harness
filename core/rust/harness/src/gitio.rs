@@ -108,7 +108,7 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
-/// An encoding name that keeps ASCII letters as ASCII bytes. UTF-16 and UTF-32 pass here; a NUL byte in the message is refused earlier.
+/// Encodings let through: UTF-8, ASCII, ISO-8859-*, Windows-125x, UTF-16, UTF-32.
 fn plain_encoding(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
@@ -123,7 +123,7 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
     }
     let s = short(sha);
     let obj = git(&["cat-file", "commit", sha])?;
-    // git log cuts a message at a NUL byte, so text after one is never scanned: refuse.
+    // git log cuts a message at a NUL byte, so refuse any NUL in the commit.
     if obj.contains(&0) {
         return Err(format!("NUL byte in commit {s}"));
     }
