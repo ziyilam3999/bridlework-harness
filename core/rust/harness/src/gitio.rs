@@ -120,7 +120,7 @@ fn wide(b: &[u8], be: bool) -> String {
     String::from_utf16_lossy(&units)
 }
 
-/// Where the message of a stored commit starts: after the first line that is empty or holds only spaces and CR.
+/// The offset after the first line that is empty or holds only spaces and CR.
 fn message_start(obj: &[u8]) -> usize {
     let mut at = 0;
     for line in obj.split_inclusive(|b| *b == b'\n') {
