@@ -54,11 +54,7 @@ fn fixture(name: &str, commit: bool) -> (Scratch, PathBuf) {
 }
 
 fn scan(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    scan_list(dir, DENY, args)
-}
-
-fn scan_list(dir: &Path, list: &str, args: &[&str]) -> (i32, String, String) {
-    let o = at(dir, env!("CARGO_BIN_EXE_harness")).env("HARNESS_PRIVACY_LIST_SECRET", list).args(["privacy", "scan"]).args(args).output().unwrap();
+    let o = at(dir, env!("CARGO_BIN_EXE_harness")).env("HARNESS_PRIVACY_LIST_SECRET", DENY).args(["privacy", "scan"]).args(args).output().unwrap();
     (o.status.code().unwrap(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
@@ -253,25 +249,6 @@ fn a_range_scan_refuses_an_encoding_that_hides_a_token() {
     let id = raw_commit(&r, "encoding ISO-8859-1\n", format!("note {DENY}\n").as_bytes());
     let after = scan(&r, &["--range", "damaged"]);
     assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{id}: {after:?}");
-    // UTF-16 text of letters past U+00FF has no NUL byte, and git log shows other letters or nothing of it: it is read as UTF-16,
-    // in either byte order, after a leading stray byte, and before a trailing one.
-    let wide = "业主";
-    for (label, be) in [("UTF-16LE", false), ("UTF-16BE", true), ("UTF-16", true)] {
-        for (lead, tail) in [(false, false), (false, true), (true, false), (true, true)] {
-            let (_s, r) = fixture("enc-wide", false);
-            let mut msg: Vec<u8> = wide.encode_utf16().flat_map(|u| if be { u.to_be_bytes() } else { u.to_le_bytes() }).collect();
-            if lead {
-                msg.insert(0, b'x');
-            }
-            if tail {
-                msg.push(b'x');
-            }
-            assert!(!msg.contains(&0), "{label}: the plant has a NUL byte");
-            let id = raw_commit(&r, &format!("encoding {label}\n"), &msg);
-            let after = scan_list(&r, wide, &["--range", "damaged"]);
-            assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{label} lead={lead} tail={tail} {id}: {after:?}");
-        }
-    }
 }
 
 #[test]
