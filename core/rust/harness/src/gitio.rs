@@ -108,7 +108,7 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
-/// Encodings let through: UTF-8, ASCII, ISO-8859-*, Windows-125x, UTF-16, UTF-32.
+/// Encodings let through: utf-8, ascii, and names starting iso-8859-, windows-125, cp125, utf-16 or utf-32.
 fn plain_encoding(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
@@ -132,12 +132,12 @@ fn message_start(obj: &[u8]) -> usize {
     at
 }
 
-/// An object id line (tree, parent): hex digits only.
+/// A tree or parent line whose value is a non-empty run of hex digits (not checked as an object id).
 fn id_line(l: &str) -> bool {
     ["tree ", "parent "].iter().any(|k| l.strip_prefix(k).is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
-/// `true` when git log's name and email hold all of this stored line: `kind name <email>`, then nothing, a time, or a time and a zone.
+/// `true` when this stored line is `kind name <email>` with git log's name and email, then nothing, a time, or a time and a zone (digits, not scanned).
 fn reports(k: &str, line: &str, name: &str, email: &str) -> bool {
     let Some(t) = line.strip_prefix(&format!("{k}{name} <{email}>")) else {
         return false;
