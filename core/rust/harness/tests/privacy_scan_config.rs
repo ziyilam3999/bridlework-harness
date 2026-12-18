@@ -296,8 +296,17 @@ fn a_tag_scan_refuses_a_tag_with_a_nul_byte() {
     let plain = raw_object(&r, "tag", format!("{head}note {DENY}\n").as_bytes());
     let out = scan(&r, &["--tag", &plain]);
     assert_eq!((out.0, out.1.contains(".tag:1:deny-token")), (1, true), "{out:?}");
-    for msg in [utf16(&format!("note {DENY}\n"), false), format!("before\0 {DENY}\n").into_bytes()] {
-        let id = raw_object(&r, "tag", &[head.as_bytes(), &msg].concat());
+    // A NUL byte in a header line, in UTF-16LE text, in UTF-32 text (whose letters hold NUL bytes), and before the token.
+    let hdr = head.trim_end_matches('\n');
+    let wide32: Vec<u8> = WIDE.chars().flat_map(|c| (c as u32).to_le_bytes()).collect();
+    let cases = [
+        (format!("{hdr}\nx-extra a\0 {DENY}\n\nclean\n").into_bytes()),
+        ([head.as_bytes(), &utf16(&format!("note {DENY}\n"), false)].concat()),
+        ([head.as_bytes(), &wide32].concat()),
+        ([head.as_bytes(), format!("before\0 {DENY}\n").as_bytes()].concat()),
+    ];
+    for body in cases {
+        let id = raw_object(&r, "tag", &body);
         let out = scan(&r, &["--tag", &id]);
         assert!(refused(&out, "NUL byte in tag", &id), "{out:?}");
     }
