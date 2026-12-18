@@ -113,7 +113,7 @@ fn a_fresh_run_reaches_the_next_action_the_packet_was_written_with() {
         let packet = c.p(&format!("out/{SID}.json"));
         fs::write(c.p("repo/a.txt"), "two").unwrap(); // same bytes, new time: a status would refresh the index
         let (before, snap) = (fs::read(&packet).unwrap(), c.snapshot());
-        assert_eq!(c.resume(&packet), (Some(0), format!("resume ok=yes next_action={next}\n"), String::new()), "{next:?}");
+        assert_eq!(c.resume(&packet), no_gate(), "{next:?}");
         assert_eq!((fs::read(&packet).unwrap(), c.snapshot()), (before, snap), "the run wrote nothing");
         fs::remove_file(&packet).unwrap();
     }
@@ -244,12 +244,23 @@ fn a_linked_work_tree_is_a_repo_of_its_own() {
     let (_, check) = c.fit();
     let at_c1 = check.replace(&c.c2, &c.c1);
     let p = c.packet("p", &format!("head={} tree=clean", c.c1), &at_c1, "n");
-    assert_eq!(c.run(&["--packet", &p, "--repo", &tree]), (Some(0), "resume ok=yes next_action=n\n".into(), String::new()));
+    assert_eq!(c.run(&["--packet", &p, "--repo", &tree]), no_gate());
     assert_eq!(c.run(&["--packet", &p, "--repo", &c.p("repo")]), off("head,verification"));
 }
 
+/// No test named: refused, the next action not shown.
+fn no_gate() -> Answer { bad_gate("no test is named; name one with --gate") }
 fn red(ids: &str) -> Answer { (Some(11), format!("resume ok=no repair={ids}\n"), String::new()) }
 fn bad_gate(why: &str) -> Answer { refused(&format!("gate: {why}")) }
+
+#[test]
+fn no_test_named_is_refused_even_when_the_packet_fits() {
+    let mut c = Case::new("nogate");
+    c.gated();
+    assert_eq!(c.gates(&[]), no_gate());
+    assert_eq!(c.ran(), "", "no gate was started");
+    assert_eq!(c.gates(&["ok"]).0, Some(0), "the same packet with a test named");
+}
 
 #[test]
 fn a_named_gate_runs_once_and_a_red_one_gives_the_repair_line_in_place_of_the_next_action() {
@@ -265,7 +276,7 @@ fn a_named_gate_runs_once_and_a_red_one_gives_the_repair_line_in_place_of_the_ne
     fs::write(c.p("repo/gates/zz.json"), "x").unwrap();
     c.commit("a broken gates folder");
     assert_eq!(c.gates(&["ok"]), bad_gate("gates/zz.json: not a JSON object"));
-    assert_eq!(c.gates(&[]), go());
+    assert_eq!(c.gates(&[]), no_gate());
     assert_eq!(c.ran(), "", "nothing started");
 }
 
@@ -289,7 +300,6 @@ fn a_test_that_went_red_with_a_packet_that_fits_the_new_head_is_11_not_0() {
     fs::write(c.p("repo/red.txt"), "x").unwrap();
     c.commit("a red test");
     assert_eq!(c.gates(&["t"]), red("t"));
-    assert_eq!(c.gates(&[]).0, Some(0), "no --gate: the packet words are all there is");
 }
 
 #[test]
@@ -347,5 +357,5 @@ fn the_packet_is_judged_blank_as_the_schema_judges_it() {
     let base = fs::read_to_string(c.packet("p", &state, &check, "n")).unwrap();
     let with = |v: &str| { fs::write(c.p("odd"), base.replace("\"blockers\":\"x\"", &format!("\"blockers\":\"{v}\""))).unwrap(); c.p("odd") };
     assert_eq!(c.resume(&with("\u{feff}")), refused("packet: not filled: blockers"));
-    assert_eq!(c.resume(&with("\u{85}")), (Some(0), "resume ok=yes next_action=n\n".to_string(), String::new()));
+    assert_eq!(c.resume(&with("\u{85}")), no_gate(), "judged filled: only the missing --gate stops it");
 }

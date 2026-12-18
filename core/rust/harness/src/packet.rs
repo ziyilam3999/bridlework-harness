@@ -190,14 +190,14 @@ fn resume(packet: &Path, repo: &Path, ids: &[String]) -> Result<(String, i32), S
         return Ok((format!("resume ok=no repair={}", red.join(",")), 11));
     }
     // Green gates speak for the tree the packet names, so it is asked again after them.
-    if !ids.is_empty() && (head_now()? != head || !changes()?.is_empty()) { return Err("gate: HEAD or the tree changed while the gates ran".into()); }
+    if head_now()? != head || !changes()?.is_empty() { return Err("gate: HEAD or the tree changed while the gates ran".into()); }
     Ok((format!("resume ok=yes next_action={}", text("next_action")), 0))
 }
 
-/// Runs the named gates once each, one after the other in the order given; the ids of the red ones. All names are checked before the first run.
+/// Runs the named gates once each, one after the other in the order given; the ids of the red ones. All names are checked before the first run; no name at all is a refusal.
 fn red_gates(top: &Path, head: &str, named: &[String]) -> Result<Vec<String>, String> {
-    if named.is_empty() { return Ok(Vec::new()); }
     let bad = |why: String| format!("gate: {why}");
+    if named.is_empty() { return Err(bad("no test is named; name one with --gate".into())); }
     let all = Gates::load(top).map_err(bad)?;
     let mut checks = Vec::new();
     for (i, id) in named.iter().enumerate() {

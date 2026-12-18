@@ -28,23 +28,24 @@ is fine). The verb starts git calls and asks the config keys first.
 
 | Exit | Answer |
 |------|--------|
-| 0 | no reason found, and every named gate green with the repo unchanged after them: `resume ok=yes next_action=<the field>` |
+| 0 | no reason found, at least one gate named, each named gate green and HEAD and the tree unchanged after them: `resume ok=yes next_action=<the field>` |
 | 10 | one reason or more: `resume ok=no reason=<head,tree,verification>`; no next action; no gate is started |
 | 11 | a named gate is red: `resume ok=no repair=<ids of the red gates, in the order given>`; no next action |
 | 2 | a bad call |
-| 3 | refused, stdout empty: `harness: packet-resume refused: <part>: <text>` |
+| 3 | refused, stdout empty (no `--gate` is one such refusal): `harness: packet-resume refused: <part>: <text>` |
 
 `head`: HEAD is not the named commit. `tree`: `git status` lists a change, staged, unstaged or untracked (an ignored file is not listed).
 `verification`: the result is not pass, or HEAD is not the commit the checks ran at. A submodule, or a file marked assume-unchanged or
 skip-worktree, is refused.
 
-`--gate <id>` names a gate of the repo's `gates/` folder (`gates/README.md`), any number of times, after `--repo`. Order: the call, the
+`--gate <id>` names a gate of the repo's `gates/` folder (`gates/README.md`), one time or more, after `--repo`. Order: the call, the
 packet, the repo comparisons (exit 10 answers here), then the gate names as a whole, then the gates. A name that is empty, given twice or
 not a gate of the repo, a gate with `both_ends` true, a gate that cannot be turned into its check, or a `gates/` folder that is missing or
 does not load, is exit 3 with `gate: <text>` and no gate started. The gates then run once each, one after the other in the order given; a
 red gate (fail, timed out, killed or not started) does not stop the next. Any red gives exit 11. All green: HEAD and the tree are asked
-again, and a change gives exit 3, `gate: HEAD or the tree changed while the gates ran`; no change gives exit 0 as without the flag.
-Without `--gate` the `gates/` folder is not read. The verb prints the answer and repairs nothing.
+again, and a change gives exit 3, `gate: HEAD or the tree changed while the gates ran`; no change gives exit 0.
+Without `--gate` the verb refuses after the repo comparisons: exit 3, `gate: no test is named; name one with --gate`, and the `gates/`
+folder is not read. The packet's own `result=pass` word is not enough for exit 0. The verb prints the answer and repairs nothing.
 
 The output of a gate is not shown. The verb sets none of the `HARNESS_GATE_*` values of `harness ticket gate`, so a gate that needs them
 (`test-ratchet`) is red here unless the environment of the caller already holds them.
