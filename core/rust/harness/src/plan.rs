@@ -2,7 +2,7 @@
 //! inputs passed by path: the plan index (`plan_index.rs`), the folder of ticket files (`<id>.json`) and the folder of done records
 //! (`<id>.done`, first line `ticket=<id>`); `check` with `--plan`, `--base-plan` and `--base-index` also reads two plan files and a base index. `check` is red when the index and the finished tickets disagree (a built row with no
 //! done ticket and no PR pointer, a done ticket with no row and no reason, an incomplete deviation or dropped row, a repeated id, an unknown
-//! state, or, in the three-input form, a row's line that changed at an unchanged plan_line); a dropped row (a recorded decision not to build it) is not open and needs no estimate; `status`
+//! state, or, in the three-input form, a row whose plan line differs from its base plan line in the first 40 characters, or is missing); a dropped row (a recorded decision not to build it) is not open and needs no estimate; `status`
 //! reports rows per state and progress weighted by size (S=1, M=3, L=9); progress counts linked tickets. A PR pointer in a row's
 //! tickets list (`pr:<owner>/<repo>#<n>`) counts as one done link of its row and adds no points; nothing here makes a network call. In whole-index
 //! status the last line `progress-estimated` adds the optional `left_estimate` of open rows; in whole-index check an open row
@@ -332,12 +332,17 @@ fn key(l: &str) -> impl Iterator<Item = char> + '_ {
     l.trim_end_matches(['\r', ' ', '\t']).chars().take(LINE_CHARS)
 }
 
-/// None when the row is not compared (no base row with the same id and plan_line); else whether its line is stale.
+/// The line at a 1-based number, None at 0 or past the end.
+fn line_at(lines: &[String], n: u64) -> Option<&String> {
+    usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|i| lines.get(i))
+}
+
+/// None when the row is not compared (no base row with the same id); else whether its line is stale.
+/// The base line is read at the base row's plan_line and the head line at the head row's own.
 fn line_stale(c: &Cmp, r: &Row) -> Option<bool> {
-    c.base_rows.iter().find(|b| b.id == r.id && b.plan_line == r.plan_line)?;
-    let at = |lines: &[String]| usize::try_from(r.plan_line).ok().and_then(|n| n.checked_sub(1)).and_then(|i| lines.get(i).cloned());
-    Some(match (at(&c.base_lines), at(&c.head_lines)) {
-        (Some(b), Some(h)) => !key(&b).eq(key(&h)),
+    let base = c.base_rows.iter().find(|b| b.id == r.id)?;
+    Some(match (line_at(&c.base_lines, base.plan_line), line_at(&c.head_lines, r.plan_line)) {
+        (Some(b), Some(h)) => !key(b).eq(key(h)),
         _ => true,
     })
 }

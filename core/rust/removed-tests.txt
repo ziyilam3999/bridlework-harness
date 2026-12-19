@@ -1,0 +1,1 @@
+tests/plan_cli.rs::rows_outside_the_rule_are_not_compared -- renamed to moved_rows_are_read_and_rows_with_no_base_row_are_not, its rule is reversed by this ticket
