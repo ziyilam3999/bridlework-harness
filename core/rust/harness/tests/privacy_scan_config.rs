@@ -256,13 +256,20 @@ fn a_range_scan_refuses_a_commit_with_a_nul_byte() {
 fn a_range_scan_refuses_an_encoding_that_hides_a_token() {
     let (_s, r) = fixture("enc", false);
     let ebcdic = [0xA9, 0xA9, 0x84, 0x85, 0x95, 0xA8, 0xA9, 0xA9, 0x15];
-    let cases = [("encoding UTF-7\n", b"note +AHoAegBkAGUAbgB5AHoAeg-\n".to_vec()), ("encoding IBM037\n", ebcdic.to_vec()), ("encoding UTF-16LE\nencoding UTF-7\n", b"clean\n".to_vec())];
+    let cases = [("encoding UTF-7\n", b"note +AHoAegBkAGUAbgB5AHoAeg-\n".to_vec()), ("encoding IBM037\n", ebcdic.to_vec()), ("encoding UTF-16LE\nencoding UTF-7\n", b"clean\n".to_vec()),
+        ("encoding UCS-2\n", b"clean\n".to_vec()),
+        ("encoding ISO646-DE\n", b"clean\n".to_vec()),
+        ("encoding latin11\n", b"clean\n".to_vec()),
+        ("encoding latin1x\n", b"clean\n".to_vec()),
+        ("encoding \n", b"clean\n".to_vec()),
+    ];
     for (header, msg) in cases {
         let id = raw_commit(&r, header, &msg);
         let after = scan(&r, &["--range", "damaged"]);
         assert!(refused(&after, "unsupported encoding in commit", &id), "{header:?}: {after:?}");
     }
-    for label in ["ISO-8859-1", "windows-1252", "US-ASCII"] {
+    let names = ["ISO-8859-1", "iso8859-15", "ISO_8859-2", "windows-1252", "cp1252", "US-ASCII", "ascii", "ANSI_X3.4-1968", "utf8", "latin-1", "LATIN1", "latin1 ", " latin1"];
+    for label in names.map(String::from).into_iter().chain((1..=10).map(|n| format!("latin{n}"))) {
         let id = raw_commit(&r, &format!("encoding {label}\n"), format!("note {DENY}\n").as_bytes());
         let after = scan(&r, &["--range", "damaged"]);
         assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{label} {id}: {after:?}");
@@ -343,6 +350,9 @@ fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
             ("utf-16le", false, false, false),
             ("ISO-8859-1", false, false, false),
             ("UTF-32", false, false, false),
+            ("utf16", false, false, false),
+            ("utf32", false, false, false),
+            ("UTF16LE", false, false, false),
             ("UTF-8", false, false, false),
             ("UTF-16LE", true, false, false),
             ("UTF-16LE", false, true, false),
@@ -370,7 +380,7 @@ fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
     let who = ["Tester <1+t", "@", "users.noreply.example> 1 +0000"].concat();
     let enc = format!("author {who}\ncommitter {who}\nencoding UTF-16LE");
     let crlf = format!("author {who}\r\ncommitter {who}\r\nencoding UTF-16LE");
-    for (header, gap, tail) in [(enc.as_str(), b"\r\n".to_vec(), false), (enc.as_str(), b" \n".to_vec(), false), (enc.as_str(), b"\r\r\n".to_vec(), false), (enc.as_str(), b" \r\n".to_vec(), false), (enc.as_str(), b"\r\n".to_vec(), true), (crlf.as_str(), b"\r\n".to_vec(), false)] {
+    for (header, gap, tail) in [(enc.as_str(), b"\r\n".to_vec(), false), (enc.as_str(), b" \n".to_vec(), false), (enc.as_str(), b"\r\r\n".to_vec(), false), (enc.as_str(), b" \r\n".to_vec(), false), (enc.as_str(), b"\t\n".to_vec(), false), (enc.as_str(), b"\x0c\n".to_vec(), false), (enc.as_str(), b"".to_vec(), false), (enc.as_str(), b"\r\n".to_vec(), true), (crlf.as_str(), b"\r\n".to_vec(), false)] {
         let mut msg = gap;
         msg.extend(utf16(WIDE, false));
         if tail {
@@ -380,6 +390,16 @@ fn a_range_scan_reads_a_wide_message_under_an_encoding_header() {
         let after = scan_list(&r, WIDE, &["--range", "damaged"]);
         assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{header:?} {msg:?} {id}: {after:?}");
     }
+    // The read starts at byte 0: it finds the first four bytes ("tree" is U+7274 U+6565) and wide letters in an author name.
+    let named = who.replace("Tester", std::str::from_utf8(&utf16(WIDE, false)).unwrap());
+    raw_commit_after_tree(&r, &format!("author {named}\ncommitter {who}\nencoding UTF-16LE"), b"\nclean\n");
+    for tok in ["\u{7274}\u{6565}", WIDE] {
+        let after = scan_list(&r, tok, &["--range", "damaged"]);
+        assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "{tok:?}: {after:?}");
+    }
+    // With no encoding line the message is not read as UTF-16.
+    raw_commit(&r, "", &utf16(WIDE, false));
+    assert_eq!(scan_list(&r, WIDE, &["--range", "damaged"]).0, 0);
     // The token between other wide letters is read too, and those letters alone are clean.
     let pad = "\u{5907}\u{6CE8}";
     let id = raw_commit(&r, "encoding UTF-16LE\n", &utf16(&format!("{pad}{WIDE}{pad}"), false));
@@ -425,5 +445,22 @@ fn a_range_scan_reads_header_lines_git_log_does_not_report() {
         raw_commit_after_tree(&r, &header, b"clean\n");
         let after = scan(&r, &["--range", "damaged"]);
         assert_eq!(after, (0, String::new(), "scanned_commits=1\n".to_string()), "{header:?}");
+    }
+}
+
+#[test]
+fn a_range_scan_reads_a_wide_message_after_header_letters_that_are_no_valid_utf16() {
+    // A name with U+0630 (bytes D8 B0) gives a lone surrogate unit in the big-endian read from byte 1; the wide text after it is read all the same.
+    let (_s, r) = fixture("stray", false);
+    let mail = ["1+t", "@", "users.noreply.example"].concat();
+    for pad in ["", "x"] {
+        let header = format!("author \u{0630}{pad} <{mail}> 1 +0000\ncommitter Tester <{mail}> 1 +0000\nencoding UTF-16LE");
+        for be in [false, true] {
+            let mut msg = b"\n\n".to_vec();
+            msg.extend(utf16(WIDE, be));
+            let id = raw_commit_after_tree(&r, &header, &msg);
+            let after = scan_list(&r, WIDE, &["--range", "damaged"]);
+            assert_eq!((after.0, after.1.contains(".message:1:deny-token")), (1, true), "pad={pad:?} be={be} {id}: {after:?}");
+        }
     }
 }

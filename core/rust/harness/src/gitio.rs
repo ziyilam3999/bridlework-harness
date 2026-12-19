@@ -108,28 +108,19 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
-/// Encodings let through: utf-8, ascii, and names starting iso-8859-, windows-125, cp125, utf-16 or utf-32.
+/// Encodings let through: the names listed here, latin1 to latin10, and names that start with a listed prefix.
 fn plain_encoding(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
-    ["utf-8", "utf8", "us-ascii", "ascii"].contains(&n.as_str()) || ["iso-8859-", "iso8859-", "windows-125", "cp125", "utf-16", "utf-32"].iter().any(|p| n.starts_with(p))
+    let latin = n.strip_prefix("latin").is_some_and(|d| ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].contains(&d));
+    latin
+        || ["utf-8", "utf8", "us-ascii", "ascii", "ansi_x3.4-1968", "latin-1"].contains(&n.as_str())
+        || ["iso-8859-", "iso8859-", "iso_8859-", "windows-125", "cp125", "utf-16", "utf16", "utf-32", "utf32"].iter().any(|p| n.starts_with(p))
 }
 
-/// The bytes read as UTF-16 in this byte order; an odd last byte is dropped.
+/// The bytes read as UTF-16 in this byte order; an odd last byte is dropped. A unit that is not valid UTF-16 does not stop the read.
 fn wide(b: &[u8], be: bool) -> String {
     let units: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| if be { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) }).collect();
     String::from_utf16_lossy(&units)
-}
-
-/// The offset after the first line that is empty or holds only spaces and CR.
-fn message_start(obj: &[u8]) -> usize {
-    let mut at = 0;
-    for line in obj.split_inclusive(|b| *b == b'\n') {
-        at += line.len();
-        if line.iter().all(|b| matches!(b, b' ' | b'\r' | b'\n')) {
-            break;
-        }
-    }
-    at
 }
 
 /// A tree or parent line whose value is a non-empty run of hex digits (not checked as an object id).
@@ -190,12 +181,11 @@ fn meta(ctx: &Ctx, sha: &str, out: &mut Vec<Hit>) -> Result<(), String> {
         ("header", extra.join("\n")),
     ];
     // UTF-16 text can have no NUL byte, and read as UTF-8 it hides the token. A commit that names an encoding
-    // has its message read as UTF-16 too: both byte orders, starting at either of its first two bytes.
+    // has the whole stored commit read as UTF-16 too: both byte orders, starting at either of its first two bytes.
     if !encs.is_empty() {
-        let cut = message_start(&obj);
         for skip in 0..2 {
             for be in [false, true] {
-                fields.push(("message", wide(obj.get(cut + skip..).unwrap_or_default(), be)));
+                fields.push(("message", wide(obj.get(skip..).unwrap_or_default(), be)));
             }
         }
     }
