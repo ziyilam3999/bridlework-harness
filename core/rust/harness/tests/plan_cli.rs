@@ -990,10 +990,12 @@ fn the_form_without_the_options_has_no_compared_count() {
 #[test]
 fn moved_rows_are_read_and_rows_with_no_base_row_are_not() {
     let same = join(&f_lines());
-    // A head row with no base row is not compared, whatever its line.
-    let mut five = F_ROWS.to_vec();
-    five.push(("R-e", 9));
-    is(&go(&same, &five), 0, "plan check ok rows=5 tickets=0 done=0 compared=4\n");
+    // A head row with no base row is not compared, also at a line number with no line.
+    for n in [0u64, 9, u64::MAX] {
+        let mut five = F_ROWS.to_vec();
+        five.push(("R-e", n));
+        is(&go(&same, &five), 0, "plan check ok rows=5 tickets=0 done=0 compared=4\n");
+    }
     is(&go(&same, &F_ROWS[..3]), 0, "plan check ok rows=3 tickets=0 done=0 compared=3\n");
     // No shared id.
     let e = f_env(&same, &same, &[("Z-1", 2)], &F_ROWS);
@@ -1021,7 +1023,8 @@ fn moved_rows_are_read_and_rows_with_no_base_row_are_not() {
         is(&go(&same, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", n)]), 1, &stale(&["R-d"]));
     }
     // A base row whose plan_line is past the end of the base plan.
-    is(&go(&same, &[("R-a", 7), ("R-b", 3), ("R-c", 4), ("R-d", 5)]), 1, &stale(&["R-a"]));
+    let e = f_env(&same, &same, &[("R-a", 7), ("R-b", 3), ("R-c", 4), ("R-d", 5)], &F_ROWS);
+    is(&run3(&e), 1, &stale(&["R-a"]));
 }
 
 #[test]
