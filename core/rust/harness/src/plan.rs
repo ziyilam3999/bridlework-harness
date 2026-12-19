@@ -332,12 +332,18 @@ fn key(l: &str) -> impl Iterator<Item = char> + '_ {
     l.trim_end_matches(['\r', ' ', '\t']).chars().take(LINE_CHARS)
 }
 
-/// None when the row is not compared (no base row with the same id and plan_line); else whether its line is stale.
+/// The line at a 1-based number, None at 0 or past the end.
+fn line_at(lines: &[String], n: u64) -> Option<&String> {
+    usize::try_from(n).ok().and_then(|n| n.checked_sub(1)).and_then(|i| lines.get(i))
+}
+
+/// None when the row is not compared (no base row with the same id); else whether its line is stale.
+/// The base line is read at the base row's plan_line and the head line at the head row's own, so a row
+/// moved to a line that holds other text is stale.
 fn line_stale(c: &Cmp, r: &Row) -> Option<bool> {
-    c.base_rows.iter().find(|b| b.id == r.id && b.plan_line == r.plan_line)?;
-    let at = |lines: &[String]| usize::try_from(r.plan_line).ok().and_then(|n| n.checked_sub(1)).and_then(|i| lines.get(i).cloned());
-    Some(match (at(&c.base_lines), at(&c.head_lines)) {
-        (Some(b), Some(h)) => !key(&b).eq(key(&h)),
+    let base = c.base_rows.iter().find(|b| b.id == r.id)?;
+    Some(match (line_at(&c.base_lines, base.plan_line), line_at(&c.head_lines, r.plan_line)) {
+        (Some(b), Some(h)) => !key(b).eq(key(h)),
         _ => true,
     })
 }

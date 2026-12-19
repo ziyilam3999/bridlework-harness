@@ -977,7 +977,8 @@ fn equal_copies_are_green_and_an_added_line_is_red_until_the_rows_move() {
     let mut added = f_lines();
     added.insert(1, "inserted line with other first characters".to_string());
     is(&go_lines(&added, &F_ROWS), 1, &stale(&["R-a", "R-b", "R-c", "R-d"]));
-    is(&go_lines(&added, &[("R-a", 3), ("R-b", 4), ("R-c", 5), ("R-d", 6)]), 0, "plan check ok rows=4 tickets=0 done=0 compared=0\n");
+    // The rows moved to the lines that hold their text.
+    is(&go_lines(&added, &[("R-a", 3), ("R-b", 4), ("R-c", 5), ("R-d", 6)]), 0, "plan check ok rows=4 tickets=0 done=0 compared=4\n");
 }
 
 #[test]
@@ -987,19 +988,40 @@ fn the_form_without_the_options_has_no_compared_count() {
 }
 
 #[test]
-fn rows_outside_the_rule_are_not_compared() {
+fn moved_rows_are_read_and_rows_with_no_base_row_are_not() {
     let same = join(&f_lines());
+    // A head row with no base row is not compared, whatever its line.
     let mut five = F_ROWS.to_vec();
     five.push(("R-e", 9));
     is(&go(&same, &five), 0, "plan check ok rows=5 tickets=0 done=0 compared=4\n");
     is(&go(&same, &F_ROWS[..3]), 0, "plan check ok rows=3 tickets=0 done=0 compared=3\n");
-    // One moved row whose new line holds other text.
-    is(&go(&same, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", 6)]), 0, "plan check ok rows=4 tickets=0 done=0 compared=3\n");
-    // A moved or added row is not read against the files, whatever its line.
-    is(&go(&same, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", 0), ("R-e", u64::MAX)]), 0, "plan check ok rows=5 tickets=0 done=0 compared=3\n");
     // No shared id.
     let e = f_env(&same, &same, &[("Z-1", 2)], &F_ROWS);
     is(&run3(&e), 0, "plan check ok rows=4 tickets=0 done=0 compared=0\n");
+    // One moved row whose new line holds other text: the head line 6 against the base line 5.
+    is(&go(&same, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", 6)]), 1, &stale(&["R-d"]));
+    // A moved row whose new line holds the same first 40 characters.
+    let mut twin = f_lines();
+    twin[5] = format!("{} plus other text after character 40", twin[4]);
+    is(&go_lines(&twin, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", 6)]), 0, "plan check ok rows=4 tickets=0 done=0 compared=4\n");
+    // Two rows swapped in the index only are red; swapped with their lines are green.
+    let swapped = [("R-a", 3), ("R-b", 2), ("R-c", 4), ("R-d", 5)];
+    is(&go(&same, &swapped), 1, &stale(&["R-a", "R-b"]));
+    let mut swapped_lines = f_lines();
+    swapped_lines.swap(1, 2);
+    is(&go_lines(&swapped_lines, &swapped), 0, "plan check ok rows=4 tickets=0 done=0 compared=4\n");
+    // A row moved and edited in its first 40 characters.
+    let mut added = f_lines();
+    added.insert(1, "inserted line with other first characters".to_string());
+    let moved = [("R-a", 3), ("R-b", 4), ("R-c", 5), ("R-d", 6)];
+    let edited: Vec<String> = added.iter().enumerate().map(|(i, l)| if i == 5 { swap_char(l, 40, 'Z') } else { l.clone() }).collect();
+    is(&go_lines(&edited, &moved), 1, &stale(&["R-d"]));
+    // A moved row at a line number with no line fails closed.
+    for n in [0u64, 99, u64::MAX] {
+        is(&go(&same, &[("R-a", 2), ("R-b", 3), ("R-c", 4), ("R-d", n)]), 1, &stale(&["R-d"]));
+    }
+    // A base row whose plan_line is past the end of the base plan.
+    is(&go(&same, &[("R-a", 7), ("R-b", 3), ("R-c", 4), ("R-d", 5)]), 1, &stale(&["R-a"]));
 }
 
 #[test]
@@ -1282,11 +1304,11 @@ fn a_built_row_listing_only_a_pr_pointer_is_green() {
     // Beside a ticket id with no ticket file: the pointer is the done link, and the id gives no finding of its own.
     e.index(&[row_bare("R-1", "built", &["T-1", PR], "null")]);
     is(&e.check(), 0, "plan check ok rows=1 tickets=0 done=0\n");
-    // With the three plan-line inputs.
+    // With the three plan-line inputs: the row is compared like any other and its pointer adds no finding.
     let same = join(&f_lines());
-    let e = f_env(&same, &same, &[("R-1", 2)], &[("R-1", 2)]);
+    let e = f_env(&same, &same, &[("R-1", 3)], &[("R-1", 3)]);
     e.index(&[row_bare("R-1", "built", &[PR], "null")]);
-    is(&run3(&e), 0, "plan check ok rows=1 tickets=0 done=0 compared=0\n");
+    is(&run3(&e), 0, "plan check ok rows=1 tickets=0 done=0 compared=1\n");
 }
 
 #[test]
