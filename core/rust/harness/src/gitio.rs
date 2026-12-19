@@ -108,7 +108,7 @@ fn webflow_committer(name: &str, email: &str) -> bool {
     name == "GitHub" && email == ["no", "reply", "@", "github", ".com"].concat()
 }
 
-/// Encodings let through: the names listed here, latin1 to latin10, and names that start with a listed prefix. Any other name is refused.
+/// Encodings let through: the names listed here, latin1 to latin10, and names that start with a listed prefix.
 fn plain_encoding(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     let latin = n.strip_prefix("latin").is_some_and(|d| ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"].contains(&d));
