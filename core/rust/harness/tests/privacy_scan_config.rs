@@ -200,6 +200,27 @@ fn the_scan_starts_no_fsmonitor_program() {
     }
 }
 
+#[test]
+fn a_scan_names_the_file_under_any_diff_prefix_setting() {
+    let sets: [(&str, &[(&str, &str)]); 3] = [
+        ("noprefix", &[("diff.noprefix", "true")]),
+        ("mnemonic", &[("diff.mnemonicPrefix", "true")]),
+        ("custom", &[("diff.srcPrefix", "Q/"), ("diff.dstPrefix", "Z/")]),
+    ];
+    for (name, set) in sets {
+        let (_s, r) = fixture(name, false);
+        git(&r, &["commit", "-q", "-m", "second"]);
+        for (key, value) in set {
+            git(&r, &["config", key, value]);
+        }
+        std::fs::write(r.join("b.txt"), format!("note {DENY}\n")).unwrap();
+        git(&r, &["add", "b.txt"]);
+        let plain = git(&r, &["diff", "--cached"]);
+        assert!(name == "custom" || !plain.contains("+++ b/b.txt"), "{name}: the setting is not live");
+        assert_eq!(scan(&r, &["--staged"]), (1, "b.txt:1:deny-token\n".to_string(), String::new()), "{name}: {plain}");
+    }
+}
+
 /// Writes these bytes as an object with hash-object --literally; returns its id.
 fn raw_object(dir: &Path, ty: &str, body: &[u8]) -> String {
     let mut c = at(dir, "git").args(["hash-object", "-t", ty, "-w", "--literally", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();

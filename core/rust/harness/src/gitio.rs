@@ -91,8 +91,9 @@ fn scan_diff(ctx: &Ctx, text: &str, out: &mut Vec<Hit>) -> Result<(), String> {
 
 pub fn staged(ctx: &Ctx) -> Result<Vec<Hit>, String> {
     let qp = quotepath_off();
-    // The staged bytes: no textconv text, no diff run inside a submodule, no cut to the current folder.
-    let raw = ["--no-ext-diff", "--no-textconv", "--submodule=short", "--no-relative", "--no-renames"];
+    // The staged bytes: no textconv text, no diff run inside a submodule, no cut to the current folder, and the b/ name prefix under the
+    // diff prefix settings of the repo.
+    let raw = ["--no-ext-diff", "--no-textconv", "--submodule=short", "--no-relative", "--no-renames", "--dst-prefix=b/"];
     let d = utf8(git(&[&["-c", &qp, "diff", "--cached", "-U0", "--no-color"], &raw[..]].concat())?)?;
     let mut out = Vec::new();
     scan_diff(ctx, &d, &mut out)?;
