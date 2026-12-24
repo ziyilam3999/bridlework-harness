@@ -9,7 +9,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]";
-/// The largest `--now-ms` taken, the bound of `session limit-check`.
+/// The largest `--now-ms` taken and the largest `ts_ms` read, the bound of `session limit-check`.
 const MAX_NOW_MS: u64 = 253_401_609_599_000;
 const DAY_MS: i128 = 86_400_000;
 /// The largest marks file `pick` reads, in bytes.
@@ -140,13 +140,13 @@ fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
     read_rows(&b)
 }
 
-/// One row of the marks file as `out` or `back` wrote it.
+/// One row of the marks file: `until` and `code` as `out` wrote them, empty for a `back` row.
 struct Row {
     out: bool,
     provider: String,
     until: String,
     code: String,
-    /// When the end of the row is reached; `None` for an unknown end.
+    /// The end in epoch milliseconds; `None` for an unknown end and for a back row.
     end: Option<i128>,
 }
 
@@ -158,12 +158,12 @@ fn read_row(l: &str) -> Option<Row> {
         _ => return None,
     };
     let (ts, r) = r.split_once(',')?;
-    // A leading zero in the digits parses to the same value; the text of the row built from the values refuses it below.
+    // A leading zero or a plus sign parses too; the comparison with `row_text` below refuses both.
     let ts = match ts.parse::<u64>() {
         Ok(t) if t <= MAX_NOW_MS => t,
         _ => return None,
     };
-    // After `ts_ms` the text split on the quote mark holds a fixed part at each even index, so every 2 steps is compared with `lit`.
+    // Split on the quote mark, the text after `ts_ms` has its fixed parts, `lit`, at the even indexes; `row_text` below checks the keys.
     let lit: &[&str] = if out { &["", ":", ",", ":", ",", ":", "}"] } else { &["", ":", "}"] };
     let f: Vec<&str> = r.split('"').collect();
     if f.len() != 2 * lit.len() - 1 || f.iter().step_by(2).ne(lit) {

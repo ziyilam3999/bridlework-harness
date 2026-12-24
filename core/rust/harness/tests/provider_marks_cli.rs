@@ -1,4 +1,4 @@
-//! `harness provider out|back`: real binary, a marks file made at run time, made-up provider names.
+//! `harness provider out|back|pick`: real binary, a marks file made at run time by `out`, `back` or the test, made-up provider names.
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -95,7 +95,7 @@ fn back_row(p: &str) -> String {
     format!("{{\"v\":1,\"kind\":\"back\",\"ts_ms\":{NOW},\"provider\":\"{p}\"}}\n")
 }
 
-/// `pick` with the words `spec` after the verb, at the epoch millisecond `now`, over a marks file that holds `rows`.
+/// Run `harness provider` with `spec`, its NOW replaced by the epoch millisecond `now`, over a marks file that holds `rows`.
 fn pick(spec: &str, rows: impl AsRef<[u8]>, now: &str) -> Output {
     let d = Scratch::new();
     let m = d.at("marks.jsonl");
@@ -121,7 +121,7 @@ fn pick_says_which_of_two_providers_is_not_out() {
     let (noon, evening) = ("2026-11-17T12:00:00Z", "2026-11-17T18:00:00Z");
     let (a, s, u, back) = (out_row("aa", noon, "1308"), out_row("aa", noon, "s"), out_row("aa", "unknown", "u"), back_row("aa"));
     let (preferred, fallback) = ("provider=aa basis=preferred", "provider=bb basis=fallback out=aa until=");
-    // The last millisecond out and the first second in; 90 days later the unknown end still holds, until a back row.
+    // The last millisecond out and the first one in; 90 days later the unknown end still holds, until a back row.
     // A short limit beside a long one, in both orders at 13:00; then back, then out again: only the new row counts.
     for (rows, now, want) in [
         (a.clone(), NOON_LESS_1, format!("{fallback}{noon} code=1308")),
@@ -158,7 +158,7 @@ fn pick_says_which_of_two_providers_is_not_out() {
 fn pick_usage_refusals_exit_2_and_make_no_file() {
     let d = Scratch::new();
     let m = d.at("marks.jsonl");
-    // The verb alone, a missing flag; a flag twice, an unknown flag, a stray word, a flag of the other verbs.
+    // The verb alone, a missing flag; a flag twice, an unknown flag, a stray word, a flag without its value, a flag of the other verbs.
     let mut cases: Vec<String> = vec!["pick".into()];
     cases.extend(["--marks|{m}|", "--prefer|aa|", "--other|bb|"].map(|f| PICK_ARGS.replace(f, "")));
     cases.extend(["--marks|{m}|", "--prefer|aa|", "--other|bb|", "--now-ms|1794873600000|", "--bogus|x", "stray", "--prefer", "--until|unknown", "--code|x", "--provider|aa"].map(|f| format!("{PICK_ARGS}|{f}")));
@@ -178,14 +178,14 @@ fn pick_usage_refusals_exit_2_and_make_no_file() {
     assert!(d.names().is_empty(), "a refused call made: {:?}", d.names());
 }
 
-/// Rows of providers other than `aa` and `bb`, `len` bytes in all with their line ends: a back row is 45 bytes plus the digits of
-/// its `ts_ms` and its name, a row with an unknown end 27 bytes more, so each is 47 to 103 bytes.
+/// Rows of `len` bytes in all with their line ends, none of `aa` or `bb` at the two lengths used: a back row is 45 bytes plus the digits
+/// of its `ts_ms` and its name, a row with an unknown end 28 bytes more; each row here is 47 to 103 bytes.
 fn rows_of_len(len: usize) -> Vec<u8> {
     let mut t = String::new();
     while t.len() < len {
         // What is left is taken by one row, or leaves 47 bytes or more for the rows to come.
         let l = if len - t.len() <= 103 { len - t.len() } else { (len - t.len() - 47).clamp(47, 103) };
-        let (base, kind, tail) = if l <= 76 { (45, "back", "") } else { (72, "out", ",\"until\":\"unknown\",\"code\":\"1\"") };
+        let (base, kind, tail) = if l <= 76 { (45, "back", "") } else { (73, "out", ",\"until\":\"unknown\",\"code\":\"1\"") };
         let d = (l - base - 1).min(15);
         t.push_str(&format!("{{\"v\":1,\"kind\":\"{kind}\",\"ts_ms\":{},\"provider\":\"{}\"{tail}}}\n", 10_u64.pow((d - 1) as u32), "a".repeat(l - base - d)));
     }
@@ -237,7 +237,7 @@ fn a_line_that_is_not_what_out_or_back_writes_is_refused_with_its_number() {
     .iter()
     .map(|(f, t)| a.replace(f, t))
     .collect();
-    // A row in UTF-16, a byte order mark, a CR at the end, the byte `v` made not UTF-8 or a NUL; the back row with the fields of out.
+    // A blank, null, a CR at the end, a byte order mark, UTF-16, the byte `v` made not UTF-8 or a NUL; a back row with the fields of out or a bad `ts_ms`.
     let mut bad: Vec<Vec<u8>> = vec![b" ".to_vec(), b"null".to_vec(), format!("{a}\r").into_bytes(), ["\u{feff}".as_bytes(), a.as_bytes()].concat()];
     bad.push(a.encode_utf16().flat_map(|u| u.to_le_bytes()).collect());
     bad.extend([0xff, 0].map(|c| [&b"{\""[..], &[c], &a.as_bytes()[3..]].concat()));
