@@ -483,7 +483,7 @@ fn zai_shape(text: &str, now_ms: i128) -> Option<Limit> {
     if text.contains("[1113]") {
         return Some(Limit { scope: "provider", code: "1113", resets: None });
     }
-    // A real 5 hour row has shown its words and status 429; its error field and transient mark are not on record.
+    // A real 5 hour row has shown its words and status 429; its error field, transient mark and code [1308] are not on record.
     let five_hour = text.contains("[1308]") || text.contains("Usage limit reached for 5 hour");
     if five_hour {
         return Some(Limit { scope: "provider", code: "1308", resets: zai_reset(text, now_ms) });

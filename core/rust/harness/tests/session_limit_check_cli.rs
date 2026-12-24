@@ -171,7 +171,7 @@ fn zai_5_hour_is_a_limit_with_its_reset() {
     const HEAD: &str = "API Error: Request rejected (429) · ";
     let t = format!("{WORDS}. Your limit will reset at 2026-11-17 19:22:29");
     let line = |resets: &str| limit("zai", "provider", "1308", resets);
-    for (text, shown) in [(t.clone(), WORDS.to_string()), (format!("{HEAD}[1308]{t}"), format!("{HEAD}[1308]{WORDS}")), (format!("{t} [1308] [req-test]"), format!("{WORDS}."))] {
+    for (text, shown) in [(t.clone(), WORDS.to_string()), (format!("{HEAD}[1308][{t}]"), format!("{HEAD}[1308][{WORDS}")), (format!("{t} [1308] [req-test]"), format!("{WORDS}."))] {
         expect(&go(&[rl(&text)], "zai"), 0, &format!("{}{shown}", line("2026-11-17T11:22:29Z")));
     }
     let late = "Usage limit reached for 5 hour. Your limit will reset at 2026-11-25 08:00:01";
