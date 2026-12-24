@@ -166,9 +166,50 @@ fn zai_1113_is_a_limit_with_no_reset() {
 }
 
 #[test]
-fn zai_1308_is_unknown() {
-    let t = "Usage limit reached for 5 hour. Your limit will reset at 2026-11-17 12:00:00 [1308] [req-test]";
-    expect(&go(&[rl(t)], "zai"), 5, "class=unknown provider=- scope=- code=429 resets=unknown text=");
+fn zai_5_hour_is_a_limit_with_its_reset() {
+    const WORDS: &str = "Usage limit reached for 5 hour";
+    const HEAD: &str = "API Error: Request rejected (429) · ";
+    let t = format!("{WORDS}. Your limit will reset at 2026-11-17 19:22:29");
+    let line = |resets: &str| limit("zai", "provider", "1308", resets);
+    for (text, shown) in [(t.clone(), WORDS.to_string()), (format!("{HEAD}[1308]{t}"), format!("{HEAD}[1308]{WORDS}")), (format!("{t} [1308] [req-test]"), format!("{WORDS}."))] {
+        expect(&go(&[rl(&text)], "zai"), 0, &format!("{}{shown}", line("2026-11-17T11:22:29Z")));
+    }
+    let late = "Usage limit reached for 5 hour. Your limit will reset at 2026-11-25 08:00:01";
+    for text in [format!("{HEAD}[1308]"), format!("{HEAD}{WORDS}"), late.to_string()] {
+        expect(&go(&[rl(&text)], "zai"), 0, &line("unknown"));
+    }
+    let text = "Usage limit reached for 5 hour. Your limit will reset at 2026-11-25 08:00:00";
+    expect(&go(&[rl(text)], "zai"), 0, &line("2026-11-25T00:00:00Z"));
+}
+
+#[test]
+fn zai_5_hour_words_need_status_429_and_rate_limit() {
+    const WORDS: &str = "Usage limit reached for 5 hour";
+    let t = format!("{WORDS}. Your limit will reset at 2026-11-17 19:22:29");
+    let unknown = |row: String, code: &str, text: &str| {
+        expect(&go(&[row], "zai"), 5, &format!("class=unknown provider=- scope=- code={code} resets=unknown text={text}"))
+    };
+    let words_shown = |row: String, code: &str| unknown(row, code, WORDS);
+    words_shown(err(Some(429), Some("server_error"), None, Some(&t)), "429");
+    words_shown(err(Some(429), None, None, Some(&t)), "429");
+    unknown(err(Some(403), Some("authentication_failed"), None, Some("[1308][Usage limit reached]")), "403", "[1308][Usage limit reached]\n");
+    words_shown(err(None, None, None, Some(&t)), "-");
+    for text in ["Usage limit reached for 1 minute", "Usage limit reached", "Reset in 5 hour", "error 1308"] {
+        unknown(rl(text), "429", &format!("{text}\n"));
+    }
+    expect(&go(&[rl(&t)], "claude"), 5, "class=unknown provider=- scope=- code=429 resets=unknown text=Usage limit reached for 5 hour");
+    let row = err(Some(429), Some("rate_limit"), Some(true), Some(&t));
+    expect(&go(&[row], "zai"), 4, "class=other provider=- scope=- code=429 resets=unknown text=Usage limit reached for 5 hour");
+}
+
+#[test]
+fn zai_1310_and_1113_are_read_before_the_5_hour_words() {
+    let t = "[1310][Usage limit reached for 5 hour]";
+    expect(&go(&[rl(t)], "zai"), 0, &format!("{}{t}\n", limit("zai", "provider", "1310", "unknown")));
+    let t = "[1113][Usage limit reached for 5 hour]";
+    expect(&go(&[rl(t)], "zai"), 0, &format!("{}{t}\n", limit("zai", "provider", "1113", "unknown")));
+    let t = "API Error: Request rejected (429) · [1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-11-20 11:35:37]";
+    expect(&go(&[rl(t)], "zai"), 0, &format!("{}API Error: Request rejected (429) · [1310][Weekly/Monthly Limit Exhausted.", limit("zai", "provider", "1310", "2026-11-20T03:35:37Z")));
 }
 
 #[test]

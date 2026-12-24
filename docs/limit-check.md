@@ -29,7 +29,7 @@ error row. The seat got a real answer after its error. Rows of any other type af
 The fields read from the error row: `apiErrorStatus` (a number), `error` (a string), `apiErrorIsTransient` (a bool) and the
 text of the first item of `message.content` whose `type` is `text`.
 
-## The five limit shapes
+## The six limit shapes
 
 A limit needs `apiErrorStatus` 429, `error` `rate_limit` and `apiErrorIsTransient` not true, and a text of one of these shapes
 for the given `--provider`. The apostrophe is the plain ASCII one and the separator is the middle dot with one space each side.
@@ -41,11 +41,12 @@ for the given `--provider`. The apostrophe is the plain ASCII one and the separa
 | claude | starts `You've hit your <name> limit` or `You've reached your <name> limit` | model | fable or provider |
 | zai | holds `[1310]` or `Weekly/Monthly Limit Exhausted` | 1310 | provider |
 | zai | holds `[1113]` | 1113 | provider (resets unknown) |
+| zai | holds `[1308]` or `Usage limit reached for 5 hour` | 1308 | provider |
 
 `<name>` is 1 to 32 characters of ASCII letters, digits, spaces and dots, and is not weekly or session. A text with no name
 (`You've hit your limit · resets 3pm`) matches no shape. The Fable split: when the first word of `<name>` is `Fable` the scope
-is `fable`; a cap on any other Claude model marks the whole of Claude, scope `provider`. A z.ai text holding `[1308]` (a 5
-hour window) is not a limit shape and is class unknown.
+is `fable`; a cap on any other Claude model marks the whole of Claude, scope `provider`. A real z.ai 5 hour row has shown its
+words and status 429; its `error` field, `apiErrorIsTransient` and code `[1308]` have not been seen.
 
 A Claude shape under `--provider zai`, or a z.ai code under `--provider claude`, is class unknown.
 
@@ -54,17 +55,17 @@ A Claude shape under `--provider zai`, or a z.ai code under `--provider claude`,
 Other (exit 4): the row has `apiErrorIsTransient` true, or it has a text item, its status is not 429, its error is not
 `rate_limit` and its text holds no limit marker.
 
-Unknown (exit 5): any other last error row: a 429 or `rate_limit` row that matches no shape, a `[1308]` row, a provider
-mismatch, a row with a marker whose status is not 429 or whose error is not `rate_limit`, a row that is not transient and has no text item.
+Unknown (exit 5): any other last error row: a 429 or `rate_limit` row that matches no shape, a provider mismatch, a row with a
+marker whose status is not 429 or whose error is not `rate_limit`, a row that is not transient and has no text item.
 
-The limit markers are the starts `You've hit your ` and `You've reached your `, and the words `[1310]`, `[1113]`, `[1308]` and
-`Limit Exhausted`. The plain word limit is not a marker. Exit 0 means limit and nothing else.
+The limit markers are the starts `You've hit your ` and `You've reached your `, and the words `[1310]`, `[1113]`, `[1308]`,
+`Limit Exhausted` and `Usage limit reached for 5 hour`. The plain word limit is not a marker. Exit 0 means limit and nothing else.
 
 ## Reset time
 
 `resets=` is `YYYY-MM-DDTHH:MM:SSZ` in UTC, or `unknown`.
 
-- z.ai 1310: the text time `YYYY-MM-DD HH:MM:SS` is read at +08:00, the provider zone.
+- z.ai 1310 and 1308: the text time `YYYY-MM-DD HH:MM:SS` is read at +08:00, the provider zone.
 - Claude: the words after `resets ` and before the opening bracket of the zone name are `Mon D at <clock>` or `<clock>` alone.
   `<clock>` is `Ham`, `Hpm`, `H:MMam` or `H:MMpm` (lowercase, no space; H 1 to 12, MM two digits 00 to 59). The time is local at `--utc-offset`; the zone name
   in the text is not checked. Without `--utc-offset` the Claude reset is unknown.
