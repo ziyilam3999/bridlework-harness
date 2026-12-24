@@ -1,16 +1,22 @@
-//! `harness provider out|back`: appends one row to the marks file under its exclusive lock. See docs/provider-marks.md.
-//! Exit 0 the row is written, 2 usage, 3 the marks file is refused or the write failed. No provider is called.
+//! `harness provider out|back|pick`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
+//! says which of two providers is not out. See docs/provider-marks.md. Exit 0 the row is written or the answer printed, 2 usage,
+//! 3 the marks file is refused or the write failed, 8 both providers are out. No provider is called.
 use super::{jstr, now_ms, provider_ok, write_locked};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
-use std::fs::OpenOptions;
-use std::io::ErrorKind;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]";
-/// The largest `--now-ms` taken, the bound of `session limit-check`.
+const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]";
+/// The largest `--now-ms` taken and the largest `ts_ms` read, the bound of `session limit-check`.
 const MAX_NOW_MS: u64 = 253_401_609_599_000;
 const DAY_MS: i128 = 86_400_000;
+/// The largest marks file `pick` reads, in bytes.
+const MARKS_MAX: u64 = 1_048_576;
+/// What `out` and `back` write up to the value of `ts_ms`.
+const OUT_HEAD: &str = "{\"v\":1,\"kind\":\"out\",\"ts_ms\":";
+const BACK_HEAD: &str = "{\"v\":1,\"kind\":\"back\",\"ts_ms\":";
 
 /// The `--flag value` pairs after the verb: each flag of `flags` at most once, each of `needed` present.
 fn take<'a>(rest: &'a [String], flags: &[&str], needed: &[&str]) -> Result<Vec<(&'a str, &'a str)>, String> {
@@ -72,34 +78,176 @@ fn until_ok(t: &str, now_ms: i128) -> bool {
     }
 }
 
-/// Open the marks file without following a link at its last step, take the exclusive lock, append the row through it.
-fn append(path: &Path, row: &str) -> Result<(), String> {
+/// Whether `c` is a code `out` takes: 1 to 16 of `a-z`, `0-9` and `-`, not starting with `-`.
+fn code_ok(c: &str) -> bool {
+    (1..=16).contains(&c.len()) && !c.starts_with('-') && c.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// The row `out` or `back` writes for its values; `pick` takes no other text.
+fn row_text(out: bool, ts: u64, provider: &str, until: &str, code: &str) -> String {
+    match out {
+        true => format!("{{\"v\":1,\"kind\":\"out\",\"ts_ms\":{ts},\"provider\":{},\"until\":{},\"code\":{}}}", jstr(provider), jstr(until), jstr(code)),
+        false => format!("{{\"v\":1,\"kind\":\"back\",\"ts_ms\":{ts},\"provider\":{}}}", jstr(provider)),
+    }
+}
+
+/// `--now-ms` of `v`: digits, at most MAX_NOW_MS; the system clock when the flag is absent.
+fn clock(v: &[(&str, &str)]) -> Result<u64, String> {
+    match v.iter().find(|&&(n, _)| n == "now-ms") {
+        None => Ok(now_ms()),
+        Some((_, s)) => match (s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()), s.parse::<u64>()) {
+            (false, Ok(n)) if n <= MAX_NOW_MS => Ok(n),
+            (false, _) => Err(format!("--now-ms must be at most {MAX_NOW_MS}")),
+            _ => Err("--now-ms must be digits".into()),
+        },
+    }
+}
+
+/// Open the marks file without following a link at its last step and refuse what is not a regular file; `make` lets a missing file be made.
+fn open_marks(path: &Path, make: bool) -> Result<File, String> {
     if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("the path is a link".into());
     }
-    let mut f = OpenOptions::new().read(true).append(true).create(true).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(path).map_err(|e| {
+    let f = OpenOptions::new().read(true).append(make).create(make).custom_flags(OPEN_NOFOLLOW_NONBLOCK).open(path).map_err(|e| {
         let why = if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::IsADirectory) { "not a regular file".into() } else { e.kind().to_string() };
         format!("open: {why}")
     })?;
     if !f.metadata().map_err(|e| format!("stat: {}", e.kind()))?.is_file() {
         return Err("not a regular file".into());
     }
+    Ok(f)
+}
+
+/// Take the exclusive lock, append the row through the file.
+fn append(path: &Path, row: &str) -> Result<(), String> {
+    let mut f = open_marks(path, true)?;
     f.lock().map_err(|e| format!("lock: {e}"))?;
     write_locked(&mut f, row).map_err(|e| e.replacen("the records file", "the marks file", 1))
 }
 
-/// `harness provider out|back ...`: `out` marks a provider that hit its usage limit, `back` one that is available again.
+/// The rows of the marks file, read whole under its exclusive lock; a missing file in its folder holds none.
+fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
+    // A path that ends in `/` or `/.` has the kernel follow the link before it, so a broken one looks missing: it goes on to the open.
+    if !path.to_str().is_some_and(|p| p.ends_with('/') || p.ends_with("/.")) && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) && path.parent().is_some_and(Path::is_dir) {
+        return Ok(Vec::new());
+    }
+    let f = open_marks(path, false)?;
+    f.lock().map_err(|e| format!("lock: {e}"))?;
+    let mut b = Vec::new();
+    (&f).take(MARKS_MAX + 1).read_to_end(&mut b).map_err(|e| format!("read: {}", e.kind()))?;
+    if b.len() as u64 > MARKS_MAX {
+        return Err(format!("the marks file is over {MARKS_MAX} bytes"));
+    }
+    read_rows(&b)
+}
+
+/// One row of the marks file: `until` and `code` as `out` wrote them, empty for a `back` row.
+struct Row {
+    out: bool,
+    provider: String,
+    until: String,
+    code: String,
+    /// The end in epoch milliseconds; `None` for an unknown end and for a back row.
+    end: Option<i128>,
+}
+
+/// The values of a marks row: `None` unless `l` is byte for byte what `out` or `back` writes for values they take, `ts_ms` as the clock.
+fn read_row(l: &str) -> Option<Row> {
+    let (out, r) = match (l.strip_prefix(OUT_HEAD), l.strip_prefix(BACK_HEAD)) {
+        (Some(r), _) => (true, r),
+        (_, Some(r)) => (false, r),
+        _ => return None,
+    };
+    let (ts, r) = r.split_once(',')?;
+    // A leading zero or a plus sign parses too; the comparison with `row_text` below refuses both.
+    let ts = match ts.parse::<u64>() {
+        Ok(t) if t <= MAX_NOW_MS => t,
+        _ => return None,
+    };
+    // Split on the quote mark, the text after `ts_ms` has its fixed parts, `lit`, at the even indexes; `row_text` below checks the keys.
+    let lit: &[&str] = if out { &["", ":", ",", ":", ",", ":", "}"] } else { &["", ":", "}"] };
+    let f: Vec<&str> = r.split('"').collect();
+    if f.len() != 2 * lit.len() - 1 || f.iter().step_by(2).ne(lit) {
+        return None;
+    }
+    let (p, until, code) = (f[3], f.get(7).copied().unwrap_or(""), f.get(11).copied().unwrap_or(""));
+    (provider_ok(p) && (!out || (until_ok(until, ts as i128) && code_ok(code))) && row_text(out, ts, p, until, code) == l)
+        .then(|| Row { out, provider: p.into(), until: until.into(), code: code.into(), end: utc_second(until).map(|s| s * 1000) })
+}
+
+/// The rows of the file; a line that is not a marks row, or a last line with no line end, is refused.
+fn read_rows(b: &[u8]) -> Result<Vec<Row>, String> {
+    let mut lines: Vec<&[u8]> = b.split(|c| *c == b'\n').collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    } else if !lines.is_empty() {
+        return Err("the marks file ends in a torn line".into());
+    }
+    lines.iter().enumerate().map(|(i, l)| std::str::from_utf8(l).ok().and_then(read_row).ok_or_else(|| format!("line {} is not a marks row", i + 1))).collect()
+}
+
+/// The row that keeps `provider` out at `now_ms`, `None` when it is in. Only its rows after its last back row count; an unknown end
+/// lasts until a back row. Of the ends not reached, the one that ends last is named, unknown after each known one, on a tie the later row.
+fn out_mark<'a>(rows: &'a [Row], provider: &str, now_ms: i128) -> Option<&'a Row> {
+    let mine: Vec<&Row> = rows.iter().filter(|r| r.provider == provider).collect();
+    mine.iter().copied().skip(mine.iter().rposition(|r| !r.out).map_or(0, |i| i + 1))
+        .filter(|r| !r.end.is_some_and(|e| e <= now_ms)).max_by_key(|r| (r.end.is_none(), r.end.unwrap_or(0)))
+}
+
+/// `harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]`: says which of two providers is not out.
+fn pick_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
+    let parsed = take(rest, &["marks", "prefer", "other", "now-ms"], &["marks", "prefer", "other"]).and_then(|v| -> Result<_, String> {
+        let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
+        if !Path::new(get("marks")).is_absolute() {
+            return Err("--marks must be an absolute path".into());
+        }
+        for k in ["prefer", "other"] {
+            if !provider_ok(get(k)) {
+                return Err(format!("--{k} must be 1 to 16 bytes: a lowercase ASCII letter, then lowercase ASCII letters or digits"));
+            }
+        }
+        if get("prefer") == get("other") {
+            return Err("--prefer and --other must name two providers".into());
+        }
+        Ok((get("marks"), get("prefer"), get("other"), clock(&v)?))
+    });
+    let (marks, prefer, other, now) = match parsed {
+        Ok(x) => x,
+        Err(m) => return usage_err(&m),
+    };
+    let rows = match read_marks(Path::new(marks)) {
+        Ok(r) => r,
+        Err(why) => {
+            eprintln!("harness: provider pick refused: marks file: {why}");
+            return 3;
+        }
+    };
+    let said = |r: &Row| format!("{} until={} code={}", r.provider, r.until, r.code);
+    match (out_mark(&rows, prefer, now as i128), out_mark(&rows, other, now as i128)) {
+        (None, _) => println!("provider={prefer} basis=preferred"),
+        (Some(p), None) => println!("provider={other} basis=fallback out={}", said(p)),
+        (Some(p), Some(o)) => {
+            eprintln!("harness: provider pick: both are out: {}, {}", said(p), said(o));
+            return 8;
+        }
+    }
+    0
+}
+
+/// `harness provider out|back|pick ...`: `out` marks a provider that hit its usage limit, `back` one that is available again, `pick` says
+/// which of two is not out.
 pub fn provider_cmd(a: &[String]) -> i32 {
     let usage_err = |m: &str| {
         eprintln!("harness: error: {m}");
         eprintln!("{USAGE}");
         2
     };
-    let Some((verb, rest)) = a.split_first() else { return usage_err("the verb out or back is required") };
+    let Some((verb, rest)) = a.split_first() else { return usage_err("the verb out, back or pick is required") };
     let (out, flags, needed): (bool, &[&str], &[&str]) = match verb.as_str() {
         "out" => (true, &["marks", "provider", "until", "code", "now-ms"], &["marks", "provider", "until", "code"]),
         "back" => (false, &["marks", "provider", "now-ms"], &["marks", "provider"]),
-        _ => return usage_err(&format!("the verb is out or back, not {verb:?}")),
+        "pick" => return pick_cmd(rest, &usage_err),
+        _ => return usage_err(&format!("the verb is out, back or pick, not {verb:?}")),
     };
     let parsed = take(rest, flags, needed).and_then(|v| -> Result<_, String> {
         let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
@@ -110,17 +258,10 @@ pub fn provider_cmd(a: &[String]) -> i32 {
             return Err("--provider must be 1 to 16 bytes: a lowercase ASCII letter, then lowercase ASCII letters or digits".into());
         }
         let code = get("code");
-        if out && (!(1..=16).contains(&code.len()) || code.starts_with('-') || !code.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')) {
+        if out && !code_ok(code) {
             return Err("--code must be 1 to 16 of a-z, 0-9 and -, not starting with -".into());
         }
-        let now = match v.iter().find(|&&(n, _)| n == "now-ms") {
-            None => now_ms(),
-            Some((_, s)) => match (s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()), s.parse::<u64>()) {
-                (false, Ok(n)) if n <= MAX_NOW_MS => n,
-                (false, _) => return Err(format!("--now-ms must be at most {MAX_NOW_MS}")),
-                _ => return Err("--now-ms must be digits".into()),
-            },
-        };
+        let now = clock(&v)?;
         if out && !until_ok(get("until"), now as i128) {
             return Err("--until must be unknown or a real UTC second as YYYY-MM-DDTHH:MM:SSZ, after now and at most 8 days after now".into());
         }
@@ -130,10 +271,7 @@ pub fn provider_cmd(a: &[String]) -> i32 {
         Ok(x) => x,
         Err(m) => return usage_err(&m),
     };
-    let row = match mark {
-        Some((until, code)) => format!("{{\"v\":1,\"kind\":\"out\",\"ts_ms\":{now},\"provider\":{},\"until\":{},\"code\":{}}}", jstr(provider), jstr(until), jstr(code)),
-        None => format!("{{\"v\":1,\"kind\":\"back\",\"ts_ms\":{now},\"provider\":{}}}", jstr(provider)),
-    };
+    let row = row_text(out, now, provider, mark.map_or("", |(t, _)| t), mark.map_or("", |(_, c)| c));
     if let Err(why) = append(Path::new(marks), &row) {
         eprintln!("harness: provider {verb} refused: marks file: {why}");
         return 3;
