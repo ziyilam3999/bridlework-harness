@@ -1,5 +1,5 @@
 //! `harness provider out|back`: appends one row to the marks file under its exclusive lock. See docs/provider-marks.md.
-//! Exit 0 the row is written, 2 usage, 3 the marks file is refused; nothing is written on 2 and 3. No provider is called.
+//! Exit 0 the row is written, 2 usage, 3 the marks file is refused or the write failed. No provider is called.
 use super::{jstr, now_ms, provider_ok, write_locked};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use std::fs::OpenOptions;
@@ -41,7 +41,7 @@ fn days_from_civil(y: i128, m: i128, d: i128) -> i128 {
     era * 146_097 + doe - 719_468
 }
 
-/// A real UTC second written `YYYY-MM-DDTHH:MM:SSZ`; any other text is `None`.
+/// Epoch seconds of a real UTC second written `YYYY-MM-DDTHH:MM:SSZ`; any other text is `None`.
 fn utc_second(t: &str) -> Option<i128> {
     let b = t.as_bytes();
     let shape = b"dddd-dd-ddTdd:dd:ddZ";
@@ -61,7 +61,7 @@ fn utc_second(t: &str) -> Option<i128> {
     (d >= 1 && d <= days && h <= 23 && mi <= 59 && s <= 59).then(|| days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s)
 }
 
-/// The `--until` text when it is `unknown`, or a UTC second after `now_ms` and at most 8 days after it.
+/// Whether `t` is `unknown`, or a UTC second after `now_ms` and at most 8 days after it.
 fn until_ok(t: &str, now_ms: i128) -> bool {
     if t == "unknown" {
         return true;
@@ -72,7 +72,7 @@ fn until_ok(t: &str, now_ms: i128) -> bool {
     }
 }
 
-/// Open the marks file without following a link, take the exclusive lock, append the row through it.
+/// Open the marks file without following a link at its last step, take the exclusive lock, append the row through it.
 fn append(path: &Path, row: &str) -> Result<(), String> {
     if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("the path is a link".into());
@@ -85,10 +85,10 @@ fn append(path: &Path, row: &str) -> Result<(), String> {
         return Err("not a regular file".into());
     }
     f.lock().map_err(|e| format!("lock: {e}"))?;
-    write_locked(&mut f, row)
+    write_locked(&mut f, row).map_err(|e| e.replacen("the records file", "the marks file", 1))
 }
 
-/// `harness provider out|back ...`: one row per call, `out` when a provider hits its usage limit, `back` when it returns.
+/// `harness provider out|back ...`: `out` marks a provider that hit its usage limit, `back` one that is available again.
 pub fn provider_cmd(a: &[String]) -> i32 {
     let usage_err = |m: &str| {
         eprintln!("harness: error: {m}");

@@ -98,7 +98,7 @@ fn until_is_taken_one_second_after_now_and_exactly_8_days_after_now() {
     let m = d.at("marks.jsonl");
     let tail = "2026-11-17T12:00:00Z|--code|1308|--now-ms|1794873600000";
     let at = |u: &str, now: &str| run(&OUT_ARGS.replace(tail, &format!("{u}|--code|1308|--now-ms|{now}")), &m);
-    // The other clocks: 2024-02-29T00:00:00Z, 2026-12-31T00:00:00Z, then the largest one.
+    // The other clocks: 2024-02-29T00:00:00Z, 2026-12-30T00:00:00Z, then the largest one.
     for (u, now) in [("2026-11-17T00:00:01Z", NOW), ("2026-11-25T00:00:00Z", NOW), ("2024-02-29T00:00:01Z", "1709164800000"), ("2027-01-01T00:00:00Z", "1798588800000"), ("9999-12-31T23:59:59Z", "253401609599000")] {
         ok(&at(u, now), &format!("provider=aa mark=out until={u} code=1308"));
         let row = format!("{{\"v\":1,\"kind\":\"out\",\"ts_ms\":{now},\"provider\":\"aa\",\"until\":\"{u}\",\"code\":\"1308\"}}\n");
@@ -164,7 +164,7 @@ fn usage_refusals_exit_2_and_write_nothing() {
             cases.push(base.replace(NOW, n));
         }
     }
-    // An until that is not the form.
+    // An until that is not the form, or is no real UTC second.
     for u in [
         "2026-11-17T24:00:00Z", "2026-11-17T12:60:00Z", "2026-11-17T12:00:60Z", "2026-11-31T12:00:00Z", "2026-11-17T+1:00:00Z", "2026-11-17T12:00:00Z ", "2026-11-17T12:00:00+00:00",
         "2026-11-17T12:00:00Ｚ", "2026-11-17t12:00:00Z", "2026-11-17 12:00:00Z", "2026-02-29T00:00:01Z", "2026-13-01T00:00:01Z", "2026-11-00T00:00:01Z", "UNKNOWN", "unknown ", "",
@@ -197,6 +197,7 @@ fn marks_file_refusals_exit_3_and_write_nothing() {
         }
     }
     assert_eq!(d.names(), before);
+    assert_eq!(String::from_utf8_lossy(&run(BACK_ARGS, &d.at("torn")).stderr), "harness: provider back refused: marks file: the marks file ends in a torn line\n");
     assert_eq!((fs::read_to_string(d.0.join("torn")).unwrap(), fs::read_to_string(d.0.join("target")).unwrap()), ("{\"v\":1}".to_string(), String::new()));
 }
 

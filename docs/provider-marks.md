@@ -1,6 +1,6 @@
 # provider marks
 
-`harness provider out` and `harness provider back` each append one row to a marks file, so a later reader can tell that a provider reached its usage limit and when it came back. The verbs call no provider, and no provider name stands in the code; a later ticket adds the verb that reads the file.
+`harness provider out` and `harness provider back` each append one row to a marks file: `out` for a provider that reached its usage limit, `back` for one that is available again. The verbs call no provider.
 
 ## Synopsis
 
@@ -19,7 +19,7 @@ harness provider back --marks <abs file> --provider <name> [--now-ms <n>]
 
 ## Rows
 
-Each call appends one line under the exclusive lock of the file, and earlier rows are not judged. With `--now-ms 1794873600000`:
+A call that exits 0 appends one line under the exclusive lock of the file, and earlier rows are not judged. With `--now-ms 1794873600000`:
 
 ```
 {"v":1,"kind":"out","ts_ms":1794873600000,"provider":"aa","until":"2026-11-17T12:00:00Z","code":"1308"}
@@ -34,6 +34,6 @@ Exit 0 prints `provider=<name> mark=out until=<t> code=<c>` or `provider=<name> 
 |---|---|---|---|
 | 0 | the row is written | the line | empty |
 | 2 | usage: another verb, a missing, repeated or unknown flag, a relative `--marks`, a bad `--provider`, `--code`, `--until` or `--now-ms` | empty | `harness: error: <what is wrong>`, then the two usage lines |
-| 3 | the marks file is refused: a link (a broken one too), a folder or another file that is not regular, a file that cannot be opened, a missing folder, a last line with no line end | empty | `harness: provider <verb> refused: marks file: <cause>` |
+| 3 | the marks file is refused: a link at the last step of the path (a broken one too), a folder or another file that is not regular, a file that cannot be opened, a missing folder, a last line with no line end | empty | `harness: provider <verb> refused: marks file: <cause>` |
 
-Nothing is written on exit 2 and 3.
+Exit 2 writes nothing. Exit 3 stops before the row's write, or comes from that write or its sync.
