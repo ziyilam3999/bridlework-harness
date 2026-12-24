@@ -195,7 +195,13 @@ fn zai_5_hour_words_need_status_429_and_rate_limit() {
     unknown(err(Some(403), Some("authentication_failed"), None, Some("[1308][Usage limit reached]")), "403", "[1308][Usage limit reached]\n");
     words_shown(err(Some(403), Some("authentication_failed"), None, Some(&t)), "403");
     words_shown(err(None, None, None, Some(&t)), "-");
-    for text in ["Usage limit reached for 1 minute", "Usage limit reached", "Reset in 5 hour", "error 1308"] {
+    let wrapped = format!("API Error: Request rejected (429) · {t}");
+    unknown(err(Some(403), Some("authentication_failed"), None, Some(&wrapped)), "403", "API Error: Request rejected (429) · Usage limit reached for 5 hour");
+    for text in ["Usage limit reached", "Reset in 5 hour"] {
+        let row = err(Some(403), Some("authentication_failed"), None, Some(text));
+        expect(&go(&[row], "zai"), 4, &format!("class=other provider=- scope=- code=403 resets=unknown text={text}\n"));
+    }
+    for text in ["Usage limit reached for 1 minute", "Usage limit reached", "Reset in 5 hour", "error 1308", "error [1309]"] {
         unknown(rl(text), "429", &format!("{text}\n"));
     }
     expect(&go(&[rl(&t)], "claude"), 5, "class=unknown provider=- scope=- code=429 resets=unknown text=Usage limit reached for 5 hour");
