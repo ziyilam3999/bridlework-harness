@@ -140,12 +140,13 @@ fn pick_says_which_of_two_providers_is_not_out() {
         let marks = format!("{}{}", out_row("aa", first, "one"), out_row("aa", second, "two"));
         ok(&pick(PICK_ARGS, &marks, ELEVEN_AM), &format!("{fallback}{named}"));
     }
-    // Rows of a third provider around the rows of aa; a back row of another provider ends its own provider only.
+    // Rows of another provider change nothing, a third one with a name of 16 bytes and a code with `z`, and the other provider out leaves the
+    // preferred one in; a back row with the largest `ts_ms` is read and ends the rows of its provider before it.
     let (b, fallback) = (out_row("bb", "unknown", "7"), format!("{fallback}{noon} code=1308"));
-    for rows in [format!("{}{a}{}", out_row("cc", "unknown", "8"), out_row("cc", noon, "9")), format!("{a}{}", back_row("cc")), format!("{b}{}{a}", back_row("bb"))] {
+    for rows in [format!("{}{a}{}", out_row("cc", "unknown", "8"), out_row("cc", noon, "9")), format!("{a}{}", back_row("cc")), format!("{b}{}{a}", back_row("bb")), format!("{}{a}{}", out_row("abcdefghijklmnop", "unknown", "z"), out_row("abcdefghijklmnop", noon, "0123456789-abcz")), format!("{a}{}", back_row("abcdefghijklmnop")), format!("{}{a}", back_row("aa").replace(NOW, "253401609599000"))] {
         ok(&pick(PICK_ARGS, rows, NOW), &fallback);
     }
-    for rows in [format!("{b}{}", back_row("bb")), format!("{a}{}", back_row("aa"))] {
+    for rows in [format!("{b}{}", back_row("bb")), format!("{a}{}", back_row("aa")), b.clone(), format!("{a}{}", back_row("aa").replace(NOW, "253401609599000"))] {
         ok(&pick(PICK_ARGS, rows, NOW), preferred);
     }
     let (p, q) = ("aa until=2026-11-17T12:00:00Z code=1308", "bb until=unknown code=7");
@@ -163,12 +164,9 @@ fn pick_usage_refusals_exit_2_and_make_no_file() {
     cases.extend(["--marks|{m}|", "--prefer|aa|", "--other|bb|"].map(|f| PICK_ARGS.replace(f, "")));
     cases.extend(["--marks|{m}|", "--prefer|aa|", "--other|bb|", "--now-ms|1794873600000|", "--bogus|x", "stray", "--prefer", "--until|unknown", "--code|x", "--provider|aa"].map(|f| format!("{PICK_ARGS}|{f}")));
     // A relative marks file, the same name twice, a bad name, a clock that is refused.
-    cases.push(PICK_ARGS.replace("--marks|{m}|", "--marks|marks.jsonl|"));
-    cases.push(PICK_ARGS.replace("--other|bb|", "--other|aa|"));
+    cases.extend([PICK_ARGS.replace("--marks|{m}|", "--marks|marks.jsonl|"), PICK_ARGS.replace("--other|bb|", "--other|aa|")]);
     for (a, b) in [("--prefer", "aa"), ("--other", "bb")] {
-        for p in ["", "Aa", "a_b", "1a", "aa bb", "aé", "abcdefghijklmnopq"] {
-            cases.push(PICK_ARGS.replace(&format!("{a}|{b}|"), &format!("{a}|{p}|")));
-        }
+        cases.extend(["", "Aa", "a_b", "1a", "aa bb", "aé", "abcdefghijklmnopq"].map(|p| PICK_ARGS.replace(&format!("{a}|{b}|"), &format!("{a}|{p}|"))));
     }
     cases.extend(["", "-1", "+5", " 5", "1.5", "12x", "253401609599001", "99999999999999999999999"].map(|n| PICK_ARGS.replace(NOW, n)));
     for c in &cases {
@@ -203,19 +201,24 @@ fn pick_refuses_a_marks_file_it_cannot_read_and_reads_one_of_exactly_1048576_byt
     std::os::unix::fs::symlink("nowhere", j("broken")).unwrap();
     fs::write(j("closed"), "").unwrap();
     fs::set_permissions(j("closed"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(j("readonly"), OUT.as_bytes()).unwrap();
+    fs::set_permissions(j("readonly"), fs::Permissions::from_mode(0o444)).unwrap();
     assert!(Command::new("/usr/bin/mkfifo").arg(j("fifo")).status().unwrap().success());
     fs::write(j("torn"), format!("{}{{\"v\":1}}", back_row("aa"))).unwrap();
-    let before = d.names();
-    for name in ["link", "broken", "folder", "fifo", "closed", "none/marks.jsonl"] {
-        refused(&run(PICK_ARGS, &d.at(name)), "pick");
+    fs::create_dir(j("locked")).unwrap();
+    fs::write(j("locked/marks.jsonl"), "").unwrap();
+    fs::set_permissions(j("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+    // Whole output of each: exit 3, no stdout and the one stderr line with its cause; `locked` is a folder of mode 000.
+    for (name, why) in [("link", "the path is a link"), ("broken", "the path is a link"), ("broken/", "open: entity not found"), ("broken//", "open: entity not found"), ("folder", "not a regular file"), ("folder/", "not a regular file"), ("/dev/null", "not a regular file"), ("fifo", "not a regular file"), ("closed", "open: permission denied"), ("locked/marks.jsonl", "open: permission denied"), ("none/marks.jsonl", "open: entity not found"), ("torn", "the marks file ends in a torn line")] {
+        assert_eq!(whole(&run(PICK_ARGS, &d.at(name))), (Some(3), String::new(), format!("harness: provider pick refused: marks file: {why}\n")), "{name}");
     }
-    assert_eq!(d.names(), before);
-    assert_eq!(whole(&run(PICK_ARGS, &d.at("torn"))), (Some(3), String::new(), "harness: provider pick refused: marks file: the marks file ends in a torn line\n".into()));
-    // Exactly 1048576 bytes are read; one byte more is refused.
-    let big = d.at("big");
+    fs::set_permissions(j("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(d.names(), ["broken", "closed", "fifo", "folder", "link", "locked", "readonly", "target", "torn"]);
+    // A file of mode 0444 is read; exactly 1048576 bytes are read and one byte more is refused.
+    ok(&run(PICK_ARGS, &d.at("readonly")), "provider=bb basis=fallback out=aa until=2026-11-17T12:00:00Z code=1308");
     for (len, want) in [(1_048_576, (Some(0), "provider=aa basis=preferred\n".to_string(), String::new())), (1_048_577, (Some(3), String::new(), "harness: provider pick refused: marks file: the marks file is over 1048576 bytes\n".to_string()))] {
-        fs::write(&big, rows_of_len(len)).unwrap();
-        assert_eq!(whole(&run(PICK_ARGS, &big)), want);
+        fs::write(d.at("big"), rows_of_len(len)).unwrap();
+        assert_eq!(whole(&run(PICK_ARGS, &d.at("big"))), want);
     }
 }
 
@@ -233,18 +236,12 @@ fn a_line_that_is_not_what_out_or_back_writes_is_refused_with_its_number() {
         ("2026-11-17T12:00:00Z", "unknown "), ("2026-11-17T12:00:00Z", "2026-11-17T00:00:00Z"),
         ("2026-11-17T12:00:00Z", "2026-11-16T23:59:59Z"), ("2026-11-17T12:00:00Z", "2026-11-25T00:00:01Z"),
         ("\"ts_ms\":1794873600000", "\"ts_ms\":01794873600000"), ("\"ts_ms\":1794873600000", "\"ts_ms\":+1794873600000"),
-    ]
-    .iter()
-    .map(|(f, t)| a.replace(f, t))
-    .collect();
+    ].iter().map(|(f, t)| a.replace(f, t)).collect();
     // A blank, null, a CR at the end, a byte order mark, UTF-16, the byte `v` made not UTF-8 or a NUL; a back row with the fields of out or a bad `ts_ms`.
     let mut bad: Vec<Vec<u8>> = vec![b" ".to_vec(), b"null".to_vec(), format!("{a}\r").into_bytes(), ["\u{feff}".as_bytes(), a.as_bytes()].concat()];
     bad.push(a.encode_utf16().flat_map(|u| u.to_le_bytes()).collect());
     bad.extend([0xff, 0].map(|c| [&b"{\""[..], &[c], &a.as_bytes()[3..]].concat()));
-    bad.push(back_as_out.into_bytes());
-    bad.push(b.replace("\"ts_ms\":1794873600000", "\"ts_ms\":\"1794873600000\"").into_bytes());
-    bad.push(b.replace("\"ts_ms\":1794873600000", "\"ts_ms\":253401609599001").into_bytes());
-    bad.extend(lines.into_iter().map(String::into_bytes));
+    bad.extend(lines.into_iter().chain([back_as_out, b.replace("\"ts_ms\":1794873600000", "\"ts_ms\":\"1794873600000\""), b.replace("\"ts_ms\":1794873600000", "\"ts_ms\":253401609599001")]).map(String::into_bytes));
     let refused = "harness: provider pick refused: marks file: ";
     for l in bad {
         let (l, a, b, n) = (l.as_slice(), a.as_bytes(), b.as_bytes(), b"\n");
@@ -261,19 +258,21 @@ fn a_line_that_is_not_what_out_or_back_writes_is_refused_with_its_number() {
 #[test]
 fn pick_waits_for_the_lock_and_reads_the_row_written_before_it_is_let_go() {
     let d = Scratch::new();
-    let m = d.at("marks.jsonl");
-    let mut held = File::options().write(true).create_new(true).open(&m).unwrap();
-    held.lock().unwrap();
-    let mut p = Command::new(BIN).args(["provider", "pick", "--marks", &m, "--prefer", "aa", "--other", "bb", "--now-ms", NOW]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // For 500 ms pick does not end.
-    for _ in 0..25 {
-        assert!(p.try_wait().unwrap().is_none(), "pick ended while the lock was held");
-        std::thread::sleep(Duration::from_millis(20));
+    // The exclusive lock of a writer, then a shared lock: the file is read under the exclusive lock, so for 500 ms pick does not end in either case.
+    for shared in [false, true] {
+        let m = d.at(if shared { "shared" } else { "exclusive" });
+        let mut held = File::options().write(true).create_new(true).open(&m).unwrap();
+        (if shared { held.lock_shared() } else { held.lock() }).unwrap();
+        let mut p = Command::new(BIN).args(["provider", "pick", "--marks", &m, "--prefer", "aa", "--other", "bb", "--now-ms", NOW]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        for _ in 0..25 {
+            assert!(p.try_wait().unwrap().is_none(), "pick ended while the lock was held");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        held.write_all(OUT.as_bytes()).unwrap();
+        held.unlock().unwrap();
+        ok(&p.wait_with_output().unwrap(), "provider=bb basis=fallback out=aa until=2026-11-17T12:00:00Z code=1308");
+        assert_eq!(fs::read_to_string(&m).unwrap(), OUT);
     }
-    held.write_all(OUT.as_bytes()).unwrap();
-    held.unlock().unwrap();
-    ok(&p.wait_with_output().unwrap(), "provider=bb basis=fallback out=aa until=2026-11-17T12:00:00Z code=1308");
-    assert_eq!(fs::read_to_string(&m).unwrap(), OUT);
 }
 
 #[test]
