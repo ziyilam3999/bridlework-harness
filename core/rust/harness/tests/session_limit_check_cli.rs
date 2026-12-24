@@ -193,6 +193,7 @@ fn zai_5_hour_words_need_status_429_and_rate_limit() {
     words_shown(err(Some(429), Some("server_error"), None, Some(&t)), "429");
     words_shown(err(Some(429), None, None, Some(&t)), "429");
     unknown(err(Some(403), Some("authentication_failed"), None, Some("[1308][Usage limit reached]")), "403", "[1308][Usage limit reached]\n");
+    words_shown(err(Some(403), Some("authentication_failed"), None, Some(&t)), "403");
     words_shown(err(None, None, None, Some(&t)), "-");
     for text in ["Usage limit reached for 1 minute", "Usage limit reached", "Reset in 5 hour", "error 1308"] {
         unknown(rl(text), "429", &format!("{text}\n"));
