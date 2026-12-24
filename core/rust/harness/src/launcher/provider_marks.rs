@@ -127,8 +127,8 @@ fn append(path: &Path, row: &str) -> Result<(), String> {
 
 /// The rows of the marks file, read whole under its exclusive lock; a missing file in its folder holds none.
 fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
-    // A path that ends in a slash has the kernel follow the link before it, so a broken one looks missing: it goes on to the open.
-    if !path.to_str().is_some_and(|p| p.ends_with('/')) && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) && path.parent().is_some_and(Path::is_dir) {
+    // A path that ends in `/` or `/.` has the kernel follow the link before it, so a broken one looks missing: it goes on to the open.
+    if !path.to_str().is_some_and(|p| p.ends_with('/') || p.ends_with("/.")) && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound) && path.parent().is_some_and(Path::is_dir) {
         return Ok(Vec::new());
     }
     let f = open_marks(path, false)?;

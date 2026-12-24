@@ -22,7 +22,7 @@ harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-m
 
 ## Rows
 
-A call of `out` or `back` that exits 0 appends one line under the exclusive lock of the file, and earlier rows are not judged by them. With `--now-ms 1794873600000`:
+A call of `out` or `back` that exits 0 appends one line under the exclusive lock of the file, and does not judge earlier rows. With `--now-ms 1794873600000`:
 
 ```
 {"v":1,"kind":"out","ts_ms":1794873600000,"provider":"aa","until":"2026-11-17T12:00:00Z","code":"1308"}

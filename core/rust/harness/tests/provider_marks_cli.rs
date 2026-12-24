@@ -209,7 +209,7 @@ fn pick_refuses_a_marks_file_it_cannot_read_and_reads_one_of_exactly_1048576_byt
     fs::write(j("locked/marks.jsonl"), "").unwrap();
     fs::set_permissions(j("locked"), fs::Permissions::from_mode(0o000)).unwrap();
     // Whole output of each: exit 3, no stdout and the one stderr line with its cause; `locked` is a folder of mode 000.
-    for (name, why) in [("link", "the path is a link"), ("broken", "the path is a link"), ("broken/", "open: entity not found"), ("broken//", "open: entity not found"), ("folder", "not a regular file"), ("folder/", "not a regular file"), ("/dev/null", "not a regular file"), ("fifo", "not a regular file"), ("closed", "open: permission denied"), ("locked/marks.jsonl", "open: permission denied"), ("none/marks.jsonl", "open: entity not found"), ("torn", "the marks file ends in a torn line")] {
+    for (name, why) in [("link", "the path is a link"), ("broken", "the path is a link"), ("broken/", "open: entity not found"), ("broken//", "open: entity not found"), ("broken/.", "open: entity not found"), ("folder", "not a regular file"), ("folder/", "not a regular file"), ("/dev/null", "not a regular file"), ("fifo", "not a regular file"), ("closed", "open: permission denied"), ("locked/marks.jsonl", "open: permission denied"), ("none/marks.jsonl", "open: entity not found"), ("torn", "the marks file ends in a torn line")] {
         assert_eq!(whole(&run(PICK_ARGS, &d.at(name))), (Some(3), String::new(), format!("harness: provider pick refused: marks file: {why}\n")), "{name}");
     }
     fs::set_permissions(j("locked"), fs::Permissions::from_mode(0o755)).unwrap();
