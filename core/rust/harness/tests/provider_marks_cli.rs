@@ -98,16 +98,17 @@ fn until_is_taken_one_second_after_now_and_exactly_8_days_after_now() {
     let m = d.at("marks.jsonl");
     let tail = "2026-11-17T12:00:00Z|--code|1308|--now-ms|1794873600000";
     let at = |u: &str, now: &str| run(&OUT_ARGS.replace(tail, &format!("{u}|--code|1308|--now-ms|{now}")), &m);
-    // The other clocks: 2024-02-29T00:00:00Z, 2026-12-30T00:00:00Z, then the largest one.
-    for (u, now) in [("2026-11-17T00:00:01Z", NOW), ("2026-11-25T00:00:00Z", NOW), ("2024-02-29T00:00:01Z", "1709164800000"), ("2027-01-01T00:00:00Z", "1798588800000"), ("9999-12-31T23:59:59Z", "253401609599000")] {
+    // The other clocks: a leap day of 2000 and of 2024, the year turn, then the largest one.
+    for (u, now) in [("2026-11-17T00:00:01Z", NOW), ("2026-11-25T00:00:00Z", NOW), ("2000-02-29T00:00:00Z", "951696000000"), ("2024-02-29T00:00:01Z", "1709164800000"), ("2027-01-01T00:00:00Z", "1798588800000"), ("9999-12-31T23:59:59Z", "253401609599000")] {
         ok(&at(u, now), &format!("provider=aa mark=out until={u} code=1308"));
         let row = format!("{{\"v\":1,\"kind\":\"out\",\"ts_ms\":{now},\"provider\":\"aa\",\"until\":\"{u}\",\"code\":\"1308\"}}\n");
         assert!(fs::read_to_string(&m).unwrap().ends_with(&row), "{u}");
     }
     ok(&run(&BACK_ARGS.replace(NOW, "253401609599000"), &m), "provider=aa mark=back");
     assert_eq!(fs::read_to_string(&m).unwrap().lines().last(), Some("{\"v\":1,\"kind\":\"back\",\"ts_ms\":253401609599000,\"provider\":\"aa\"}"));
+    ok(&run(&OUT_ARGS.replace("|1308|", "|7|"), &m), "provider=aa mark=out until=2026-11-17T12:00:00Z code=7");
     fs::remove_file(&m).unwrap();
-    for (u, now) in [("2026-11-17T00:00:00Z", NOW), ("2026-11-25T00:00:01Z", NOW), ("2026-11-16T23:59:59Z", NOW), ("2026-02-29T00:00:01Z", NOW)] {
+    for (u, now) in [("2026-11-17T00:00:00Z", NOW), ("2026-11-25T00:00:01Z", NOW), ("2026-11-16T23:59:59Z", NOW), ("2026-02-29T00:00:01Z", NOW), ("2026-11-31T00:00:00Z", "1795824000000"), ("2026-11-00T00:00:00Z", "1793145600000"), ("2026-13-01T00:00:01Z", "1798416000000"), ("2026-02-29T00:00:00Z", "1772150400000"), ("2100-02-29T00:00:00Z", "4107369600000")] {
         usage(&at(u, now));
         assert!(!std::path::Path::new(&m).exists(), "{u}");
     }
@@ -131,8 +132,7 @@ fn without_now_ms_the_row_holds_the_time_of_the_call() {
 fn usage_refusals_exit_2_and_write_nothing() {
     let d = Scratch::new();
     let m = d.at("marks.jsonl");
-    // Another verb, then a missing flag.
-    let mut cases: Vec<String> = vec!["sideways".into(), "out".into(), "back".into()];
+    let mut cases: Vec<String> = vec!["sideways|--marks|{m}|--provider|aa|--now-ms|1794873600000".into(), "out".into(), "back".into(), BACK_ARGS.replace("--provider|aa", "provider|aa")];
     for (base, flags) in [
         (OUT_ARGS, &["--marks|{m}|", "--provider|aa|", "--until|2026-11-17T12:00:00Z|", "--code|1308|"][..]),
         (BACK_ARGS, &["--marks|{m}|", "--provider|aa|"][..]),
@@ -156,10 +156,10 @@ fn usage_refusals_exit_2_and_write_nothing() {
             cases.push(base.replace("--provider|aa|", &format!("--provider|{p}|")));
         }
     }
-    for c in ["", "-x", "_x", "a.b", "a_b", "x y", "é", "abcdefghijklmnopq"] {
+    for c in ["", "-x", "_x", "A", "a.b", "a_b", "x y", "é", "abcdefghijklmnopq"] {
         cases.push(OUT_ARGS.replace("--code|1308|", &format!("--code|{c}|")));
     }
-    for n in ["", "-1", "+5", " 5", "1.5", "12x", "253401609600000", "99999999999999999999999"] {
+    for n in ["", "-1", "+5", " 5", "1.5", "12x", "253401609599001", "253401609600000", "99999999999999999999999"] {
         for base in [OUT_ARGS, BACK_ARGS] {
             cases.push(base.replace(NOW, n));
         }
@@ -207,7 +207,7 @@ fn eight_writers_wait_for_the_lock_and_then_leave_eight_whole_rows() {
     let m = d.at("marks.jsonl");
     fs::write(&m, "").unwrap();
     let held = File::open(&m).unwrap();
-    held.lock().unwrap();
+    held.lock_shared().unwrap();
     let mut writers: Vec<Child> = (0..8).map(|i| Command::new(BIN).args(["provider", "back", "--marks", &m, "--provider", &format!("w{i}"), "--now-ms", NOW]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap()).collect();
     // For 60 rounds of 20 ms no writer ends and nothing is written.
     for _ in 0..60 {
