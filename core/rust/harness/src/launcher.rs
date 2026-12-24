@@ -20,6 +20,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+pub mod provider_marks;
 
 /// Largest brief, in bytes. Linux allows one argv element of at most 131072 bytes including its NUL,
 /// so this leaves a wide margin; checked before any write.
