@@ -158,8 +158,9 @@ fn read_row(l: &str) -> Option<Row> {
         _ => return None,
     };
     let (ts, r) = r.split_once(',')?;
+    // A leading zero in the digits parses to the same value; the text of the row built from the values refuses it below.
     let ts = match ts.parse::<u64>() {
-        Ok(t) if t <= MAX_NOW_MS && t.to_string() == ts => t,
+        Ok(t) if t <= MAX_NOW_MS => t,
         _ => return None,
     };
     // After `ts_ms` the text split on the quote mark holds a fixed part at each even index, so every 2 steps is compared with `lit`.
@@ -170,7 +171,7 @@ fn read_row(l: &str) -> Option<Row> {
     }
     let (p, until, code) = (f[3], f.get(7).copied().unwrap_or(""), f.get(11).copied().unwrap_or(""));
     (provider_ok(p) && (!out || (until_ok(until, ts as i128) && code_ok(code))) && row_text(out, ts, p, until, code) == l)
-        .then(|| Row { out, provider: p.into(), until: until.into(), code: code.into(), end: utc_second(until).filter(|_| until != "unknown").map(|s| s * 1000) })
+        .then(|| Row { out, provider: p.into(), until: until.into(), code: code.into(), end: utc_second(until).map(|s| s * 1000) })
 }
 
 /// The rows of the file; a line that is not a marks row, or a last line with no line end, is refused.
