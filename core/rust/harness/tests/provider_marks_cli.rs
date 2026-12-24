@@ -128,6 +128,7 @@ fn pick_says_which_of_two_providers_is_not_out() {
         (a.clone(), NOON, preferred.into()),
         (u.clone(), DAY_90, format!("{fallback}unknown code=u")),
         (format!("{u}{back}"), DAY_90, preferred.into()),
+        (format!("{u}{back}{u}{back}"), DAY_90, preferred.into()),
         (format!("{u}{s}"), ONE_PM, format!("{fallback}unknown code=u")),
         (format!("{s}{u}"), ONE_PM, format!("{fallback}unknown code=u")),
         (format!("{u}{s}{back}{s}"), ONE_PM, preferred.into()),
