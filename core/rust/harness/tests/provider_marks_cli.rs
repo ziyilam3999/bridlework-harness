@@ -98,7 +98,7 @@ fn until_is_taken_one_second_after_now_and_exactly_8_days_after_now() {
     let m = d.at("marks.jsonl");
     let tail = "2026-11-17T12:00:00Z|--code|1308|--now-ms|1794873600000";
     let at = |u: &str, now: &str| run(&OUT_ARGS.replace(tail, &format!("{u}|--code|1308|--now-ms|{now}")), &m);
-    // The other clocks: a leap day of 2000 and of 2024, the year turn, then the largest one.
+    // The other untils: a leap day of 2000 and of 2024, the year turn, then the last second of 9999.
     for (u, now) in [("2026-11-17T00:00:01Z", NOW), ("2026-11-25T00:00:00Z", NOW), ("2000-02-29T00:00:00Z", "951696000000"), ("2024-02-29T00:00:01Z", "1709164800000"), ("2027-01-01T00:00:00Z", "1798588800000"), ("9999-12-31T23:59:59Z", "253401609599000")] {
         ok(&at(u, now), &format!("provider=aa mark=out until={u} code=1308"));
         let row = format!("{{\"v\":1,\"kind\":\"out\",\"ts_ms\":{now},\"provider\":\"aa\",\"until\":\"{u}\",\"code\":\"1308\"}}\n");
