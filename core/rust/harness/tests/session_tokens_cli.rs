@@ -95,7 +95,7 @@ fn run_args(body: &str, args: &[&str]) -> Output {
     out
 }
 
-/// `--transcript <file> --first` on `body`: exit 0 and exactly `want` on stdout, or (`code` 2) an empty stdout.
+/// Run `--transcript <file> --first` on `body` and check the exit code and the whole stdout.
 fn first(body: &str, code: i32, want: &str) {
     let o = run_args(body, &FIRST);
     assert_eq!(o.status.code(), Some(code), "{}", stderr(&o));

@@ -1,5 +1,5 @@
-//! `harness session tokens --transcript <file>` and `harness session cost --transcript <file> --model <id> ...`: both read a
-//! JSON-lines transcript one line at a time (never the whole file) through the same reader and total the assistant usage and
+//! `harness session tokens --transcript <file> [--first]` and `harness session cost --transcript <file> --model <id> ...`: both
+//! read a JSON-lines transcript one line at a time (never the whole file) through the same reader and total the assistant usage and
 //! the compactions; `cost` also prices the sums from a price file. std only, so it carries its own small JSON reader.
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -206,8 +206,8 @@ fn parse_line(bytes: &[u8]) -> Result<Json, ()> {
     }
 }
 
-/// The totals of one transcript. `session tokens` prints the first four; `session cost` also uses the three input sums,
-/// which are kept in u128 here so that reading never fails on them (the cost verb checks that they fit in u64).
+/// The numbers of one transcript. `session tokens` prints the first four (with `--first` only `first_context`); `session cost`
+/// also uses the three input sums, kept in u128 so that reading never fails on them (the cost verb checks that they fit u64).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     pub messages: u64,
@@ -217,7 +217,7 @@ pub struct Totals {
     pub input: u128,
     pub cache_write: u128,
     pub cache_read: u128,
-    /// The context of the first assistant line in file order; `session tokens --first` prints it (0 when there is none).
+    /// The context of the first assistant line in file order; `None` when there is none.
     pub first_context: Option<u64>,
 }
 
