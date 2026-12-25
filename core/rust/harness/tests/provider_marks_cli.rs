@@ -433,7 +433,7 @@ fn eight_writers_wait_for_the_lock_and_then_leave_eight_whole_rows() {
 }
 
 const JUDGE_ARGS: &str = "judge|--records|{r}|--name|seat|--cwd|{c}|--transcript-root|{t}|--now-ms|1794873600000";
-/// Two session ids: the newest launch of `seat` is bound to SID.
+/// Two session ids: `bound` binds its launch to SID; SID_OLD is that of another launch.
 const SID: &str = "019f3c2a-7b1d-7c3e-8a90-123456789012";
 const SID_OLD: &str = "019f3c2a-7b1d-7c3e-8a90-123456789013";
 const NOT_A_LIMIT: &str = "harness: provider judge: reason=not-a-limit\n";
@@ -523,12 +523,12 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
         (claude.clone(), text(ERR, ZAI_5H), "", 9, hold(&format!("unknown-text text={ZAI_5H}"))),
         // An unknown text of over 80 characters with a line end inside: the first 80 characters, the line end as one space.
         (claude.clone(), text(ERR, "Server is busy, please try again later.\\nYour request could not be completed at this time, please wait a minute and then try again."), "", 9, hold("unknown-text text=Server is busy, please try again later. Your request could not be completed at t")),
-        // A provider other than claude or zai, or none: no-provider before the text is judged.
+        // A provider other than claude or zai, or none: no-provider for a limit text, an unknown text and a Fable text.
         (aa.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
         (aa.clone(), busy, "", 9, hold("no-provider")),
         (aa.clone(), text(ERR, "You've hit your Fable 5 limit · resets 7pm (UTC)"), "+00:00", 9, hold("no-provider")),
         (none.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
-        // No error row, a recovered seat and another error: exit 6 before the provider is looked at.
+        // No error row, a recovered seat and another error: exit 6, not no-provider.
         (claude.clone(), text(PLAIN, "go on"), "", 6, String::new()),
         (aa.clone(), text(PLAIN, "go on"), "", 6, String::new()),
         (none, text(PLAIN, "go on"), "", 6, String::new()),
@@ -555,7 +555,7 @@ fn judge_takes_the_newest_launch_of_the_name_and_refuses_one_that_is_not_bound()
     let lost = (6, String::new(), NOT_A_LIMIT.to_string());
     let tie = format!("{}{}{}{}", launch(NOW, "r1", Some("claude")), ids(NOW, "r1", SID_OLD), launch(NOW, "r2", Some("claude")), ids(NOW, "r2", SID));
     // An older launch of the name with another session, before the newest in the file and after it; two launches with one ts_ms, the later row
-    // named by the second session; a later launch of another name.
+    // bound to SID; a later launch of another name.
     for (records, old_lines, new_lines, want) in [
         (format!("{old}{new}"), &limit_t, &plain_t, lost.clone()),
         (format!("{old}{new}"), &plain_t, &limit_t, won.clone()),
@@ -607,10 +607,10 @@ fn judge_refuses_a_records_file_a_cwd_or_a_transcript_it_cannot_read() {
     for (name, why) in [("none", "--cwd is missing or cannot be read: entity not found"), ("file", "--cwd is a file, not a folder")] {
         said(&s.run(&spec.replace("{c}", &s.0.at(name))), 3, "", &no(why));
     }
-    // The transcript: missing, a link to a file that reads as a limit, a folder, a fifo, one that cannot be opened, empty, a line limit-check
+    // The transcript: missing, a link to a readable transcript, a folder, a fifo, one that cannot be opened, empty, a line limit-check
     // refuses; for a claude seat and for a seat of another provider.
     type Fix = fn(&PathBuf);
-    // Each fix takes the good transcript away and leaves in its place what its cause names.
+    // Takes the good transcript away, then runs `make` on its path.
     fn swap(t: &PathBuf, make: Fix) {
         fs::remove_file(t).unwrap();
         make(t);

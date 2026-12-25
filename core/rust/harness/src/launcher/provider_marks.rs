@@ -1,7 +1,7 @@
 //! `harness provider out|back|pick|judge`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
 //! says which of two providers is not out, `judge` goes from a seat name to its provider and its limit. See docs/provider-marks.md.
-//! Exit 0 the row is written or the answer printed, 2 usage, 3 the marks file is refused or the write failed, 8 both providers are
-//! out. No provider is called.
+//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider, 2 usage, 3 a file, the launch or --cwd is
+//! refused or the write failed, 6 judge: not a limit, 8 both providers are out, 9 judge: a hold. No provider is called.
 use super::{jstr, now_ms, provider_ok, read_launches, write_locked};
 use crate::limit_check::{fmt_utc, judge_open, parse_offset, Verdict};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
@@ -105,7 +105,7 @@ fn clock(v: &[(&str, &str)]) -> Result<u64, String> {
     }
 }
 
-/// Open the marks file without following a link at its last step and refuse what is not a regular file; `make` lets a missing file be made.
+/// Open a marks file, records file or transcript without following a link at its last step and refuse what is not a regular file; `make` lets a missing file be made.
 fn open_marks(path: &Path, make: bool) -> Result<File, String> {
     if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("the path is a link".into());
@@ -237,7 +237,7 @@ fn pick_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
 }
 
 /// `harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>]
-/// [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its transcript. Exit 0 limit, 6 no limit,
+/// [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its transcript. Exit 0 a limit of scope provider, 6 not a limit,
 /// 9 hold, 2 usage, 3 refused. It writes nothing.
 fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     let parsed = take(rest, &["records", "name", "cwd", "transcript-root", "utc-offset", "now-ms"], &["records", "name", "cwd", "transcript-root"]).and_then(|v| -> Result<_, String> {
@@ -261,7 +261,7 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
         eprintln!("harness: provider judge refused: {why}");
         3
     };
-    // `open_marks` refuses a link, a folder and a fifo, so the read that follows cannot hang on one.
+    // `open_marks` refuses a link, a folder and a fifo before `read_launches` opens the path again.
     let launches = match open_marks(Path::new(records), false).and_then(|_| read_launches(Path::new(records))).map_err(|w| format!("records file: {w}")) {
         Ok(l) => l,
         Err(why) => return refused(why),
