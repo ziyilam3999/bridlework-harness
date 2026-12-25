@@ -5,7 +5,7 @@ use std::io::BufRead;
 pub mod rotation_check;
 
 const MAX_DEPTH: usize = 128;
-/// Eight days in milliseconds: a reset further ahead than this is unknown.
+/// Eight days in milliseconds: the bound of `bounded` on each side of the time a reset is read at.
 const MAX_AHEAD_MS: i128 = 691_200_000;
 /// The provider zone of z.ai texts, +08:00, in seconds.
 const ZAI_OFFSET_S: i128 = 8 * 3600;
@@ -335,10 +335,10 @@ pub(crate) fn fmt_utc(sec: i128) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-/// A reset moment (UTC seconds) is kept when it is after now and at most 8 days ahead.
+/// A reset moment (UTC seconds) is kept when it is at most 8 days after `now_ms`, or less than 8 days before it.
 fn bounded(utc_s: i128, now_ms: i128) -> Option<i128> {
-    let ms = utc_s * 1000;
-    (ms > now_ms && ms - now_ms <= MAX_AHEAD_MS).then_some(utc_s)
+    let d = utc_s * 1000 - now_ms;
+    (d > -MAX_AHEAD_MS && d <= MAX_AHEAD_MS).then_some(utc_s)
 }
 
 fn digits_to(t: &str) -> Option<i128> {
@@ -504,12 +504,13 @@ pub(crate) enum Verdict {
     Unknown,
 }
 
-/// For `provider judge`: the verdict on the last error row of the open transcript `f`, with the text `limit-check` prints. `Ok(None)` is no
-/// error row or a recovered seat; `Err` is a transcript `limit-check` refuses.
-pub(crate) fn judge_open(f: std::fs::File, provider: &str, offset_s: Option<i128>, now_ms: i128) -> Result<Option<(Verdict, String)>, String> {
+/// For `provider judge`: the verdict on the last error row of the open transcript `f`, with the text `limit-check` prints. A reset is read
+/// as of `stopped_ms`, the stop time of the seat: a z.ai reset less than 8 days before it is kept too. `Ok(None)` is no error row or a
+/// recovered seat; `Err` is a transcript `limit-check` refuses.
+pub(crate) fn judge_open(f: std::fs::File, provider: &str, offset_s: Option<i128>, stopped_ms: i128) -> Result<Option<(Verdict, String)>, String> {
     match read_rows(std::io::BufReader::new(f))? {
         Found::NoError | Found::Recovered => Ok(None),
-        Found::Last(r) => Ok(Some((classify(&r, provider, offset_s, now_ms), short_text(r.text.as_deref().unwrap_or(""))))),
+        Found::Last(r) => Ok(Some((classify(&r, provider, offset_s, stopped_ms), short_text(r.text.as_deref().unwrap_or(""))))),
     }
 }
 
@@ -641,7 +642,8 @@ pub fn limit_check_cmd(a: &[String]) -> i32 {
     let code = status_code(&row);
     match classify(&row, provider, offset_s, now_ms) {
         Verdict::Limit(l) => {
-            let resets = l.resets.map_or("unknown".to_string(), fmt_utc);
+            // limit-check prints a reset at or before now as unknown.
+            let resets = l.resets.filter(|r| r * 1000 > now_ms).map_or("unknown".to_string(), fmt_utc);
             println!("class=limit provider={provider} scope={} code={} resets={resets} text={text}", l.scope, l.code);
             0
         }

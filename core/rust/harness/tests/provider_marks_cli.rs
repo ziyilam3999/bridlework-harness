@@ -15,7 +15,7 @@ const NOW: &str = "1794873600000";
 /// The words after `harness provider` of a valid call, split on `|`; `{m}` is the marks file.
 const OUT_ARGS: &str = "out|--marks|{m}|--provider|aa|--until|2026-11-17T12:00:00Z|--code|1308|--now-ms|1794873600000";
 const BACK_ARGS: &str = "back|--marks|{m}|--provider|aa|--now-ms|1794873600000";
-const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]\n";
+const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--marks <abs file>] [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]\n";
 const OUT: &str = "{\"v\":1,\"kind\":\"out\",\"ts_ms\":1794873600000,\"provider\":\"aa\",\"until\":\"2026-11-17T12:00:00Z\",\"code\":\"1308\"}\n";
 const BACK: &str = "{\"v\":1,\"kind\":\"back\",\"ts_ms\":1794873600000,\"provider\":\"aa\"}\n";
 const PICK_ARGS: &str = "pick|--marks|{m}|--prefer|aa|--other|bb|--now-ms|1794873600000";
@@ -480,6 +480,12 @@ impl Seat {
         let dir = d.0.join("root").join(flat);
         Seat(d, dir)
     }
+    /// The names in the scratch and in the folder of the transcript.
+    fn around(&self) -> [Vec<String>; 2] {
+        let mut dir: Vec<String> = fs::read_dir(&self.1).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        dir.sort();
+        [self.0.names(), dir]
+    }
     /// Run `harness provider judge` with the words of `spec`, `{r}`, `{c}` and `{t}` replaced.
     fn run(&self, spec: &str) -> Output {
         let words: Vec<String> = spec.replace("{r}", &self.0.at("records")).replace("{c}", &self.0.at("cwd")).replace("{t}", &self.0.at("root")).split('|').map(str::to_string).collect();
@@ -539,8 +545,10 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
         let s = Seat::new(&records);
         fs::write(s.1.join(format!("{SID}.jsonl")), lines).unwrap();
         let spec = if offset.is_empty() { JUDGE_ARGS.to_string() } else { format!("{JUDGE_ARGS}|--utc-offset|{offset}") };
-        said(&s.run(&spec), code, &want, if code == 6 { NOT_A_LIMIT } else { "" });
-        assert_eq!(s.0.names(), ["cwd", "records", "root", "wé.1_a"], "judge wrote something");
+        // Without --marks no name is added in the two folders; with it exit 0 adds the marks file with its row, and nothing else is added.
+        let f: Vec<&str> = want.split_whitespace().map(|w| w.split_once('=').unwrap_or(("", w)).1).collect();
+        let err = if code == 6 { NOT_A_LIMIT } else { "" };
+        judged(&s, &spec, "", (code, &want, err), (code, &want, err), (code == 0).then(|| out_row(f[1], f[3], f[2])).as_deref());
     }
 }
 
@@ -563,6 +571,9 @@ fn judge_takes_the_newest_launch_of_the_name_and_refuses_one_that_is_not_bound()
         (format!("{new}{old}"), &plain_t, &limit_t, won.clone()),
         (tie.clone(), &plain_t, &limit_t, won.clone()),
         (tie, &limit_t, &plain_t, lost.clone()),
+        // A later launch of a longer name that starts with the name asked for, and of a shorter one it starts with.
+        (format!("{new}{}{}", later.replace("\"name\":\"seat\"", "\"name\":\"seat0\""), ids("1794875000000", "r2", SID_OLD)), &plain_t, &limit_t, won.clone()),
+        (format!("{new}{}{}", later.replace("\"name\":\"seat\"", "\"name\":\"sea\""), ids("1794875000000", "r2", SID_OLD)), &plain_t, &limit_t, won.clone()),
         (format!("{new}{}{}", later.replace("\"name\":\"seat\"", "\"name\":\"other\""), ids("1794875000000", "r2", SID_OLD)), &plain_t, &limit_t, won),
     ] {
         let s = Seat::new(&records);
@@ -570,11 +581,13 @@ fn judge_takes_the_newest_launch_of_the_name_and_refuses_one_that_is_not_bound()
         fs::write(s.1.join(&new_file), new_lines).unwrap();
         said(&s.run(&spec), want.0, &want.1, &want.2);
     }
-    // A newest launch with no ids after a bound one, one with a failure row after its ids; then a name with no row.
+    // A newest launch with no ids after a bound one, one with a failure row after its ids, a refusal row after a bound one; then a name with no row.
     let failed = format!("{{\"v\":1,\"kind\":\"launch_failed\",\"ts_ms\":{NOW},\"run_id\":\"r2\",\"stage\":\"map\",\"reason\":\"x\"}}\n");
+    let refusal = format!("{{\"v\":1,\"kind\":\"launch_refused\",\"ts_ms\":1794875000000,\"run_id\":\"r2\",\"name\":\"seat\",\"role\":\"exec\",\"brief_sha256\":\"{}\",\"matched_entry\":\"x\"}}\n", "a".repeat(64));
     for (records, why) in [
         (format!("{new}{later}"), "the newest launch of the name is pending, not bound"),
         (format!("{new}{later}{}{failed}", ids("1794875000000", "r2", SID_OLD)), "the newest launch of the name is failed, not bound"),
+        (format!("{new}{refusal}"), "the newest launch of the name is refused, not bound"),
         (String::new(), "no launch row of the name"),
     ] {
         let s = Seat::new(&records);
@@ -667,7 +680,8 @@ fn judge_usage_refusals_exit_2_and_write_nothing() {
         (with("stray"), "unknown option \"stray\""),
         (with("--records"), "--records is missing its value"),
         (with("--name"), "--name is missing its value"),
-        (with("--marks|{r}"), "unknown option \"--marks\""),
+        (with("--marks|records"), "--marks must be an absolute path"), (with("--marks|"), "--marks must be an absolute path"),
+        (with("--marks|{r}|--marks|{r}"), "--marks was given twice"),
         (with("--provider|aa"), "unknown option \"--provider\""),
     ];
     // A relative or empty records file, cwd or transcript root; a bad offset; a clock that is refused.
@@ -680,6 +694,152 @@ fn judge_usage_refusals_exit_2_and_write_nothing() {
         said(&s.run(c), 2, "", &format!("harness: error: {why}\n{USAGE}"));
     }
     assert_eq!(s.0.names(), before);
+}
+
+/// 2026-11-16T23:00:00Z, an hour before NOW, in epoch milliseconds, the time of a transcript whose seat stopped then; and NOW in epoch milliseconds.
+const STOP: u64 = 1_794_870_000_000;
+const NOW_MS: u64 = 1_794_873_600_000;
+
+/// The transcript of SID with `lines` and the time `ms` after 1970.
+fn timed(s: &Seat, lines: &str, ms: u64) {
+    let t = s.1.join(format!("{SID}.jsonl"));
+    fs::write(&t, lines).unwrap();
+    File::options().write(true).open(&t).unwrap().set_modified(UNIX_EPOCH + Duration::from_millis(ms)).unwrap();
+}
+
+/// Judge the seat with the words of `spec`, then again with `--marks` over a marks file that holds `rows` (missing when that is empty):
+/// whole outputs `want` and `with`; the file is then `after` and the two folders hold their names, plus `marks.jsonl` when it exists.
+fn judged(s: &Seat, spec: &str, rows: &str, want: (i32, &str, &str), with: (i32, &str, &str), after: Option<&str>) {
+    let marks = s.0.at("marks.jsonl");
+    if !rows.is_empty() {
+        fs::write(&marks, rows).unwrap();
+    }
+    let before = s.around();
+    said(&s.run(spec), want.0, want.1, want.2);
+    assert_eq!(s.around(), before, "judge wrote something");
+    said(&s.run(&format!("{spec}|--marks|{marks}")), with.0, with.1, with.2);
+    let mut top = before[0].clone();
+    if rows.is_empty() && after.is_some() {
+        top.push("marks.jsonl".into());
+        top.sort();
+    }
+    assert_eq!((fs::read_to_string(&marks).ok(), s.around()), (after.map(str::to_string), [top, before[1].clone()]), "judge wrote something");
+}
+
+#[test]
+fn judge_reads_the_reset_as_of_the_time_the_transcript_was_last_written() {
+    let (zai, claude) = (bound(Some("zai")), bound(Some("claude")));
+    let z = |when: &str| text(ERR, &format!("[1310] Weekly/Monthly Limit Exhausted, resume after {when}"));
+    let spec = format!("{JUDGE_ARGS}|--utc-offset|+00:00");
+    // A seat stopped at STOP. A z.ai reset between the stop and now, 1 second before the stop and 1 second less than 8 days before it is
+    // known, so it has passed; exactly 8 days before it, and 1 second more than 8 days after it, is unknown; exactly 8 days after it is known.
+    // A Claude clock time between the stop and now is read on the day of the stop, a date before the stop in the next year, and a Fable text with a
+    // passed reset is fable. The stop is the earlier of the last write and now: a reset 1 second after now is a limit and one equal to now
+    // has passed, for a write an hour before now, now and 5 seconds after now. With the last, a reset 1 second more than 8 days after now is unknown.
+    for (records, lines, written, out, row) in [
+        (zai.clone(), z("2026-11-17 07:30:00"), STOP, hold("reset-passed"), None),
+        (zai.clone(), z("2026-11-17 06:59:59"), STOP, hold("reset-passed"), None),
+        (zai.clone(), z("2026-11-09 07:00:01"), STOP, hold("reset-passed"), None),
+        (zai.clone(), z("2026-11-09 07:00:00"), STOP, limit("zai", "1310", "unknown"), Some(out_row("zai", "unknown", "1310"))),
+        (zai.clone(), z("2026-11-25 07:00:00"), STOP, limit("zai", "1310", "2026-11-24T23:00:00Z"), Some(out_row("zai", "2026-11-24T23:00:00Z", "1310"))),
+        (zai.clone(), z("2026-11-25 07:00:01"), STOP, limit("zai", "1310", "unknown"), Some(out_row("zai", "unknown", "1310"))),
+        (claude.clone(), text(ERR, "You've hit your weekly limit · resets 11:30pm (UTC)"), STOP, hold("reset-passed"), None),
+        (claude.clone(), text(ERR, "You've hit your weekly limit · resets Nov 16 at 10pm (UTC)"), STOP, limit("claude", "weekly", "unknown"), Some(out_row("claude", "unknown", "weekly"))),
+        (claude, text(ERR, "You've hit your Fable 5 limit · resets 11:30pm (UTC)"), STOP, hold("fable"), None),
+        (zai.clone(), z("2026-11-17 08:00:01"), STOP, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
+        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
+        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS + 5000, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
+        (zai.clone(), z("2026-11-17 08:00:00"), STOP, hold("reset-passed"), None),
+        (zai.clone(), z("2026-11-17 08:00:00"), NOW_MS, hold("reset-passed"), None),
+        (zai.clone(), z("2026-11-17 08:00:00"), NOW_MS + 5000, hold("reset-passed"), None),
+        (zai, z("2026-11-25 08:00:01"), NOW_MS + 5000, limit("zai", "1310", "unknown"), Some(out_row("zai", "unknown", "1310"))),
+    ] {
+        let s = Seat::new(&records);
+        timed(&s, &lines, written);
+        let code = if row.is_some() { 0 } else { 9 };
+        judged(&s, &spec, "", (code, &out, ""), (code, &out, ""), row.as_deref());
+    }
+    // session limit-check reads the text as of its clock: a reset equal to the clock is printed as unknown, where judge holds reset-passed.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &z("2026-11-17 08:00:00"), STOP);
+    said(&Command::new(BIN).args(["session", "limit-check", "--transcript"]).arg(s.1.join(format!("{SID}.jsonl"))).args(["--provider", "zai", "--now-ms", NOW]).stdin(Stdio::null()).output().unwrap(), 0, "class=limit provider=zai scope=provider code=1310 resets=unknown text=[1310] Weekly/Monthly Limit Exhausted, resume after 2026-11-17 08:00:00\n", "");
+}
+
+#[test]
+fn judge_with_marks_marks_the_provider_out_unless_the_seat_is_stale() {
+    let at = |p: &str, ms: u64| back_row(p).replace(NOW, &ms.to_string());
+    let own = out_row("zai", "2026-11-18T00:00:00Z", "1310");
+    // A back row of the provider with its ts_ms at or after the stop, wherever it stands in the file, makes the seat stale, over a limit whose
+    // reset is known and over one whose reset is unknown. 1 ms before the stop, another provider after it, or only an out row: the provider is marked out.
+    for (lines, line, row) in [(text(ERR, ZAI_5H), limit("zai", "1308", "2026-11-17T04:00:00Z"), out_row("zai", "2026-11-17T04:00:00Z", "1308")), (text(ERR, "[1113] The balance is empty"), limit("zai", "1113", "unknown"), out_row("zai", "unknown", "1113"))] {
+        for (rows, stale) in [
+            (at("zai", STOP - 1), false),
+            (at("zai", STOP), true),
+            (at("zai", STOP + 1), true),
+            (at("claude", STOP + 1), false),
+            (own.clone(), false),
+            (format!("{}{own}", at("zai", STOP)), true),
+            (format!("{own}{}", at("zai", STOP)), true),
+            (format!("{}{}", at("zai", STOP), at("zai", STOP - 1)), true),
+        ] {
+            let s = Seat::new(&bound(Some("zai")));
+            timed(&s, &lines, STOP);
+            let (with, after) = if stale { (hold("stale"), rows.clone()) } else { (line.clone(), format!("{rows}{row}")) };
+            judged(&s, JUDGE_ARGS, &rows, (0, &line, ""), (if stale { 9 } else { 0 }, &with, ""), Some(&after));
+        }
+    }
+    // A passed reset with a back row at the stop: reset-passed.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &text(ERR, "[1310] Weekly/Monthly Limit Exhausted, resume after 2026-11-17 07:30:00"), STOP);
+    let (rows, passed) = (at("zai", STOP), hold("reset-passed"));
+    judged(&s, JUDGE_ARGS, &rows, (9, &passed, ""), (9, &passed, ""), Some(&rows));
+}
+
+#[test]
+fn judge_with_marks_refuses_a_marks_file_it_cannot_read_or_write_and_a_time_before_1970() {
+    let with = |s: &Seat, name: &str| format!("{JUDGE_ARGS}|--marks|{}", s.0.at(name));
+    // A damaged line and a torn tail, where the answer without --marks is a limit, exit 6 or no-provider.
+    for (records, lines, code, out, err) in [
+        (bound(Some("zai")), text(ERR, ZAI_5H), 0, limit("zai", "1308", "2026-11-17T04:00:00Z"), ""),
+        (bound(Some("zai")), text(PLAIN, "go on"), 6, String::new(), NOT_A_LIMIT),
+        (bound(Some("aa")), text(ERR, ZAI_5H), 9, hold("no-provider"), ""),
+    ] {
+        let s = Seat::new(&records);
+        timed(&s, &lines, STOP);
+        for (rows, why) in [("{\"v\":9}\n", "line 1 is not a marks row"), ("{\"v\":9}", "the marks file ends in a torn line")] {
+            judged(&s, JUDGE_ARGS, rows, (code, &out, err), (3, "", &no(&format!("marks file: {why}"))), Some(rows));
+        }
+    }
+    // A link, a folder and a missing folder: the causes `pick` gives.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &text(ERR, ZAI_5H), STOP);
+    fs::write(s.0.0.join("target"), "").unwrap();
+    std::os::unix::fs::symlink("target", s.0.0.join("link")).unwrap();
+    fs::create_dir(s.0.0.join("folder")).unwrap();
+    for (name, why) in [("link", "the path is a link"), ("folder", "not a regular file"), ("none/marks.jsonl", "open: entity not found")] {
+        let before = s.around();
+        said(&s.run(&with(&s, name)), 3, "", &no(&format!("marks file: {why}")));
+        assert_eq!(s.around(), before, "judge wrote something");
+    }
+    // A file that can be read and not written, empty or with an out row: nothing on stdout and no row is written.
+    let m = s.0.at("marks.jsonl");
+    for rows in ["", out_row("zai", "2026-11-18T00:00:00Z", "1310").as_str()] {
+        fs::write(&m, rows).unwrap();
+        fs::set_permissions(&m, fs::Permissions::from_mode(0o444)).unwrap();
+        said(&s.run(&with(&s, "marks.jsonl")), 3, "", &no("marks file: open: permission denied"));
+        assert_eq!(fs::read_to_string(&m).unwrap(), rows);
+        fs::set_permissions(&m, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // A transcript written before 1970: refused without and with --marks, and the missing marks file stays missing.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &text(ERR, ZAI_5H), STOP);
+    File::options().write(true).open(s.1.join(format!("{SID}.jsonl"))).unwrap().set_modified(UNIX_EPOCH - Duration::from_secs(1)).unwrap();
+    let refused = no("transcript: its time is before 1970");
+    judged(&s, JUDGE_ARGS, "", (3, "", &refused), (3, "", &refused), None);
+    // A missing marks file holds no marks: exit 6 makes none.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &text(PLAIN, "go on"), STOP);
+    judged(&s, JUDGE_ARGS, "", (6, "", NOT_A_LIMIT), (6, "", NOT_A_LIMIT), None);
 }
 
 #[cfg(target_os = "linux")]

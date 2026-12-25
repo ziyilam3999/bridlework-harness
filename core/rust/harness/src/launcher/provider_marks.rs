@@ -1,6 +1,6 @@
 //! `harness provider out|back|pick|judge`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
 //! says which of two providers is not out, `judge` goes from a seat name to its provider and its limit. See docs/provider-marks.md.
-//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider, 2 usage, 3 a file, the launch or --cwd is
+//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider that is not passed or stale, 2 usage, 3 a file, the launch or --cwd is
 //! refused or the write failed, 6 judge: not a limit, 8 both providers are out, 9 judge: a hold. No provider is called.
 use super::{jstr, now_ms, provider_ok, read_launches, write_locked};
 use crate::limit_check::{fmt_utc, judge_open, parse_offset, Verdict};
@@ -10,11 +10,11 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]";
+const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--marks <abs file>] [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]";
 /// The largest `--now-ms` taken and the largest `ts_ms` read, the bound of `session limit-check`.
 const MAX_NOW_MS: u64 = 253_401_609_599_000;
 const DAY_MS: i128 = 86_400_000;
-/// The largest marks file `pick` reads, in bytes.
+/// The largest marks file `pick` and `judge` read, in bytes.
 const MARKS_MAX: u64 = 1_048_576;
 /// What `out` and `back` write up to the value of `ts_ms`.
 const OUT_HEAD: &str = "{\"v\":1,\"kind\":\"out\",\"ts_ms\":";
@@ -127,6 +127,12 @@ fn append(path: &Path, row: &str) -> Result<(), String> {
     write_locked(&mut f, row).map_err(|e| e.replacen("the records file", "the marks file", 1))
 }
 
+/// The stop time of the transcript `f` in epoch milliseconds: its last write, or now when that is earlier.
+fn stop_ms(f: &File, now: i128) -> Result<i128, String> {
+    let t = f.metadata().and_then(|m| m.modified()).map_err(|_| "its time cannot be read".to_string())?;
+    t.duration_since(std::time::UNIX_EPOCH).map(|d| (d.as_millis() as i128).min(now)).map_err(|_| "its time is before 1970".to_string())
+}
+
 /// The rows of the marks file, read whole under its exclusive lock; a missing file in its folder holds none.
 fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
     // A path that ends in `/` or `/.` has the kernel follow the link before it, so a broken one looks missing: it goes on to the open.
@@ -143,9 +149,10 @@ fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
     read_rows(&b)
 }
 
-/// One row of the marks file: `until` and `code` as `out` wrote them, empty for a `back` row.
+/// One row of the marks file: its `ts_ms`, and its `until` and `code`, empty for a `back` row.
 struct Row {
     out: bool,
+    ts_ms: u64,
     provider: String,
     until: String,
     code: String,
@@ -174,7 +181,7 @@ fn read_row(l: &str) -> Option<Row> {
     }
     let (p, until, code) = (f[3], f.get(7).copied().unwrap_or(""), f.get(11).copied().unwrap_or(""));
     (provider_ok(p) && (!out || (until_ok(until, ts as i128) && code_ok(code))) && row_text(out, ts, p, until, code) == l)
-        .then(|| Row { out, provider: p.into(), until: until.into(), code: code.into(), end: utc_second(until).map(|s| s * 1000) })
+        .then(|| Row { out, ts_ms: ts, provider: p.into(), until: until.into(), code: code.into(), end: utc_second(until).map(|s| s * 1000) })
 }
 
 /// The rows of the file; a line that is not a marks row, or a last line with no line end, is refused.
@@ -236,24 +243,30 @@ fn pick_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     0
 }
 
-/// `harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>]
-/// [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its transcript. Exit 0 a limit of scope provider, 6 not a limit,
-/// 9 hold, 2 usage, 3 refused. It writes nothing.
+/// `harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--marks <abs file>]
+/// [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its
+/// transcript. Exit 0 a limit of scope provider with no hold, 6 not a limit, 9 hold, 2 usage, 3 refused. Without `--marks` it writes
+/// nothing; with it a call that exits 0 appends one out row.
 fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
-    let parsed = take(rest, &["records", "name", "cwd", "transcript-root", "utc-offset", "now-ms"], &["records", "name", "cwd", "transcript-root"]).and_then(|v| -> Result<_, String> {
+    let parsed = take(rest, &["records", "name", "cwd", "transcript-root", "marks", "utc-offset", "now-ms"], &["records", "name", "cwd", "transcript-root"]).and_then(|v| -> Result<_, String> {
         let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
         for k in ["records", "cwd", "transcript-root"] {
             if !Path::new(get(k)).is_absolute() {
                 return Err(format!("--{k} must be an absolute path"));
             }
         }
+        let marks = match v.iter().find(|&&(n, _)| n == "marks") {
+            None => None,
+            Some((_, x)) if Path::new(*x).is_absolute() => Some(*x),
+            Some(_) => return Err("--marks must be an absolute path".into()),
+        };
         let offset = match v.iter().find(|&&(n, _)| n == "utc-offset") {
             Some((_, t)) => Some(parse_offset(t).ok_or("--utc-offset must be +HH:MM or -HH:MM, HH 00 to 14 and MM 00 to 59")?),
             None => None,
         };
-        Ok((get("records"), get("name"), get("cwd"), get("transcript-root"), offset, clock(&v)? as i128))
+        Ok((get("records"), get("name"), get("cwd"), get("transcript-root"), marks, offset, clock(&v)? as i128))
     });
-    let (records, name, cwd, root, offset, now) = match parsed {
+    let (records, name, cwd, root, marks, offset, now) = match parsed {
         Ok(x) => x,
         Err(m) => return usage_err(&m),
     };
@@ -279,8 +292,21 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     let Some(real) = real.to_str() else { return refused("--cwd is not UTF-8".into()) };
     let flat: String = real.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     let transcript = Path::new(root).join(format!("{flat}/{}.jsonl", l.session_id.as_deref().unwrap_or_default()));
-    let judged = match open_marks(&transcript, false).map_err(|w| format!("transcript: {w}")).and_then(|f| judge_open(f, l.provider.as_deref().unwrap_or(""), offset, now).map_err(|w| format!("transcript: {w}"))) {
+    let f = match open_marks(&transcript, false).map_err(|w| format!("transcript: {w}")) {
+        Ok(f) => f,
+        Err(why) => return refused(why),
+    };
+    let (f, stop) = match stop_ms(&f, now) {
+        Ok(s) => (f, s),
+        Err(why) => return refused(format!("transcript: {why}")),
+    };
+    let judged = match judge_open(f, l.provider.as_deref().unwrap_or(""), offset, stop).map_err(|w| format!("transcript: {w}")) {
         Ok(j) => j,
+        Err(why) => return refused(why),
+    };
+    // The marks file is read before the answer: one `pick` refuses is refused where the answer would be exit 6 or 9 too.
+    let rows = match marks.map_or(Ok(Vec::new()), |m| read_marks(Path::new(m))).map_err(|w| format!("marks file: {w}")) {
+        Ok(r) => r,
         Err(why) => return refused(why),
     };
     let not_a_limit = || {
@@ -299,8 +325,21 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     let Some(p @ ("claude" | "zai")) = l.provider.as_deref() else { return hold("no-provider".into()) };
     match limit {
         Some(x) if x.scope == "provider" => {
-            println!("judge=limit provider={p} code={} until={}", x.code, x.resets.map_or_else(|| "unknown".to_string(), fmt_utc));
-            0
+            // A back row of the provider with a `ts_ms` at or after the stop makes the limit stale.
+            let stale = || rows.iter().any(|r| !r.out && r.provider == p && r.ts_ms as i128 >= stop);
+            match x.resets {
+                Some(r) if r * 1000 <= now => hold("reset-passed".into()),
+                _ if stale() => hold("stale".into()),
+                _ => {
+                    let until = x.resets.map_or_else(|| "unknown".to_string(), fmt_utc);
+                    // The row goes before the line is printed: one that cannot be written is refused with nothing on stdout.
+                    if let Some(Err(why)) = marks.map(|m| append(Path::new(m), &row_text(true, now as u64, p, &until, x.code))) {
+                        return refused(format!("marks file: {why}"));
+                    }
+                    println!("judge=limit provider={p} code={} until={until}", x.code);
+                    0
+                }
+            }
         }
         Some(_) => hold("fable".into()),
         None => hold(format!("unknown-text text={text}")),
