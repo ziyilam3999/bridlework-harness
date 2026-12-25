@@ -480,7 +480,7 @@ impl Seat {
         let dir = d.0.join("root").join(flat);
         Seat(d, dir)
     }
-    /// The names in the scratch and in the folder of the transcript: what judge may change.
+    /// The names in the scratch and in the folder of the transcript.
     fn around(&self) -> [Vec<String>; 2] {
         let mut dir: Vec<String> = fs::read_dir(&self.1).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
         dir.sort();
@@ -545,7 +545,7 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
         let s = Seat::new(&records);
         fs::write(s.1.join(format!("{SID}.jsonl")), lines).unwrap();
         let spec = if offset.is_empty() { JUDGE_ARGS.to_string() } else { format!("{JUDGE_ARGS}|--utc-offset|{offset}") };
-        // With and without --marks nothing changes but a limit's marks file and its row, in the folder of the transcript too.
+        // Without --marks no name is added in the two folders; with it exit 0 adds the marks file with its row, and nothing else is added.
         let f: Vec<&str> = want.split_whitespace().map(|w| w.split_once('=').unwrap_or(("", w)).1).collect();
         let row = (code == 0).then(|| out_row(f[1], f[3], f[2]));
         let err = if code == 6 { NOT_A_LIMIT } else { "" };
@@ -735,9 +735,9 @@ fn judge_reads_the_reset_as_of_the_time_the_transcript_was_last_written() {
     let spec = format!("{JUDGE_ARGS}|--utc-offset|+00:00");
     // A seat stopped at STOP. A z.ai reset between the stop and now, 1 second before the stop and 1 second less than 8 days before it is
     // known, so it has passed; exactly 8 days before it, and 1 second more than 8 days after it, is unknown; exactly 8 days after it is known.
-    // A Claude clock time with no date between the stop and now is today's, a date before the stop is next year's, and a Fable text with a
+    // A Claude clock time between the stop and now is read on the day of the stop, a date before the stop in the next year, and a Fable text with a
     // passed reset is fable. The stop is the earlier of the last write and now: a reset 1 second after now is a limit and one equal to now
-    // has passed, for a transcript written an hour before now, now and 5 seconds after now, which makes known no reset further than 8 days from now.
+    // has passed, for a write an hour before now, now and 5 seconds after now. With the last, a reset 1 second more than 8 days after now is unknown.
     let (ahead, passed) = (limit("zai", "1310", "2026-11-17T00:00:01Z"), out_row("zai", "2026-11-17T00:00:01Z", "1310"));
     for (records, lines, written, out, row) in [
         (zai.clone(), z("2026-11-17 07:30:00"), STOP, hold("reset-passed"), None),
@@ -821,7 +821,7 @@ fn judge_with_marks_refuses_a_marks_file_it_cannot_read_or_write_and_a_time_befo
         said(&s.run(&with(&s, name)), 3, "", &no(&format!("marks file: {why}")));
         assert_eq!(s.around(), before, "judge wrote something");
     }
-    // A file that can be read and not written: nothing is printed and no row is written, empty or with an out row.
+    // A file that can be read and not written, empty or with an out row: nothing on stdout and no row is written.
     let m = s.0.at("marks.jsonl");
     for rows in ["", out_row("zai", "2026-11-18T00:00:00Z", "1310").as_str()] {
         fs::write(&m, rows).unwrap();
@@ -830,7 +830,7 @@ fn judge_with_marks_refuses_a_marks_file_it_cannot_read_or_write_and_a_time_befo
         assert_eq!(fs::read_to_string(&m).unwrap(), rows);
         fs::set_permissions(&m, fs::Permissions::from_mode(0o644)).unwrap();
     }
-    // A transcript written before 1970: refused with --marks over a missing file, which stays missing.
+    // A transcript written before 1970: refused without and with --marks, and the missing marks file stays missing.
     let s = Seat::new(&bound(Some("zai")));
     timed(&s, &text(ERR, ZAI_5H), STOP);
     File::options().write(true).open(s.1.join(format!("{SID}.jsonl"))).unwrap().set_modified(UNIX_EPOCH - Duration::from_secs(1)).unwrap();

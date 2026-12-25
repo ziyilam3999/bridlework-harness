@@ -1,6 +1,6 @@
 //! `harness provider out|back|pick|judge`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
 //! says which of two providers is not out, `judge` goes from a seat name to its provider and its limit. See docs/provider-marks.md.
-//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider, 2 usage, 3 a file, the launch or --cwd is
+//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider that is not passed or stale, 2 usage, 3 a file, the launch or --cwd is
 //! refused or the write failed, 6 judge: not a limit, 8 both providers are out, 9 judge: a hold. No provider is called.
 use super::{jstr, now_ms, provider_ok, read_launches, write_locked};
 use crate::limit_check::{fmt_utc, judge_open, parse_offset, Verdict};
@@ -14,7 +14,7 @@ const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <
 /// The largest `--now-ms` taken and the largest `ts_ms` read, the bound of `session limit-check`.
 const MAX_NOW_MS: u64 = 253_401_609_599_000;
 const DAY_MS: i128 = 86_400_000;
-/// The largest marks file `pick` reads, in bytes.
+/// The largest marks file `pick` and `judge` read, in bytes.
 const MARKS_MAX: u64 = 1_048_576;
 /// What `out` and `back` write up to the value of `ts_ms`.
 const OUT_HEAD: &str = "{\"v\":1,\"kind\":\"out\",\"ts_ms\":";
@@ -149,7 +149,7 @@ fn read_marks(path: &Path) -> Result<Vec<Row>, String> {
     read_rows(&b)
 }
 
-/// One row of the marks file: `until` and `code` as `out` wrote them, empty for a `back` row; `ts_ms` as the clock.
+/// One row of the marks file: its `ts_ms`, and its `until` and `code`, empty for a `back` row.
 struct Row {
     out: bool,
     ts_ms: u64,
@@ -245,8 +245,8 @@ fn pick_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
 
 /// `harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--marks <abs file>]
 /// [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its
-/// transcript. Exit 0 a limit of scope provider, 6 not a limit, 9 hold, 2 usage, 3 refused. Without `--marks` it writes nothing; with it
-/// a limit appends one out row.
+/// transcript. Exit 0 a limit of scope provider with no hold, 6 not a limit, 9 hold, 2 usage, 3 refused. Without `--marks` it writes
+/// nothing; with it a call that exits 0 appends one out row.
 fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     let parsed = take(rest, &["records", "name", "cwd", "transcript-root", "marks", "utc-offset", "now-ms"], &["records", "name", "cwd", "transcript-root"]).and_then(|v| -> Result<_, String> {
         let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
@@ -304,7 +304,7 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
         Ok(j) => j,
         Err(why) => return refused(why),
     };
-    // The marks file is read before the verdict: one `pick` refuses is refused on exit 6 and 9 too.
+    // The marks file is read before the answer: one `pick` refuses is refused where the answer would be exit 6 or 9 too.
     let rows = match marks.map_or(Ok(Vec::new()), |m| read_marks(Path::new(m))).map_err(|w| format!("marks file: {w}")) {
         Ok(r) => r,
         Err(why) => return refused(why),
@@ -325,7 +325,7 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     let Some(p @ ("claude" | "zai")) = l.provider.as_deref() else { return hold("no-provider".into()) };
     match limit {
         Some(x) if x.scope == "provider" => {
-            // A back row of the provider at or after the stop: a back row no older than the stop, so the limit is stale.
+            // A back row of the provider with a `ts_ms` at or after the stop makes the limit stale.
             let stale = || rows.iter().any(|r| !r.out && r.provider == p && r.ts_ms as i128 >= stop);
             match x.resets {
                 Some(r) if r * 1000 <= now => hold("reset-passed".into()),
