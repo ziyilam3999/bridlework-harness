@@ -506,6 +506,7 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
     let (claude, zai, aa, none) = (bound(Some("claude")), bound(Some("zai")), bound(Some("aa")), bound(None));
     let weekly = "You've hit your weekly limit · resets 3am (UTC)";
     let busy = text(ERR, "The server is busy, try later");
+    let other = "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiErrorStatus\":500,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The server is overloaded\"}]}}\n".to_string();
     // Each made-up text with its exact line; the reset of a Claude text needs --utc-offset, without it the reset is unknown.
     for (records, lines, offset, code, want) in [
         (zai.clone(), text(ERR, ZAI_5H), "", 0, limit("zai", "1308", "2026-11-17T04:00:00Z")),
@@ -514,20 +515,26 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
         (claude.clone(), text(ERR, weekly), "+00:00", 0, limit("claude", "weekly", "2026-11-17T03:00:00Z")),
         (claude.clone(), text(ERR, weekly), "", 0, limit("claude", "weekly", "unknown")),
         (claude.clone(), text(ERR, "You've hit your session limit · resets 5am (America/New_York)"), "", 0, limit("claude", "session", "unknown")),
+        (claude.clone(), text(ERR, "You've hit your session limit · resets 5am (America/New_York)"), "-05:00", 0, limit("claude", "session", "2026-11-17T10:00:00Z")),
         (claude.clone(), text(ERR, "You've hit your Opus limit · resets 7pm (America/New_York)"), "-05:00", 0, limit("claude", "model", "2026-11-18T00:00:00Z")),
         (claude.clone(), text(ERR, "You've hit your Fable 5 limit · resets 7pm (UTC)"), "+00:00", 9, hold("fable")),
         (claude.clone(), busy.clone(), "", 9, hold("unknown-text text=The server is busy, try later")),
         // A z.ai text on a claude seat.
         (claude.clone(), text(ERR, ZAI_5H), "", 9, hold(&format!("unknown-text text={ZAI_5H}"))),
+        // An unknown text of over 80 characters with a line end inside: the first 80 characters, the line end as one space.
+        (claude.clone(), text(ERR, "Server is busy, please try again later.\\nYour request could not be completed at this time, please wait a minute and then try again."), "", 9, hold("unknown-text text=Server is busy, please try again later. Your request could not be completed at t")),
         // A provider other than claude or zai, or none: no-provider before the text is judged.
         (aa.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
         (aa.clone(), busy, "", 9, hold("no-provider")),
+        (aa.clone(), text(ERR, "You've hit your Fable 5 limit · resets 7pm (UTC)"), "+00:00", 9, hold("no-provider")),
         (none.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
         // No error row, a recovered seat and another error: exit 6 before the provider is looked at.
         (claude.clone(), text(PLAIN, "go on"), "", 6, String::new()),
+        (aa.clone(), text(PLAIN, "go on"), "", 6, String::new()),
         (none, text(PLAIN, "go on"), "", 6, String::new()),
-        (aa, format!("{}{}", text(ERR, weekly), text(PLAIN, "done")), "", 6, String::new()),
-        (claude, "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiErrorStatus\":500,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The server is overloaded\"}]}}\n".to_string(), "", 6, String::new()),
+        (aa.clone(), format!("{}{}", text(ERR, weekly), text(PLAIN, "done")), "", 6, String::new()),
+        (claude, other.clone(), "", 6, String::new()),
+        (aa, other, "", 6, String::new()),
     ] {
         let s = Seat::new(&records);
         fs::write(s.1.join(format!("{SID}.jsonl")), lines).unwrap();
@@ -600,19 +607,20 @@ fn judge_refuses_a_records_file_a_cwd_or_a_transcript_it_cannot_read() {
     for (name, why) in [("none", "--cwd is missing or cannot be read: entity not found"), ("file", "--cwd is a file, not a folder")] {
         said(&s.run(&spec.replace("{c}", &s.0.at(name))), 3, "", &no(why));
     }
-    // The transcript: missing, a link to a file that reads as a limit, a folder, a fifo, empty, a line limit-check refuses; for a claude seat
-    // and for a seat of another provider.
+    // The transcript: missing, a link to a file that reads as a limit, a folder, a fifo, one that cannot be opened, empty, a line limit-check
+    // refuses; for a claude seat and for a seat of another provider.
     type Fix = fn(&PathBuf);
     // Each fix takes the good transcript away and leaves in its place what its cause names.
     fn swap(t: &PathBuf, make: Fix) {
         fs::remove_file(t).unwrap();
         make(t);
     }
-    let fixes: [(Fix, &str); 8] = [
+    let fixes: [(Fix, &str); 9] = [
         (|t| swap(t, |_| ()), "open: entity not found"),
         (|t| swap(t, |t| { fs::write(t.with_extension("target"), text(ERR, ZAI_5H)).unwrap(); std::os::unix::fs::symlink(t.with_extension("target"), t).unwrap(); }), "the path is a link"),
         (|t| swap(t, |t| fs::create_dir(t).unwrap()), "not a regular file"),
         (|t| swap(t, |t| assert!(Command::new("/usr/bin/mkfifo").arg(t).status().unwrap().success())), "not a regular file"),
+        (|t| swap(t, |t| { fs::write(t, text(ERR, ZAI_5H)).unwrap(); fs::set_permissions(t, fs::Permissions::from_mode(0o000)).unwrap(); }), "open: permission denied"),
         (|t| fs::write(t, "").unwrap(), "the transcript is empty"),
         (|t| fs::write(t, "not json\n").unwrap(), "line 1 is not valid JSON"),
         (|t| fs::write(t, [0xff, b'\n']).unwrap(), "line 1 is not valid UTF-8"),
@@ -641,18 +649,45 @@ fn judge_usage_refusals_exit_2_and_write_nothing() {
     fs::write(s.1.join(format!("{SID}.jsonl")), text(ERR, ZAI_5H)).unwrap();
     let before = s.0.names();
     // Each needed flag missing; a flag given twice, an unknown flag, a stray word, a flag without its value, a flag of the other verbs.
-    let mut cases: Vec<String> = ["judge", "--records|{r}|", "--name|seat|", "--cwd|{c}|", "--transcript-root|{t}|"].iter().map(|f| JUDGE_ARGS.replace(f, "")).collect();
-    for f in ["--records|{r}|", "--name|seat|", "--cwd|{c}|", "--transcript-root|{t}|", "--now-ms|1794873600000|", "--utc-offset|+00:00|--utc-offset|+00:00", "--bogus|x", "stray", "--records", "--name", "--marks|{r}", "--provider|aa"] {
-        cases.push(format!("{JUDGE_ARGS}|{f}"));
-    }
+    let with = |tail: &str| format!("{JUDGE_ARGS}|{tail}");
+    let mut cases: Vec<(String, &str)> = vec![
+        ("judge".into(), "--records is required"),
+        (JUDGE_ARGS.replace("judge", ""), "the verb is out, back, pick or judge, not \"\""),
+        (JUDGE_ARGS.replace("--records|{r}|", ""), "--records is required"),
+        (JUDGE_ARGS.replace("--name|seat|", ""), "--name is required"),
+        (JUDGE_ARGS.replace("--cwd|{c}|", ""), "--cwd is required"),
+        (JUDGE_ARGS.replace("--transcript-root|{t}|", ""), "--transcript-root is required"),
+        (with("--records|{r}"), "--records was given twice"),
+        (with("--name|seat"), "--name was given twice"),
+        (with("--cwd|{c}"), "--cwd was given twice"),
+        (with("--transcript-root|{t}"), "--transcript-root was given twice"),
+        (with("--now-ms|1794873600000"), "--now-ms was given twice"),
+        (with("--utc-offset|+00:00|--utc-offset|+00:00"), "--utc-offset was given twice"),
+        (with("--bogus|x"), "unknown option \"--bogus\""),
+        (with("stray"), "unknown option \"stray\""),
+        (with("--records"), "--records is missing its value"),
+        (with("--name"), "--name is missing its value"),
+        (with("--marks|{r}"), "unknown option \"--marks\""),
+        (with("--provider|aa"), "unknown option \"--provider\""),
+    ];
     // A relative or empty records file, cwd or transcript root; a bad offset; a clock that is refused.
-    for k in ["{r}", "{c}", "{t}"] {
-        cases.extend(["rel", ""].map(|v| JUDGE_ARGS.replace(k, v)));
+    for (k, why) in [("{r}", "--records must be an absolute path"), ("{c}", "--cwd must be an absolute path"), ("{t}", "--transcript-root must be an absolute path")] {
+        cases.extend(["rel", ""].map(|v| (JUDGE_ARGS.replace(k, v), why)));
     }
-    cases.extend(["", "5", "+15:00", "+05:60", "05:00", "+5:00", "+05:0", "-15:00", "+05:00 "].map(|o| format!("{JUDGE_ARGS}|--utc-offset|{o}")));
-    cases.extend(["", "-1", "+5", " 5", "1.5", "12x", "253401609599001", "99999999999999999999999"].map(|n| JUDGE_ARGS.replace(NOW, n)));
-    for c in &cases {
-        usage(&s.run(c));
+    cases.extend(["", "5", "+15:00", "+05:60", "05:00", "+5:00", "+05:0", "-15:00", "+05:00 "].map(|o| (with(&format!("--utc-offset|{o}")), "--utc-offset must be +HH:MM or -HH:MM, HH 00 to 14 and MM 00 to 59")));
+    cases.extend([("", "--now-ms must be digits"), ("-1", "--now-ms must be digits"), ("+5", "--now-ms must be digits"), (" 5", "--now-ms must be digits"), ("1.5", "--now-ms must be digits"), ("12x", "--now-ms must be digits"), ("253401609599001", "--now-ms must be at most 253401609599000"), ("99999999999999999999999", "--now-ms must be at most 253401609599000")].map(|(n, why)| (JUDGE_ARGS.replace(NOW, n), why)));
+    for (c, why) in &cases {
+        said(&s.run(c), 2, "", &format!("harness: error: {why}\n{USAGE}"));
     }
     assert_eq!(s.0.names(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn judge_refuses_a_cwd_whose_real_path_is_not_utf8() {
+    let s = Seat::new(&bound(Some("claude")));
+    let odd = s.0.0.join(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"));
+    fs::create_dir(&odd).unwrap();
+    std::os::unix::fs::symlink(&odd, s.0.0.join("link")).unwrap();
+    said(&s.run(&JUDGE_ARGS.replace("{c}", &s.0.at("link"))), 3, "", &no("--cwd is not UTF-8"));
 }

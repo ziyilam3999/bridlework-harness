@@ -291,16 +291,19 @@ fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
         println!("judge=hold reason={why}");
         9
     };
-    let Some((verdict, text)) = judged else { return not_a_limit() };
+    let (limit, text) = match judged {
+        None | Some((Verdict::Other, _)) => return not_a_limit(),
+        Some((Verdict::Limit(x), text)) => (Some(x), text),
+        Some((Verdict::Unknown, text)) => (None, text),
+    };
     let Some(p @ ("claude" | "zai")) = l.provider.as_deref() else { return hold("no-provider".into()) };
-    match verdict {
-        Verdict::Limit(x) if x.scope == "provider" => {
+    match limit {
+        Some(x) if x.scope == "provider" => {
             println!("judge=limit provider={p} code={} until={}", x.code, x.resets.map_or_else(|| "unknown".to_string(), fmt_utc));
             0
         }
-        Verdict::Limit(_) => hold("fable".into()),
-        Verdict::Unknown => hold(format!("unknown-text text={text}")),
-        Verdict::Other => not_a_limit(),
+        Some(_) => hold("fable".into()),
+        None => hold(format!("unknown-text text={text}")),
     }
 }
 
