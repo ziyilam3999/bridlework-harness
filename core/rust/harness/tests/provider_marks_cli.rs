@@ -547,9 +547,8 @@ fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
         let spec = if offset.is_empty() { JUDGE_ARGS.to_string() } else { format!("{JUDGE_ARGS}|--utc-offset|{offset}") };
         // Without --marks no name is added in the two folders; with it exit 0 adds the marks file with its row, and nothing else is added.
         let f: Vec<&str> = want.split_whitespace().map(|w| w.split_once('=').unwrap_or(("", w)).1).collect();
-        let row = (code == 0).then(|| out_row(f[1], f[3], f[2]));
         let err = if code == 6 { NOT_A_LIMIT } else { "" };
-        judged(&s, &spec, "", (code, &want, err), (code, &want, err), row.as_deref());
+        judged(&s, &spec, "", (code, &want, err), (code, &want, err), (code == 0).then(|| out_row(f[1], f[3], f[2])).as_deref());
     }
 }
 
@@ -681,8 +680,7 @@ fn judge_usage_refusals_exit_2_and_write_nothing() {
         (with("stray"), "unknown option \"stray\""),
         (with("--records"), "--records is missing its value"),
         (with("--name"), "--name is missing its value"),
-        (with("--marks|records"), "--marks must be an absolute path"),
-        (with("--marks|"), "--marks must be an absolute path"),
+        (with("--marks|records"), "--marks must be an absolute path"), (with("--marks|"), "--marks must be an absolute path"),
         (with("--marks|{r}|--marks|{r}"), "--marks was given twice"),
         (with("--provider|aa"), "unknown option \"--provider\""),
     ];
@@ -738,7 +736,6 @@ fn judge_reads_the_reset_as_of_the_time_the_transcript_was_last_written() {
     // A Claude clock time between the stop and now is read on the day of the stop, a date before the stop in the next year, and a Fable text with a
     // passed reset is fable. The stop is the earlier of the last write and now: a reset 1 second after now is a limit and one equal to now
     // has passed, for a write an hour before now, now and 5 seconds after now. With the last, a reset 1 second more than 8 days after now is unknown.
-    let (ahead, passed) = (limit("zai", "1310", "2026-11-17T00:00:01Z"), out_row("zai", "2026-11-17T00:00:01Z", "1310"));
     for (records, lines, written, out, row) in [
         (zai.clone(), z("2026-11-17 07:30:00"), STOP, hold("reset-passed"), None),
         (zai.clone(), z("2026-11-17 06:59:59"), STOP, hold("reset-passed"), None),
@@ -749,9 +746,9 @@ fn judge_reads_the_reset_as_of_the_time_the_transcript_was_last_written() {
         (claude.clone(), text(ERR, "You've hit your weekly limit · resets 11:30pm (UTC)"), STOP, hold("reset-passed"), None),
         (claude.clone(), text(ERR, "You've hit your weekly limit · resets Nov 16 at 10pm (UTC)"), STOP, limit("claude", "weekly", "unknown"), Some(out_row("claude", "unknown", "weekly"))),
         (claude, text(ERR, "You've hit your Fable 5 limit · resets 11:30pm (UTC)"), STOP, hold("fable"), None),
-        (zai.clone(), z("2026-11-17 08:00:01"), STOP, ahead.clone(), Some(passed.clone())),
-        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS, ahead.clone(), Some(passed.clone())),
-        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS + 5000, ahead, Some(passed)),
+        (zai.clone(), z("2026-11-17 08:00:01"), STOP, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
+        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
+        (zai.clone(), z("2026-11-17 08:00:01"), NOW_MS + 5000, limit("zai", "1310", "2026-11-17T00:00:01Z"), Some(out_row("zai", "2026-11-17T00:00:01Z", "1310"))),
         (zai.clone(), z("2026-11-17 08:00:00"), STOP, hold("reset-passed"), None),
         (zai.clone(), z("2026-11-17 08:00:00"), NOW_MS, hold("reset-passed"), None),
         (zai.clone(), z("2026-11-17 08:00:00"), NOW_MS + 5000, hold("reset-passed"), None),
@@ -762,33 +759,37 @@ fn judge_reads_the_reset_as_of_the_time_the_transcript_was_last_written() {
         let code = if row.is_some() { 0 } else { 9 };
         judged(&s, &spec, "", (code, &out, ""), (code, &out, ""), row.as_deref());
     }
+    // session limit-check reads the text as of its clock: a reset equal to the clock is printed as unknown, where judge holds reset-passed.
+    let s = Seat::new(&bound(Some("zai")));
+    timed(&s, &z("2026-11-17 08:00:00"), STOP);
+    said(&Command::new(BIN).args(["session", "limit-check", "--transcript"]).arg(s.1.join(format!("{SID}.jsonl"))).args(["--provider", "zai", "--now-ms", NOW]).stdin(Stdio::null()).output().unwrap(), 0, "class=limit provider=zai scope=provider code=1310 resets=unknown text=[1310] Weekly/Monthly Limit Exhausted, resume after 2026-11-17 08:00:00\n", "");
 }
 
 #[test]
 fn judge_with_marks_marks_the_provider_out_unless_the_seat_is_stale() {
-    let zai = bound(Some("zai"));
     let at = |p: &str, ms: u64| back_row(p).replace(NOW, &ms.to_string());
-    let (own, lines) = (out_row("zai", "2026-11-18T00:00:00Z", "1310"), text(ERR, ZAI_5H));
-    let (line, row) = (limit("zai", "1308", "2026-11-17T04:00:00Z"), out_row("zai", "2026-11-17T04:00:00Z", "1308"));
-    // A back row of the provider with its ts_ms at or after the stop, wherever it stands in the file, makes the seat stale. 1 ms before
-    // the stop, another provider after it, or only an out row: the provider is marked out.
-    for (rows, stale) in [
-        (at("zai", STOP - 1), false),
-        (at("zai", STOP), true),
-        (at("zai", STOP + 1), true),
-        (at("claude", STOP + 1), false),
-        (own.clone(), false),
-        (format!("{}{own}", at("zai", STOP)), true),
-        (format!("{own}{}", at("zai", STOP)), true),
-        (format!("{}{}", at("zai", STOP), at("zai", STOP - 1)), true),
-    ] {
-        let s = Seat::new(&zai);
-        timed(&s, &lines, STOP);
-        let (with, after) = if stale { (hold("stale"), rows.clone()) } else { (line.clone(), format!("{rows}{row}")) };
-        judged(&s, JUDGE_ARGS, &rows, (0, &line, ""), (if stale { 9 } else { 0 }, &with, ""), Some(&after));
+    let own = out_row("zai", "2026-11-18T00:00:00Z", "1310");
+    // A back row of the provider with its ts_ms at or after the stop, wherever it stands in the file, makes the seat stale, over a limit whose
+    // reset is known and over one whose reset is unknown. 1 ms before the stop, another provider after it, or only an out row: the provider is marked out.
+    for (lines, line, row) in [(text(ERR, ZAI_5H), limit("zai", "1308", "2026-11-17T04:00:00Z"), out_row("zai", "2026-11-17T04:00:00Z", "1308")), (text(ERR, "[1113] The balance is empty"), limit("zai", "1113", "unknown"), out_row("zai", "unknown", "1113"))] {
+        for (rows, stale) in [
+            (at("zai", STOP - 1), false),
+            (at("zai", STOP), true),
+            (at("zai", STOP + 1), true),
+            (at("claude", STOP + 1), false),
+            (own.clone(), false),
+            (format!("{}{own}", at("zai", STOP)), true),
+            (format!("{own}{}", at("zai", STOP)), true),
+            (format!("{}{}", at("zai", STOP), at("zai", STOP - 1)), true),
+        ] {
+            let s = Seat::new(&bound(Some("zai")));
+            timed(&s, &lines, STOP);
+            let (with, after) = if stale { (hold("stale"), rows.clone()) } else { (line.clone(), format!("{rows}{row}")) };
+            judged(&s, JUDGE_ARGS, &rows, (0, &line, ""), (if stale { 9 } else { 0 }, &with, ""), Some(&after));
+        }
     }
     // A passed reset with a back row at the stop: reset-passed.
-    let s = Seat::new(&zai);
+    let s = Seat::new(&bound(Some("zai")));
     timed(&s, &text(ERR, "[1310] Weekly/Monthly Limit Exhausted, resume after 2026-11-17 07:30:00"), STOP);
     let (rows, passed) = (at("zai", STOP), hold("reset-passed"));
     judged(&s, JUDGE_ARGS, &rows, (9, &passed, ""), (9, &passed, ""), Some(&rows));
@@ -806,8 +807,7 @@ fn judge_with_marks_refuses_a_marks_file_it_cannot_read_or_write_and_a_time_befo
         let s = Seat::new(&records);
         timed(&s, &lines, STOP);
         for (rows, why) in [("{\"v\":9}\n", "line 1 is not a marks row"), ("{\"v\":9}", "the marks file ends in a torn line")] {
-            let refused = no(&format!("marks file: {why}"));
-            judged(&s, JUDGE_ARGS, rows, (code, &out, err), (3, "", &refused), Some(rows));
+            judged(&s, JUDGE_ARGS, rows, (code, &out, err), (3, "", &no(&format!("marks file: {why}"))), Some(rows));
         }
     }
     // A link, a folder and a missing folder: the causes `pick` gives.
