@@ -1,14 +1,16 @@
-//! `harness provider out|back|pick`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
-//! says which of two providers is not out. See docs/provider-marks.md. Exit 0 the row is written or the answer printed, 2 usage,
-//! 3 the marks file is refused or the write failed, 8 both providers are out. No provider is called.
-use super::{jstr, now_ms, provider_ok, write_locked};
+//! `harness provider out|back|pick|judge`: `out` and `back` append one row to the marks file under its exclusive lock, `pick` reads it and
+//! says which of two providers is not out, `judge` goes from a seat name to its provider and its limit. See docs/provider-marks.md.
+//! Exit 0 the row is written, the pick is printed or judge found a limit of scope provider, 2 usage, 3 a file, the launch or --cwd is
+//! refused or the write failed, 6 judge: not a limit, 8 both providers are out, 9 judge: a hold. No provider is called.
+use super::{jstr, now_ms, provider_ok, read_launches, write_locked};
+use crate::limit_check::{fmt_utc, judge_open, parse_offset, Verdict};
 use crate::open_flags::OPEN_NOFOLLOW_NONBLOCK;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]";
+const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]";
 /// The largest `--now-ms` taken and the largest `ts_ms` read, the bound of `session limit-check`.
 const MAX_NOW_MS: u64 = 253_401_609_599_000;
 const DAY_MS: i128 = 86_400_000;
@@ -103,7 +105,7 @@ fn clock(v: &[(&str, &str)]) -> Result<u64, String> {
     }
 }
 
-/// Open the marks file without following a link at its last step and refuse what is not a regular file; `make` lets a missing file be made.
+/// Open a marks file, records file or transcript without following a link at its last step and refuse what is not a regular file; `make` lets a missing file be made.
 fn open_marks(path: &Path, make: bool) -> Result<File, String> {
     if std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
         return Err("the path is a link".into());
@@ -234,20 +236,92 @@ fn pick_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
     0
 }
 
-/// `harness provider out|back|pick ...`: `out` marks a provider that hit its usage limit, `back` one that is available again, `pick` says
-/// which of two is not out.
+/// `harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>]
+/// [--now-ms <n>]`: the newest launch of the name, the provider of its record and the verdict of its transcript. Exit 0 a limit of scope provider, 6 not a limit,
+/// 9 hold, 2 usage, 3 refused. It writes nothing.
+fn judge_cmd(rest: &[String], usage_err: &dyn Fn(&str) -> i32) -> i32 {
+    let parsed = take(rest, &["records", "name", "cwd", "transcript-root", "utc-offset", "now-ms"], &["records", "name", "cwd", "transcript-root"]).and_then(|v| -> Result<_, String> {
+        let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
+        for k in ["records", "cwd", "transcript-root"] {
+            if !Path::new(get(k)).is_absolute() {
+                return Err(format!("--{k} must be an absolute path"));
+            }
+        }
+        let offset = match v.iter().find(|&&(n, _)| n == "utc-offset") {
+            Some((_, t)) => Some(parse_offset(t).ok_or("--utc-offset must be +HH:MM or -HH:MM, HH 00 to 14 and MM 00 to 59")?),
+            None => None,
+        };
+        Ok((get("records"), get("name"), get("cwd"), get("transcript-root"), offset, clock(&v)? as i128))
+    });
+    let (records, name, cwd, root, offset, now) = match parsed {
+        Ok(x) => x,
+        Err(m) => return usage_err(&m),
+    };
+    let refused = |why: String| {
+        eprintln!("harness: provider judge refused: {why}");
+        3
+    };
+    // `open_marks` refuses a link, a folder and a fifo before `read_launches` opens the path again.
+    let launches = match open_marks(Path::new(records), false).and_then(|_| read_launches(Path::new(records))).map_err(|w| format!("records file: {w}")) {
+        Ok(l) => l,
+        Err(why) => return refused(why),
+    };
+    // `max_by_key` keeps the last row among those with the largest `ts_ms`.
+    let Some(l) = launches.iter().filter(|l| l.name == name).max_by_key(|l| l.ts_ms) else { return refused("records file: no launch row of the name".into()) };
+    if l.state != "bound" {
+        return refused(format!("records file: the newest launch of the name is {}, not bound", l.state));
+    }
+    let real = match std::fs::canonicalize(cwd) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => return refused("--cwd is a file, not a folder".into()),
+        Err(e) => return refused(format!("--cwd is missing or cannot be read: {}", e.kind())),
+    };
+    let Some(real) = real.to_str() else { return refused("--cwd is not UTF-8".into()) };
+    let flat: String = real.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let transcript = Path::new(root).join(format!("{flat}/{}.jsonl", l.session_id.as_deref().unwrap_or_default()));
+    let judged = match open_marks(&transcript, false).map_err(|w| format!("transcript: {w}")).and_then(|f| judge_open(f, l.provider.as_deref().unwrap_or(""), offset, now).map_err(|w| format!("transcript: {w}"))) {
+        Ok(j) => j,
+        Err(why) => return refused(why),
+    };
+    let not_a_limit = || {
+        eprintln!("harness: provider judge: reason=not-a-limit");
+        6
+    };
+    let hold = |why: String| {
+        println!("judge=hold reason={why}");
+        9
+    };
+    let (limit, text) = match judged {
+        None | Some((Verdict::Other, _)) => return not_a_limit(),
+        Some((Verdict::Limit(x), text)) => (Some(x), text),
+        Some((Verdict::Unknown, text)) => (None, text),
+    };
+    let Some(p @ ("claude" | "zai")) = l.provider.as_deref() else { return hold("no-provider".into()) };
+    match limit {
+        Some(x) if x.scope == "provider" => {
+            println!("judge=limit provider={p} code={} until={}", x.code, x.resets.map_or_else(|| "unknown".to_string(), fmt_utc));
+            0
+        }
+        Some(_) => hold("fable".into()),
+        None => hold(format!("unknown-text text={text}")),
+    }
+}
+
+/// `harness provider out|back|pick|judge ...`: `out` marks a provider that hit its usage limit, `back` one that is available again, `pick`
+/// says which of two is not out, `judge` whether a seat hit the limit of its provider.
 pub fn provider_cmd(a: &[String]) -> i32 {
     let usage_err = |m: &str| {
         eprintln!("harness: error: {m}");
         eprintln!("{USAGE}");
         2
     };
-    let Some((verb, rest)) = a.split_first() else { return usage_err("the verb out, back or pick is required") };
+    let Some((verb, rest)) = a.split_first() else { return usage_err("the verb out, back, pick or judge is required") };
     let (out, flags, needed): (bool, &[&str], &[&str]) = match verb.as_str() {
         "out" => (true, &["marks", "provider", "until", "code", "now-ms"], &["marks", "provider", "until", "code"]),
         "back" => (false, &["marks", "provider", "now-ms"], &["marks", "provider"]),
         "pick" => return pick_cmd(rest, &usage_err),
-        _ => return usage_err(&format!("the verb is out, back or pick, not {verb:?}")),
+        "judge" => return judge_cmd(rest, &usage_err),
+        _ => return usage_err(&format!("the verb is out, back, pick or judge, not {verb:?}")),
     };
     let parsed = take(rest, flags, needed).and_then(|v| -> Result<_, String> {
         let get = |k: &str| v.iter().find(|&&(n, _)| n == k).map_or("", |(_, x)| *x);
