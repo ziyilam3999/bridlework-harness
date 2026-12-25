@@ -431,7 +431,7 @@ pub(crate) fn my_uid() -> Result<u32, String> {
     Ok(uid)
 }
 
-/// Process-wide call count, the third part of the uid temp name: two calls that read the same nanosecond still get different names.
+/// Process-wide call count, the last part of the uid temp name: two calls that read the same clock value still get different names.
 static UID_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Ensure the deaths folder exists and passes every check (decision 8): created 0700 when missing,
@@ -875,7 +875,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Threads that ask `my_uid` together each get a temp name of their own: the count is its third part.
+    /// 8 threads ask `my_uid` together, 200 times each: each answer is Ok and the owner of a folder the test made.
     #[test]
     fn my_uid_answers_threads_that_ask_together() {
         let dir = tmp();
