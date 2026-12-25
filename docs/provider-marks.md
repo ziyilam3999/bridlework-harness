@@ -8,6 +8,7 @@
 harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]
 harness provider back --marks <abs file> --provider <name> [--now-ms <n>]
 harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]
+harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]
 ```
 
 | Flag | Meaning |
@@ -35,14 +36,21 @@ A call of `out` or `back` that exits 0 appends one line under the exclusive lock
 
 `harness provider pick` reads the marks file whole under its exclusive lock, writes nothing and makes no file: a missing file and an empty file hold no marks. A provider is out while one of its `out` rows after its last `back` row has not ended: a known end is over when its second is reached, an unknown end lasts until a `back` row, and rows of another provider change nothing. With the preferred provider in, exit 0 prints `provider=<p> basis=preferred`; with it out and the other in, exit 0 prints `provider=<o> basis=fallback out=<p> until=<t> code=<c>` for its row that ends last (unknown after each known one, on a tie the later row). With both out, exit 8 leaves stdout empty and prints `harness: provider pick: both are out: <p> until=<t> code=<c>, <o> until=<t> code=<c>` on stderr.
 
+## Judge
+
+`harness provider judge` reads the launch records and one transcript, writes nothing and calls no provider. The launch is the newest record of `--name` (the largest `ts_ms`, the later row on a tie) and it is bound; its transcript is `<transcript-root>/<the real path of --cwd, each character that is not an ASCII letter or digit as ->/<session id>.jsonl`. The provider is the one of the record and the verdict is the one of `session limit-check`. A hold names `no-provider`, `unknown-text text=<text>` or `fable`, in that order.
+
 ## Exit codes
 
 | exit | meaning | stdout | stderr |
 |---|---|---|---|
-| 0 | `out` or `back`: the row is written; `pick`: the answer | the line | empty |
-| 2 | usage: another verb, a missing, repeated or unknown flag, a relative `--marks`, a bad `--provider`, `--code`, `--until` or `--now-ms`; for `pick` a bad `--prefer` or `--other`, or the same name twice | empty | `harness: error: <what is wrong>`, then the three usage lines |
+| 0 | `out` or `back`: the row is written; `pick`: the answer; `judge`: a limit of scope provider | the line; `judge`: `judge=limit provider=<p> code=<c> until=<reset or unknown>` | empty |
+| 2 | usage: another verb, a missing, repeated or unknown flag, a relative `--marks`, a bad `--provider`, `--code`, `--until` or `--now-ms`; for `pick` a bad `--prefer` or `--other`, or the same name twice; for `judge` a relative `--records`, `--cwd` or `--transcript-root`, or a bad `--utc-offset` | empty | `harness: error: <what is wrong>`, then the four usage lines |
 | 3 | the marks file is refused: a link at the last step of the path (a broken one too), a folder or another file that is not regular, a file that cannot be opened, a missing folder, a last line with no line end | empty | `harness: provider <verb> refused: marks file: <cause>` |
+| 3 | `judge` also refuses a records file or a transcript that is missing, a link, a folder or a fifo, a line their readers refuse, a name with no launch row, a newest launch that is not bound, and a `--cwd` that is missing or a file | empty | `harness: provider judge refused: <cause>` |
 | 3 | `pick` also refuses a file over 1048576 bytes, and a line that is not byte for byte what `out` or `back` writes for values they take at its `ts_ms` | empty | `harness: provider pick refused: marks file: the marks file is over 1048576 bytes`, or `harness: provider pick refused: marks file: line <n> is not a marks row` |
 | 8 | `pick`: both providers are out | empty | `harness: provider pick: both are out: <p> until=<t> code=<c>, <o> until=<t> code=<c>` |
+| 6 | `judge`: no error row, a recovered seat or another error | empty | `harness: provider judge: reason=not-a-limit` |
+| 9 | `judge`: a hold: the record has no provider or one other than `claude` or `zai`, the text is unknown, or the limit is of scope fable | `judge=hold reason=<why>` | empty |
 
 Exit 2 writes nothing. Exit 3 of `out` or `back` stops before the row's write, or comes from that write or its sync; `pick` writes no row.

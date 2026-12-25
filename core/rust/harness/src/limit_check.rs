@@ -329,7 +329,7 @@ fn days_in_month(y: i128, m: i128) -> i128 {
     }
 }
 
-fn fmt_utc(sec: i128) -> String {
+pub(crate) fn fmt_utc(sec: i128) -> String {
     let (y, m, d) = civil_from_days(sec.div_euclid(86400));
     let s = sec.rem_euclid(86400);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, (s % 3600) / 60, s % 60)
@@ -443,10 +443,10 @@ fn zai_reset(text: &str, now_ms: i128) -> Option<i128> {
 
 // ---- shapes ----
 
-struct Limit {
-    scope: &'static str,
-    code: &'static str,
-    resets: Option<i128>,
+pub(crate) struct Limit {
+    pub(crate) scope: &'static str,
+    pub(crate) code: &'static str,
+    pub(crate) resets: Option<i128>,
 }
 
 /// The model name of a `You've hit your <name> limit` or `You've reached your <name> limit` text.
@@ -498,10 +498,19 @@ fn has_marker(text: &str) -> bool {
         || ["[1310]", "[1113]", "[1308]", "Limit Exhausted", "Usage limit reached for 5 hour"].iter().any(|m| text.contains(m))
 }
 
-enum Verdict {
+pub(crate) enum Verdict {
     Limit(Limit),
     Other,
     Unknown,
+}
+
+/// For `provider judge`: the verdict on the last error row of the open transcript `f`, with the text `limit-check` prints. `Ok(None)` is no
+/// error row or a recovered seat; `Err` is a transcript `limit-check` refuses.
+pub(crate) fn judge_open(f: std::fs::File, provider: &str, offset_s: Option<i128>, now_ms: i128) -> Result<Option<(Verdict, String)>, String> {
+    match read_rows(std::io::BufReader::new(f))? {
+        Found::NoError | Found::Recovered => Ok(None),
+        Found::Last(r) => Ok(Some((classify(&r, provider, offset_s, now_ms), short_text(r.text.as_deref().unwrap_or(""))))),
+    }
 }
 
 fn classify(row: &ErrorRow, provider: &str, offset_s: Option<i128>, now_ms: i128) -> Verdict {
@@ -534,7 +543,7 @@ fn status_code(row: &ErrorRow) -> String {
 }
 
 /// `+HH:MM` or `-HH:MM`: HH 00 to 14, MM 00 to 59. The offset in seconds.
-fn parse_offset(t: &str) -> Option<i128> {
+pub(crate) fn parse_offset(t: &str) -> Option<i128> {
     let b = t.as_bytes();
     if !t.is_ascii() || b.len() != 6 || b[3] != b':' || !matches!(b[0], b'+' | b'-') {
         return None;

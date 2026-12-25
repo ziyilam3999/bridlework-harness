@@ -1,4 +1,5 @@
-//! `harness provider out|back|pick`: real binary, a marks file made at run time by `out`, `back` or the test, made-up provider names.
+//! `harness provider out|back|pick|judge`: real binary, a marks file made at run time by `out`, `back` or the test, made-up provider names; for
+//! `judge` made-up launch records and transcripts.
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -14,7 +15,7 @@ const NOW: &str = "1794873600000";
 /// The words after `harness provider` of a valid call, split on `|`; `{m}` is the marks file.
 const OUT_ARGS: &str = "out|--marks|{m}|--provider|aa|--until|2026-11-17T12:00:00Z|--code|1308|--now-ms|1794873600000";
 const BACK_ARGS: &str = "back|--marks|{m}|--provider|aa|--now-ms|1794873600000";
-const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n";
+const USAGE: &str = "usage: harness provider out --marks <abs file> --provider <name> --until <YYYY-MM-DDTHH:MM:SSZ|unknown> --code <token> [--now-ms <n>]\n       harness provider back --marks <abs file> --provider <name> [--now-ms <n>]\n       harness provider pick --marks <abs file> --prefer <name> --other <name> [--now-ms <n>]\n       harness provider judge --records <abs file> --name <seat name> --cwd <abs dir> --transcript-root <abs dir> [--utc-offset <+HH:MM|-HH:MM>] [--now-ms <n>]\n";
 const OUT: &str = "{\"v\":1,\"kind\":\"out\",\"ts_ms\":1794873600000,\"provider\":\"aa\",\"until\":\"2026-11-17T12:00:00Z\",\"code\":\"1308\"}\n";
 const BACK: &str = "{\"v\":1,\"kind\":\"back\",\"ts_ms\":1794873600000,\"provider\":\"aa\"}\n";
 const PICK_ARGS: &str = "pick|--marks|{m}|--prefer|aa|--other|bb|--now-ms|1794873600000";
@@ -64,7 +65,7 @@ fn ok(o: &Output, line: &str) {
     assert!(o.stderr.is_empty(), "{}", show(o));
 }
 
-/// Exit 2: one `harness: error:` line with a reason, then the three usage lines; stdout empty.
+/// Exit 2: one `harness: error:` line with a reason, then the four usage lines; stdout empty.
 fn usage(o: &Output) {
     assert_eq!(o.status.code(), Some(2), "{}", show(o));
     assert!(o.stdout.is_empty(), "{}", show(o));
@@ -429,4 +430,229 @@ fn eight_writers_wait_for_the_lock_and_then_leave_eight_whole_rows() {
     rows.sort();
     let want: Vec<String> = (0..8).map(|i| format!("{{\"v\":1,\"kind\":\"back\",\"ts_ms\":1794873600000,\"provider\":\"w{i}\"}}")).collect();
     assert_eq!(rows, want);
+}
+
+const JUDGE_ARGS: &str = "judge|--records|{r}|--name|seat|--cwd|{c}|--transcript-root|{t}|--now-ms|1794873600000";
+/// Two session ids: the newest launch of `seat` is bound to SID.
+const SID: &str = "019f3c2a-7b1d-7c3e-8a90-123456789012";
+const SID_OLD: &str = "019f3c2a-7b1d-7c3e-8a90-123456789013";
+const NOT_A_LIMIT: &str = "harness: provider judge: reason=not-a-limit\n";
+/// The start of a transcript line that is an error row of status 429 `rate_limit`, and of one that is no error row; the text follows.
+const ERR: &str = "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiErrorStatus\":429,\"error\":\"rate_limit\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"";
+const PLAIN: &str = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"";
+/// Made-up z.ai texts: the 5 hour window and the weekly limit, each naming a reset read at +08:00.
+const ZAI_5H: &str = "[1308] Usage limit reached for 5 hour window, try after 2026-11-17 12:00:00";
+const ZAI_WEEKLY: &str = "[1310] Weekly/Monthly Limit Exhausted, resume after 2026-11-23 12:00:00";
+
+/// One transcript line: `head`, the text `t` and the close of the row.
+fn text(head: &str, t: &str) -> String {
+    format!("{head}{t}\"}}]}}}}\n")
+}
+
+/// A `launch` row of `seat` for the run `run` at the epoch millisecond `ts`, with a provider when `p` is `Some`.
+fn launch(ts: &str, run: &str, p: Option<&str>) -> String {
+    format!("{{\"v\":1,\"kind\":\"launch\",\"ts_ms\":{ts},\"run_id\":\"{run}\",\"name\":\"seat\",\"role\":\"exec\",\"brief_sha256\":\"{}\",\"owner\":\"orchestration\"{}}}\n", "a".repeat(64), p.map_or(String::new(), |p| format!(",\"provider\":\"{p}\"")))
+}
+
+/// The `launch_ids` row that binds `run` to the session `sid` at `ts`.
+fn ids(ts: &str, run: &str, sid: &str) -> String {
+    format!("{{\"v\":1,\"kind\":\"launch_ids\",\"ts_ms\":{ts},\"run_id\":\"{run}\",\"session_id\":\"{sid}\",\"short_id\":\"abc123\"}}\n")
+}
+
+/// A bound launch of `seat` with the provider `p` (none when `None`): its row and its ids row at NOW.
+fn bound(p: Option<&str>) -> String {
+    format!("{}{}", launch(NOW, "r1", p), ids(NOW, "r1", SID))
+}
+
+/// A seat for judge: the scratch, and the folder of the transcripts: under the transcript root, the real path of the link `cwd` (it points at the
+/// folder `wé.1_a`) with each character that is not an ASCII letter or digit as `-`.
+struct Seat(Scratch, PathBuf);
+
+impl Seat {
+    fn new(records: &str) -> Seat {
+        let d = Scratch::new();
+        fs::create_dir(d.0.join("wé.1_a")).unwrap();
+        std::os::unix::fs::symlink("wé.1_a", d.0.join("cwd")).unwrap();
+        fs::write(d.at("records"), records).unwrap();
+        let flat: String = fs::canonicalize(d.0.join("wé.1_a")).unwrap().to_str().unwrap().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        assert!(flat.ends_with("-w--1-a"), "{flat}");
+        fs::create_dir_all(d.0.join("root").join(&flat)).unwrap();
+        let dir = d.0.join("root").join(flat);
+        Seat(d, dir)
+    }
+    /// Run `harness provider judge` with the words of `spec`, `{r}`, `{c}` and `{t}` replaced.
+    fn run(&self, spec: &str) -> Output {
+        let words: Vec<String> = spec.replace("{r}", &self.0.at("records")).replace("{c}", &self.0.at("cwd")).replace("{t}", &self.0.at("root")).split('|').map(str::to_string).collect();
+        Command::new(BIN).arg("provider").args(words).stdin(Stdio::null()).output().unwrap()
+    }
+}
+
+/// Exit code, stdout and stderr whole.
+fn said(o: &Output, code: i32, out: &str, err: &str) {
+    assert_eq!(whole(o), (Some(code), out.into(), err.into()), "{}", show(o));
+}
+fn limit(p: &str, c: &str, until: &str) -> String {
+    format!("judge=limit provider={p} code={c} until={until}\n")
+}
+fn hold(reason: &str) -> String {
+    format!("judge=hold reason={reason}\n")
+}
+fn no(why: &str) -> String {
+    format!("harness: provider judge refused: {why}\n")
+}
+
+#[test]
+fn judge_names_the_limit_of_the_launch_by_the_text_of_its_transcript() {
+    let (claude, zai, aa, none) = (bound(Some("claude")), bound(Some("zai")), bound(Some("aa")), bound(None));
+    let weekly = "You've hit your weekly limit · resets 3am (UTC)";
+    let busy = text(ERR, "The server is busy, try later");
+    // Each made-up text with its exact line; the reset of a Claude text needs --utc-offset, without it the reset is unknown.
+    for (records, lines, offset, code, want) in [
+        (zai.clone(), text(ERR, ZAI_5H), "", 0, limit("zai", "1308", "2026-11-17T04:00:00Z")),
+        (zai.clone(), text(ERR, ZAI_WEEKLY), "", 0, limit("zai", "1310", "2026-11-23T04:00:00Z")),
+        (zai.clone(), text(ERR, "[1113] The balance is empty"), "", 0, limit("zai", "1113", "unknown")),
+        (claude.clone(), text(ERR, weekly), "+00:00", 0, limit("claude", "weekly", "2026-11-17T03:00:00Z")),
+        (claude.clone(), text(ERR, weekly), "", 0, limit("claude", "weekly", "unknown")),
+        (claude.clone(), text(ERR, "You've hit your session limit · resets 5am (America/New_York)"), "", 0, limit("claude", "session", "unknown")),
+        (claude.clone(), text(ERR, "You've hit your Opus limit · resets 7pm (America/New_York)"), "-05:00", 0, limit("claude", "model", "2026-11-18T00:00:00Z")),
+        (claude.clone(), text(ERR, "You've hit your Fable 5 limit · resets 7pm (UTC)"), "+00:00", 9, hold("fable")),
+        (claude.clone(), busy.clone(), "", 9, hold("unknown-text text=The server is busy, try later")),
+        // A z.ai text on a claude seat.
+        (claude.clone(), text(ERR, ZAI_5H), "", 9, hold(&format!("unknown-text text={ZAI_5H}"))),
+        // A provider other than claude or zai, or none: no-provider before the text is judged.
+        (aa.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
+        (aa.clone(), busy, "", 9, hold("no-provider")),
+        (none.clone(), text(ERR, ZAI_5H), "", 9, hold("no-provider")),
+        // No error row, a recovered seat and another error: exit 6 before the provider is looked at.
+        (claude.clone(), text(PLAIN, "go on"), "", 6, String::new()),
+        (none, text(PLAIN, "go on"), "", 6, String::new()),
+        (aa, format!("{}{}", text(ERR, weekly), text(PLAIN, "done")), "", 6, String::new()),
+        (claude, "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"apiErrorStatus\":500,\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"The server is overloaded\"}]}}\n".to_string(), "", 6, String::new()),
+    ] {
+        let s = Seat::new(&records);
+        fs::write(s.1.join(format!("{SID}.jsonl")), lines).unwrap();
+        let spec = if offset.is_empty() { JUDGE_ARGS.to_string() } else { format!("{JUDGE_ARGS}|--utc-offset|{offset}") };
+        said(&s.run(&spec), code, &want, if code == 6 { NOT_A_LIMIT } else { "" });
+        assert_eq!(s.0.names(), ["cwd", "records", "root", "wé.1_a"], "judge wrote something");
+    }
+}
+
+#[test]
+fn judge_takes_the_newest_launch_of_the_name_and_refuses_one_that_is_not_bound() {
+    let spec = format!("{JUDGE_ARGS}|--utc-offset|+00:00");
+    let new = bound(Some("claude"));
+    let (later, old) = (launch("1794875000000", "r2", Some("claude")), format!("{}{}", launch("1794873000000", "r0", Some("claude")), ids("1794873000000", "r0", SID_OLD)));
+    let (limit_t, plain_t) = (text(ERR, "You've hit your weekly limit · resets 3am (UTC)"), text(PLAIN, "go on"));
+    let (old_file, new_file) = (format!("{SID_OLD}.jsonl"), format!("{SID}.jsonl"));
+    let won = (0, limit("claude", "weekly", "2026-11-17T03:00:00Z"), String::new());
+    let lost = (6, String::new(), NOT_A_LIMIT.to_string());
+    let tie = format!("{}{}{}{}", launch(NOW, "r1", Some("claude")), ids(NOW, "r1", SID_OLD), launch(NOW, "r2", Some("claude")), ids(NOW, "r2", SID));
+    // An older launch of the name with another session, before the newest in the file and after it; two launches with one ts_ms, the later row
+    // named by the second session; a later launch of another name.
+    for (records, old_lines, new_lines, want) in [
+        (format!("{old}{new}"), &limit_t, &plain_t, lost.clone()),
+        (format!("{old}{new}"), &plain_t, &limit_t, won.clone()),
+        (format!("{new}{old}"), &limit_t, &plain_t, lost.clone()),
+        (format!("{new}{old}"), &plain_t, &limit_t, won.clone()),
+        (tie.clone(), &plain_t, &limit_t, won.clone()),
+        (tie, &limit_t, &plain_t, lost.clone()),
+        (format!("{new}{}{}", later.replace("\"name\":\"seat\"", "\"name\":\"other\""), ids("1794875000000", "r2", SID_OLD)), &plain_t, &limit_t, won),
+    ] {
+        let s = Seat::new(&records);
+        fs::write(s.1.join(&old_file), old_lines).unwrap();
+        fs::write(s.1.join(&new_file), new_lines).unwrap();
+        said(&s.run(&spec), want.0, &want.1, &want.2);
+    }
+    // A newest launch with no ids after a bound one, one with a failure row after its ids; then a name with no row.
+    let failed = format!("{{\"v\":1,\"kind\":\"launch_failed\",\"ts_ms\":{NOW},\"run_id\":\"r2\",\"stage\":\"map\",\"reason\":\"x\"}}\n");
+    for (records, why) in [
+        (format!("{new}{later}"), "the newest launch of the name is pending, not bound"),
+        (format!("{new}{later}{}{failed}", ids("1794875000000", "r2", SID_OLD)), "the newest launch of the name is failed, not bound"),
+        (String::new(), "no launch row of the name"),
+    ] {
+        let s = Seat::new(&records);
+        fs::write(s.1.join(&new_file), &limit_t).unwrap();
+        said(&s.run(&spec), 3, "", &no(&format!("records file: {why}")));
+    }
+    let s = Seat::new(&format!("{new}{}{}", later.replace("\"name\":\"seat\"", "\"name\":\"other\""), ids("1794875000000", "r2", SID_OLD)));
+    fs::write(s.1.join(&new_file), &limit_t).unwrap();
+    said(&s.run(&spec.replace("--name|seat|", "--name|nobody|")), 3, "", &no("records file: no launch row of the name"));
+}
+
+#[test]
+fn judge_refuses_a_records_file_a_cwd_or_a_transcript_it_cannot_read() {
+    let s = Seat::new(&bound(Some("claude")));
+    let (j, t) = (|n: &str| s.0.0.join(n), s.1.join(format!("{SID}.jsonl")));
+    let spec = format!("{JUDGE_ARGS}|--utc-offset|+00:00");
+    fs::write(&t, text(ERR, "You've hit your weekly limit · resets 3am (UTC)")).unwrap();
+    fs::create_dir(j("folder")).unwrap();
+    std::os::unix::fs::symlink("records", j("link")).unwrap();
+    assert!(Command::new("/usr/bin/mkfifo").arg(j("fifo")).status().unwrap().success());
+    fs::write(j("bad"), "{\"v\":2}\n").unwrap();
+    fs::write(j("torn"), "{\"v\":2}").unwrap();
+    fs::write(j("file"), "").unwrap();
+    let before = s.0.names();
+    // The records file: missing, a link, a folder, a fifo (the call ends), a line and a tail the reader refuses.
+    for (name, why) in [("none", "open: entity not found"), ("link", "the path is a link"), ("folder", "not a regular file"), ("fifo", "not a regular file"), ("bad", "line 1: `v` is not 1"), ("torn", "line 1: torn tail (no final newline)")] {
+        said(&s.run(&spec.replace("{r}", &s.0.at(name))), 3, "", &no(&format!("records file: {why}")));
+    }
+    // --cwd missing or a file.
+    for (name, why) in [("none", "--cwd is missing or cannot be read: entity not found"), ("file", "--cwd is a file, not a folder")] {
+        said(&s.run(&spec.replace("{c}", &s.0.at(name))), 3, "", &no(why));
+    }
+    // The transcript: missing, a link to a file that reads as a limit, a folder, a fifo, empty, a line limit-check refuses; for a claude seat
+    // and for a seat of another provider.
+    type Fix = fn(&PathBuf);
+    // Each fix takes the good transcript away and leaves in its place what its cause names.
+    fn swap(t: &PathBuf, make: Fix) {
+        fs::remove_file(t).unwrap();
+        make(t);
+    }
+    let fixes: [(Fix, &str); 8] = [
+        (|t| swap(t, |_| ()), "open: entity not found"),
+        (|t| swap(t, |t| { fs::write(t.with_extension("target"), text(ERR, ZAI_5H)).unwrap(); std::os::unix::fs::symlink(t.with_extension("target"), t).unwrap(); }), "the path is a link"),
+        (|t| swap(t, |t| fs::create_dir(t).unwrap()), "not a regular file"),
+        (|t| swap(t, |t| assert!(Command::new("/usr/bin/mkfifo").arg(t).status().unwrap().success())), "not a regular file"),
+        (|t| fs::write(t, "").unwrap(), "the transcript is empty"),
+        (|t| fs::write(t, "not json\n").unwrap(), "line 1 is not valid JSON"),
+        (|t| fs::write(t, [0xff, b'\n']).unwrap(), "line 1 is not valid UTF-8"),
+        (|t| fs::write(t, "[]\n").unwrap(), "line 1 is not a JSON object"),
+    ];
+    for (fix, why) in fixes {
+        for p in ["claude", "aa"] {
+            let s = Seat::new(&bound(Some(p)));
+            let t = s.1.join(format!("{SID}.jsonl"));
+            fs::write(&t, text(ERR, ZAI_5H)).unwrap();
+            fix(&t);
+            said(&s.run(&spec), 3, "", &no(&format!("transcript: {why}")));
+        }
+    }
+    // The order of the refusals: the records file before --cwd, --cwd before the transcript (this seat has none).
+    let g = Seat::new(&bound(Some("claude")));
+    said(&g.run(&spec.replace("{r}", &g.0.at("none")).replace("{c}", &g.0.at("none"))), 3, "", &no("records file: open: entity not found"));
+    said(&g.run(&spec.replace("{c}", &g.0.at("none"))), 3, "", &no("--cwd is missing or cannot be read: entity not found"));
+    said(&g.run(&spec), 3, "", &no("transcript: open: entity not found"));
+    assert_eq!(s.0.names(), before);
+}
+
+#[test]
+fn judge_usage_refusals_exit_2_and_write_nothing() {
+    let s = Seat::new(&bound(Some("claude")));
+    fs::write(s.1.join(format!("{SID}.jsonl")), text(ERR, ZAI_5H)).unwrap();
+    let before = s.0.names();
+    // Each needed flag missing; a flag given twice, an unknown flag, a stray word, a flag without its value, a flag of the other verbs.
+    let mut cases: Vec<String> = ["judge", "--records|{r}|", "--name|seat|", "--cwd|{c}|", "--transcript-root|{t}|"].iter().map(|f| JUDGE_ARGS.replace(f, "")).collect();
+    for f in ["--records|{r}|", "--name|seat|", "--cwd|{c}|", "--transcript-root|{t}|", "--now-ms|1794873600000|", "--utc-offset|+00:00|--utc-offset|+00:00", "--bogus|x", "stray", "--records", "--name", "--marks|{r}", "--provider|aa"] {
+        cases.push(format!("{JUDGE_ARGS}|{f}"));
+    }
+    // A relative or empty records file, cwd or transcript root; a bad offset; a clock that is refused.
+    for k in ["{r}", "{c}", "{t}"] {
+        cases.extend(["rel", ""].map(|v| JUDGE_ARGS.replace(k, v)));
+    }
+    cases.extend(["", "5", "+15:00", "+05:60", "05:00", "+5:00", "+05:0", "-15:00", "+05:00 "].map(|o| format!("{JUDGE_ARGS}|--utc-offset|{o}")));
+    cases.extend(["", "-1", "+5", " 5", "1.5", "12x", "253401609599001", "99999999999999999999999"].map(|n| JUDGE_ARGS.replace(NOW, n)));
+    for c in &cases {
+        usage(&s.run(c));
+    }
+    assert_eq!(s.0.names(), before);
 }
