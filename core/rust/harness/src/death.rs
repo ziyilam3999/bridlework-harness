@@ -24,6 +24,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Byte cap of one handover line (decision 4). A file over it is garbage, never parsed.
 pub const HANDOVER_CAP: usize = 4096;
@@ -421,13 +422,17 @@ pub(crate) fn my_uid() -> Result<u32, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let p = std::env::temp_dir().join(format!("harness-uid-{}-{}", std::process::id(), nonce));
+    let count = UID_CALLS.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("harness-uid-{}-{}-{}", std::process::id(), nonce, count));
     let f = OpenOptions::new().write(true).create_new(true).open(&p).map_err(|e| e.kind().to_string())?;
     let uid = f.metadata().map_err(|e| e.kind().to_string())?.uid();
     drop(f);
     let _ = fs::remove_file(&p);
     Ok(uid)
 }
+
+/// Process-wide call count, the third part of the uid temp name: two calls that read the same nanosecond still get different names.
+static UID_CALLS: AtomicU64 = AtomicU64::new(0);
 
 /// Ensure the deaths folder exists and passes every check (decision 8): created 0700 when missing,
 /// without following links; an existing folder must be a real directory, ours, with no group/other mode
@@ -868,5 +873,36 @@ mod tests {
         let fifo_open = fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&fifo).unwrap();
         assert!(!opened_is_gate_file(&fifo_open.metadata().unwrap(), &fifo_gate), "a FIFO at the name is refused on the handle itself");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Threads that ask `my_uid` together each get a temp name of their own: the count is its third part.
+    #[test]
+    fn my_uid_answers_threads_that_ask_together() {
+        let dir = tmp();
+        let owner = fs::metadata(&dir).unwrap().uid();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let mut wrong = Vec::new();
+                    for round in 0..200 {
+                        barrier.wait();
+                        match my_uid() {
+                            Ok(uid) if uid == owner => (),
+                            other => wrong.push((round, other)),
+                        }
+                    }
+                    wrong
+                })
+            })
+            .collect();
+        // Judged after the rounds: a thread that panics early leaves the others waiting at the barrier.
+        let mut wrong = Vec::new();
+        for t in threads {
+            wrong.extend(t.join().unwrap());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(wrong.is_empty(), "rounds with a refused or a foreign answer: {wrong:?}");
     }
 }
