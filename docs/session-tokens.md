@@ -1,7 +1,7 @@
 # `harness session tokens`
 
 ```
-harness session tokens --transcript <file>
+harness session tokens --transcript <file> [--first]
 ```
 
 Reads a session transcript (JSON lines, one object per line) and prints exactly one stdout line:
@@ -30,6 +30,13 @@ distinct message ids is kept.
   - a line is not valid JSON (stderr names its 1-based line number);
   - an assistant line has no `message.id`, no `message.usage`, or a missing or non-integer (or negative, fractional,
     out-of-range) value in any of the four usage fields.
+
+## `--first`
+
+With `--first` (after `--transcript <file>`) the line printed is `first_context=<n>`: the context of the first assistant
+message in file order (the three input numbers of its first line, as in max_context), or `0` when the transcript has no
+assistant line. The whole file is still read, so a bad line after the first turn exits 2 with nothing on stdout. `--first`
+given twice, another or empty third argument, a fourth argument, or `--first` before `--transcript` exits 2.
 
 `harness session` with no verb prints a usage text that includes `session tokens --transcript <file>` and
 `session cost --transcript <file> --model <id> [--prices <file>] [--label <text>] [--out <file>]`.

@@ -217,6 +217,8 @@ pub struct Totals {
     pub input: u128,
     pub cache_write: u128,
     pub cache_read: u128,
+    /// The context of the first assistant line in file order; `session tokens --first` prints it (0 when there is none).
+    pub first_context: Option<u64>,
 }
 
 impl Totals {
@@ -270,6 +272,7 @@ pub fn read_transcript<R: BufRead>(mut r: R) -> Result<Totals, String> {
                     t.cache_write += u128::from(create);
                     t.cache_read += u128::from(read);
                     t.max_context = t.max_context.max(ctx);
+                    t.first_context = t.first_context.or(Some(ctx));
                     t.output = t.output.checked_add(out).ok_or_else(|| format!("line {line_no}: usage is out of range"))?;
                 }
             }
@@ -289,17 +292,19 @@ fn read_transcript_file(path: &str) -> Result<Totals, String> {
     read_transcript(std::io::BufReader::new(file))
 }
 
-const TOKENS_USAGE: &str = "usage: harness session tokens --transcript <file>";
+const TOKENS_USAGE: &str = "usage: harness session tokens --transcript <file> [--first]";
 
-/// `harness session tokens --transcript <file>`. Exit 0 with one stdout line; 2 for usage, a missing or empty file, a line
-/// that is not JSON (stderr names the line), or an assistant line whose usage is missing or not integers.
+/// `harness session tokens --transcript <file> [--first]`. Exit 0 with one stdout line (`first_context=<n>` with `--first`,
+/// after the whole file was read); 2 for usage, a missing or empty file, a line that is not JSON (stderr names the line), or
+/// an assistant line whose usage is missing or not integers.
 pub fn tokens_cmd(a: &[String]) -> i32 {
     let fail = |m: &str| {
         eprintln!("harness: error: {}", m);
         2
     };
-    let path = match a {
-        [flag, path] if flag == "--transcript" => path,
+    let (path, first) = match a {
+        [flag, path] if flag == "--transcript" => (path, false),
+        [flag, path, f] if flag == "--transcript" && f == "--first" => (path, true),
         _ => {
             eprintln!("{}", TOKENS_USAGE);
             return 2;
@@ -307,7 +312,11 @@ pub fn tokens_cmd(a: &[String]) -> i32 {
     };
     match read_transcript_file(path) {
         Ok(t) => {
-            println!("{}", t.line());
+            if first {
+                println!("first_context={}", t.first_context.unwrap_or(0));
+            } else {
+                println!("{}", t.line());
+            }
             0
         }
         Err(e) => fail(&e),
