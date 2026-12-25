@@ -155,8 +155,8 @@ fn first_refuses_bad_command_lines() {
         assert!(stdout(&o).is_empty());
         assert!(stderr(&o).contains("--first"), "{args:?}");
     }
-    let o = run_args(&asst("m1", 1, 1, 1, 1), &["--transcript", "--first"]);
-    assert_eq!((o.status.code(), stdout(&o).is_empty()), (Some(2), true), "{}", stderr(&o));
+    let o = Command::new(BIN).args(["session"]).output().unwrap();
+    assert!(stderr(&o).contains("session tokens --transcript <file> [--first] |"), "{}", stderr(&o));
 }
 
 #[test]
