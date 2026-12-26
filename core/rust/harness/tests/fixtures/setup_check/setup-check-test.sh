@@ -2,8 +2,9 @@
 # setup-check-test.sh (ticket setup-check): plugins/claude/setup-check.py against stub commands.
 # Usage: bash core/rust/harness/tests/fixtures/setup_check/setup-check-test.sh
 # Stubs of getconf, sysctl, ps and lsof come first on PATH, so the test runs on macOS and Linux; HOME and TMPDIR
-# lie under one mktemp folder. The last three arms run the example list: one with the stubs, two with the real
-# sysctl and ps. The numbers in the lists and the stubs are made up. One PASS: or FAIL: <arm>
+# lie under one mktemp folder. The last four arms run the example list: one with the stubs, three with the real
+# PATH, judged on counts of the summary line, not on OVER (no example line calls ps). The
+# numbers are made up. One PASS: or FAIL: <arm>
 # (rc=<n>) line per arm; the last line is setup-check-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
@@ -30,7 +31,7 @@ stub sysctl 'case "$*" in
 "-n swap") echo "total = 8192.00M  used = 4096.50M  free = 4095.50M" ;;
 "-n frac") echo 4096.5 ;;
 "-n nothing") exit 0 ;; "-n sig") kill -TERM "$$" ;;
-"-n three") printf "2400\t0\t9\n" ;; "-n neg3") echo "-1 0 5" ;; "-n lines") printf "1\n2\n" ;; "-n mixed") printf "1 x\n" ;;
+"-n three") printf "2400\t0\t9\n" ;; "-n neg3") echo "-1 0 5" ;; "-n lines") printf "1\n2\n" ;; "-n mixed") printf "1 x\n" ;; "-n used2") echo "used = 5 used = 6" ;;
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
@@ -148,7 +149,7 @@ unk lu launchd_unlisted "$T/nope" "$T/nope is missing"
 unk rp dir_entries rel/dir "rel/dir is not a full path"; mkdir "$T/d:x"; ok colon-path "cp\tdir_entries\t$T/d:x\tmax\t0\tnow\tw\n" 0 "$(S 1 1 0 0 0)" ""
 
 # Three numbers of sysctl: the first counts. NOFD in another column than the fourth: the line still counts.
-four sy3 sysctl three 2400
+four sy3 sysctl three 2400; unk sw-used-twice swap_used_mb used2 "sysctl printed no used number"
 unk sy-lines sysctl lines "sysctl printed no whole number"; unk sy-mixed sysctl mixed "sysctl printed no whole number"
 ok first-below-zero "nz\tsysctl\tneg3\tmin\t0\tnow\tw\n" 1 "OVER nz: -1, limit min 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 four nf proc_open_files nofdy 2; unk nf-nofd proc_open_files fdnoy "lsof may not read process 708"
@@ -157,6 +158,7 @@ mi() { printf '%b' "$2" >"$T/$1"; }
 mi meminfo 'MemTotal: 8192000 kB\nSwapTotal: 8192000 kB\nSwapFree: 4096000 kB\nHello: there\n'; mi m0 'SwapTotal: 0 kB\nSwapFree: 0 kB\n'
 mi mt 'SwapTotal: 1 kB\nSwapTotal: 2 kB\nSwapFree: 0 kB\n'; mi mf 'SwapTotal: 8 kB\nSwapFree: 1 kB\nSwapFree: 1 kB\n'
 mi mm 'MemTotal: 9 kB\nSwapFree: 1 kB\n'; mi me ''; mi mu 'SwapTotal: 8192 MB\nSwapFree: 1 kB\n'; mi mc 'SwapTotal: 8192 kB\r\nSwapFree: 1 kB\n'
+mi mfm 'SwapTotal: 1 kB\n'; unk sm-free-missing swap_used_mb "$T/mfm" "$T/mfm holds 0 SwapFree lines in kB where 1 is needed"
 mi ms 'MySwapTotal: 8192 kB\nSwapFree: 1 kB\n'; mi mmore 'SwapTotal: 100 kB\nSwapFree: 200 kB\n'
 four sm swap_used_mb "$T/meminfo" 4000
 ok swap-none "sa\tswap_used_mb\t$T/m0\tmax\t0\tnow\tw\n" 0 "$(S 1 1 0 0 0)" ""
@@ -233,13 +235,17 @@ fi
 o=$(cat "$SC_FIX/bad-lc" 2>/dev/null); rc=0; e=
 judge the-four-commands-run-with-LC_ALL=C 0 "" ""
 
-# The example list: copied as the default list (stubs), then with the real sysctl and ps as it is, and with the
-# three lines of this system switched on.
+# The example list: copied as the default list (stubs), then without the stubs as it is, with the three
+# lines of this system switched on, and with each of the eight on. Live numbers of a machine may go over a limit,
+# so those three arms judge rows, unknown and unmeasured, or rows alone.
 EX=$R/plugins/claude/setups.example.tsv
 cp "$EX" "$HOME/.bridlework/setups.tsv"; go example-copied-as-default 0 "$(S 1 3 0 0 1)" ""
 case $(uname) in Darwin) SYS=macOS ;; *) SYS=Linux ;; esac; mkdir -p "$HOME/Library/LaunchAgents"
 awk -v h="# $SYS" '/^# (Both systems|macOS|Linux)$/ {on = ($0 == h); print; next} on {print substr($0, 3); next} {print}' "$EX" >"$T/ex-on.tsv"
 PATH=$REAL_PATH PY=$(command -v python3)
-go example-as-it-is 0 "$(S 1 3 0 0 1)" "" "$EX"; go example-three-lines-on 0 "$(S 1 6 0 0 1)" "" "$T/ex-on.tsv"
+# real <arm> <list> <counts> [<sed pick>]: the counts of the summary line, whatever is over
+real() { $PY "$P" "$2" >"$T/out" 2>"$T/err"; rc=0; e=$(cat "$T/err"); o=$(sed -nE "s/^SETUP-CHECK ok=[01] ${4:-(rows=[0-9]+) over=[0-9]+ (unknown=[0-9]+) (unmeasured=[0-9]+) .*/\\1 \\2 \\3}/p" "$T/out"); judge "$1" 0 "$3" ""; }
+real example-as-it-is "$EX" "rows=3 unknown=0 unmeasured=1"; real example-three-lines-on "$T/ex-on.tsv" "rows=6 unknown=0 unmeasured=1"
+sed -E $'s/^# ([a-z-]+\t)/\\1/' "$EX" >"$T/ex-all.tsv"; real example-with-each-line-on "$T/ex-all.tsv" rows=11 '(rows=[0-9]+) .*/\1'
 echo "setup-check-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

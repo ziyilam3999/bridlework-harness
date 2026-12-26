@@ -6,10 +6,10 @@ The list is ~/.bridlework/setups.tsv (the user's own file, not in the repo) unle
 7 cells split by one tab: id, probe, arg, max or min, limit, tell (now or log), why. Lines of blanks only and
 lines that start with # are skipped. Probes: getconf_exit, sysctl, swap_used_mb, proc_rss_mb, proc_open_files,
 dir_entries, file_age_min, disk_free_gb, launchd_unlisted, systemd_unlisted; none means listed but not measured
-(cells 3 to 6 are -). A path may start with ~ or a variable and must then be a full path. max is over at one
-above the limit and quiet at the limit; min is over at one below and quiet at the limit. The program only reads:
-it writes no file, starts no command that stands in the list and sets no value. It shows signs of a setup that
-grew to a limit of the machine; it does not prevent a fault.
+(cells 3 to 6 are -). A path may start with ~ or a variable (not for swap_used_mb) and must then be a
+full path. max is over at one above the limit and quiet at the limit; min is over at one below and quiet at
+the limit. The program only reads: it writes no file, starts no command that stands in the list and sets no value.
+It shows signs of a setup that grew to a limit of the machine; it does not prevent a fault.
 Outside commands, found on PATH: getconf, sysctl, ps, lsof. Exit codes: 0 no finding, 1 an OVER or an UNKNOWN
 line, 2 a refused list or call. docs/setup-check.md says how to write a list; plugins/claude/setups.example.tsv
 is one to start from.
@@ -111,11 +111,11 @@ def command(argv, code=False):
 
 def sysctl(arg, swap=False):
     """What `sysctl -n arg` prints: the first whole number of its one line (fs.file-nr prints three), or the used
-    number cut at the dot when swap is set; more than one line or other text is UNKNOWN."""
+    number cut at the dot when swap is set. Without swap, more than one line or other text is UNKNOWN."""
     out = command(["sysctl", "-n", arg]).strip()
     if swap:
         out = " ".join(re.findall(r"used = (\S+)", out)).split(".")[0]
-    if not re.fullmatch(r"-?[0-9]+([ \t]+-?[0-9]+)*", out):
+    if not re.fullmatch(r"-?[0-9]+" + ("" if swap else r"([ \t]+-?[0-9]+)*"), out):
         raise Unknown("sysctl printed no %s number" % ("used" if swap else "whole"))
     return int(out.split()[0])
 
@@ -123,9 +123,9 @@ def sysctl(arg, swap=False):
 def swap_used_mb(arg):
     """SwapTotal less SwapFree of a file in the form of /proc/meminfo, in MB cut; its other lines are not judged."""
     path = path_of(arg)
-    if os.path.isdir(path):  # a missing file, a dead link or a part that is no folder raises
+    if os.path.isdir(path):
         raise Unknown("%s is a folder" % path)
-    if not stat.S_ISREG(os.stat(path).st_mode):  # a pipe would block the open
+    if not stat.S_ISREG(os.stat(path).st_mode):  # a missing path or a dead link raises; a pipe would block the open
         raise Unknown("%s is no file" % path)
     with open(path, "rb") as handle:
         lines = handle.read().decode("utf-8", "replace").split("\n")
