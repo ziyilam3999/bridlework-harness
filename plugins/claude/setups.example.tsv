@@ -1,0 +1,18 @@
+# setup-check list to start from. The setups and the numbers are made up: copy this file to
+# ~/.bridlework/setups.tsv and change its lines to your machine (docs/setup-check.md).
+# A line that starts with # is off. The last eight lines are for both systems, then macOS, then Linux.
+python-tools	none	-	-	-	-	watched by hand: a pip install outside the job
+home-disk	disk_free_gb	~	min	5	now	less than 5 GB free stops the jobs
+workspace-files	dir_entries	~/.bridlework	max	500	log	too many job folders left in the workspace
+
+# Both systems
+# page-size	getconf_exit	PAGESIZE	max	0	now	getconf does not know PAGESIZE here
+# list-age	file_age_min	~/.bridlework/setups.tsv	max	43200	log	the list was not changed for 30 days
+# macOS
+# max-files	sysctl	kern.maxfiles	min	4096	now	too few open files for many jobs at once
+# swap-used	swap_used_mb	vm.swapusage	max	8192	now	much of the memory is on the disk
+# launch-agents	launchd_unlisted	~/Library/LaunchAgents	max	0	now	a job file there is not on the list
+# Linux
+# open-files	sysctl	fs.file-nr	max	100000	now	the system is near its number of open files
+# swap-used-linux	swap_used_mb	/proc/meminfo	max	4096	now	much of the memory is on the disk
+# systemd-units	systemd_unlisted	/etc/systemd/system	max	100	now	a unit file there is not on the list
