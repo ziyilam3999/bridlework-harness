@@ -1670,7 +1670,6 @@ fn reused_pid_at_limit_is_not_signalled() {
 /// resolves as already-gone, see `naturally_exited_entry_resolves_not_refuses`. The Linux leg reads /proc
 /// instead of /bin/ps and cannot be denied this way: the pure `boot_age_ms` table and
 /// `supervisor_age_reader_unreadable_is_err` carry the same rule there.)
-/// Inside a macOS sandbox that refuses this profile, the test prints a skipped line and returns.
 #[test]
 #[cfg(target_os = "macos")]
 fn live_pid_unreadable_age_refuses_check() {
