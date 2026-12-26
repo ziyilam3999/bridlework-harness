@@ -161,9 +161,9 @@ fn sa_unreadable() {
     let mut a = arm();
     job(&a.jobs, "a", BLOCK + 1);
     job(&a.jobs, "p", 2 * BLOCK);
-    // job folders m and o; p is over the limit and holds a 000 folder. The 000 folder of n is made before its readable one, that of q after it: a listing by creation order or by name hash meets the 000 folder of n first, one by reverse creation that of q
-    for d in ["m", "o", "n/tmp/x", "n/tmp/y", "q/tmp/b", "q/tmp/a", "p/x"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
-    for d in ["m", "o", "n/tmp/x", "q/tmp/a", "p/x"] { mode(&mut a, d, 0o000); }
+    // job folders m and o; p is over the limit and its tmp holds 000 folders. The 000 folder of n is made before its readable one, that of q after it: a listing by creation order or by name hash meets the 000 folder of n first, one by reverse creation that of q
+    for d in ["m", "o", "n/tmp/x", "n/tmp/y", "q/tmp/b", "q/tmp/a", "p/tmp/a", "p/tmp/z"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
+    for d in ["m", "o", "n/tmp/x", "q/tmp/a", "p/tmp/a", "p/tmp/z"] { mode(&mut a, d, 0o000); }
     // m comes first of the unreadable jobs in name order
     is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=p alarm_job_tmp_gb=1"], 2, "scratch: the job tmp of m cannot be read");
     // with m readable, the deep folder of n comes before the job folder o and the deep folder of q
@@ -193,10 +193,13 @@ fn sa_mode_444() {
     let mut a = arm();
     job(&a.jobs, "a", BLOCK + 1);
     let r = job(&a.jobs, "r", BLOCK + 1);
-    mode(&mut a, "r", 0o444);
-    let run = call(&a.cfg, Some(u64::MAX));
-    let ok = fs::symlink_metadata(r.join("f")).is_ok();
-    is(&run, &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=r alarm_job_tmp_gb=1"][..if ok { 2 } else { 1 }], if ok { 1 } else { 2 }, if ok { "" } else { "scratch: the job tmp of r cannot be read" });
+    for d in ["r", "r/tmp"] {
+        mode(&mut a, d, 0o444);
+        let run = call(&a.cfg, Some(u64::MAX));
+        let ok = fs::symlink_metadata(r.join("f")).is_ok();
+        is(&run, &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=r alarm_job_tmp_gb=1"][..if ok { 2 } else { 1 }], if ok { 1 } else { 2 }, if ok { "" } else { "scratch: the job tmp of r cannot be read" });
+        mode(&mut a, d, 0o755);
+    }
 }
 
 /// By the command, with the real GB (needs a disk with 1 to 10000 GB free): the largest limit alarms and its free GB is the figure of the disk in GB of 10^9 bytes; 1 GB does not alarm.
@@ -242,4 +245,6 @@ fn sa_command_refused() {
     refused(&["--config"], "an option is missing its value");
     refused(&["--config", &base, "--config", &base], "an option was given twice");
     refused(&["--config", &base, "extra"], "unexpected argument");
+    refused(&["extra"], "unexpected argument"); refused(&["--other", &base], "unknown option");
+    refused(&["--other", "x", "y"], "unknown option"); refused(&["--config", &base, "--apply"], "unknown option");
 }
