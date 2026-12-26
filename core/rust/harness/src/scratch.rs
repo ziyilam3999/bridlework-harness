@@ -158,7 +158,7 @@ pub struct CleanArgs {
 }
 
 /// A usage refusal is one line too (the contract: a refusal is one stderr line `scratch: <phrase>`); the bare
-/// `harness scratch` and `harness scratch <anything but clean>` print the usage text.
+/// `harness scratch` and `harness scratch <a word other than clean or alarm>` print the usage text.
 fn usage_err(m: &str) -> Stop {
     Stop(2, m.to_string())
 }
@@ -267,7 +267,7 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
 }
 
 /// The result of one run: the stdout lines in order (empty for a refusal), the exit code, and the one stderr line of
-/// a refusal or a stop (prefix included).
+/// a refusal, a stop or an alarm run with a job tmp that cannot be read (prefix included).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Run {
     pub lines: Vec<String>,
@@ -334,9 +334,10 @@ pub fn clean_with_all_limits(args: &CleanArgs, limits: Limits, qlimits: Quaranti
     }
 }
 
-/// `harness scratch clean ...` (the arguments after `scratch`). Exit 0 done (or everything kept); 2 refused (one
+/// `harness scratch clean ...` and `harness scratch alarm ...` (the arguments after `scratch`). The exits of `alarm`
+/// are at `alarm_cmd`. For `clean`: exit 0 done (or everything kept); 2 refused (one
 /// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted), or the usage text for `harness scratch`
-/// alone or with another word; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp or
+/// alone or with a word that is neither; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp or
 /// quarantine dir, the thread guard, a failed record append (these stop the run), or at least one failed delete (the
 /// run goes on).
 pub fn scratch_cmd(a: &[String]) -> i32 {
@@ -387,13 +388,16 @@ pub fn parse_alarm(a: &[String]) -> Result<AlarmArgs, Stop> {
         [flag, v] if flag == "--config" => {
             plain_absolute(v).then(|| AlarmArgs { config: PathBuf::from(v) }).ok_or_else(|| usage_err("--config must be an absolute path with no `.` or `..` component"))
         }
-        [f, ..] if f.starts_with("--") => Err(usage_err(if a.iter().filter(|s| s.as_str() == "--config").count() > 1 { "an option was given twice" } else { "unknown option" })),
-        // the word is not echoed: it may be a path
+        _ if a.iter().filter(|s| s.as_str() == "--config").count() > 1 => Err(usage_err("an option was given twice")),
+        // the first word that is not `--config` or its value; a stray word is not echoed: it may be a path
+        [flag, _, w, ..] if flag == "--config" && !w.starts_with("--") => Err(usage_err("unexpected argument")),
+        [w, ..] if w.starts_with("--") => Err(usage_err("unknown option")),
         _ => Err(usage_err("unexpected argument")),
     }
 }
 
-/// `harness scratch alarm --config <abs file>`: exit 0 with no line, 1 with one or more, 2 with one stderr line.
+/// `harness scratch alarm --config <abs file>`: exit 0 with no line, 1 with one or more, 2 with one stderr line (and
+/// the other alarm lines, when that line names a job tmp that cannot be read).
 fn alarm_cmd(a: &[String]) -> i32 {
     let r = match parse_alarm(a) {
         Ok(x) => alarm(&x, GB, &lane::free_bytes),
@@ -409,8 +413,8 @@ fn alarm_cmd(a: &[String]) -> i32 {
 }
 
 /// The alarm, read only. `gb` is the bytes of one GB and `free_bytes` the free figure of a folder (`None`: it cannot
-/// be read). Exit 0 with no line, 1 with one or more alarm lines, 2 with one stderr line. A job tmp that cannot be
-/// read hides no other line: stderr names the first such job in name order.
+/// be read). The exits are those of `alarm_cmd`. A job tmp that cannot be read hides no other line: stderr names the
+/// first such job in name order.
 pub fn alarm(args: &AlarmArgs, gb: u64, free_bytes: &dyn Fn(&Path) -> Option<u64>) -> Run {
     match alarm_run(args, gb, free_bytes) {
         Ok(r) => r,
@@ -460,10 +464,14 @@ fn alarm_run(a: &AlarmArgs, gb: u64, free_bytes: &dyn Fn(&Path) -> Option<u64>) 
 }
 
 /// The bytes the regular files of `dir` take on disk (blocks times 512), a file with more than one name counted
-/// once, and whether the whole folder was read. No link is entered. The walk stops once `bytes` is over `limit`; an
-/// entry gone while it is walked is skipped, and one that cannot be read makes the answer partial.
+/// once, and whether each entry the walk came to could be read. No link is entered. The walk stops once `bytes` is
+/// over `limit`, so what lies behind that point is not looked at; an entry gone while it is walked is skipped.
 fn size(dir: &Path, limit: u64, seen: &mut HashSet<(u64, u64)>) -> (u64, bool) {
-    let Ok(rd) = fs::read_dir(dir) else { return (0, false) };
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if not_found(&e) => return (0, true),
+        Err(_) => return (0, false),
+    };
     let (mut bytes, mut whole) = (0u64, true);
     for ent in rd {
         let path = match ent {
@@ -483,7 +491,7 @@ fn size(dir: &Path, limit: u64, seen: &mut HashSet<(u64, u64)>) -> (u64, bool) {
             }
         };
         if m.file_type().is_dir() {
-            let (more, w) = size(&path, limit, seen);
+            let (more, w) = size(&path, limit - bytes, seen);
             (bytes, whole) = (bytes.saturating_add(more), whole && w);
         } else if m.is_file() && seen.insert((m.dev(), m.ino())) {
             bytes = bytes.saturating_add(m.blocks() * 512);
