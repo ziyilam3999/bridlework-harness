@@ -1695,6 +1695,17 @@ fn live_pid_unreadable_age_refuses_check() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
+    // Inside a macOS sandbox a second, different profile is refused (rc 71 and the sandbox_apply line), so
+    // the arm below checks nothing there: say so and return. Any other result falls through to the asserts.
+    if c.status.code() == Some(71)
+        && err(&c).contains("sandbox_apply: Operation not permitted")
+    {
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped: live_pid_unreadable_age_refuses_check: already inside a macOS sandbox"
+        );
+        return;
+    }
     let cs = format!("{}", c.status.code().unwrap_or(-1));
     assert_eq!(c.status.code(), Some(2), "a live pid whose age cannot be read refuses (rc {cs}): stdout {:?} stderr {:?}", out(&c), err(&c));
     assert!(err(&c).contains(&format!("cannot read the age of pid {pid}")), "the refusal names the unreadable age of the LIVE pid: stderr {:?}", err(&c));
