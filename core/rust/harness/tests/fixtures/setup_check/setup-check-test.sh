@@ -32,7 +32,7 @@ stub sysctl 'case "$*" in
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
-eval "${PSX-}"; printf "\377 1\n9 - dashy\n8 celly\n7 - othery\n"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
+eval "${PSX-}"; printf "\377 1\n\n9 - dashy\n8 77\n7 - othery\n"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp" " 666 2048 /o/my prog"'
 stub lsof '[ "$1$2" = -nP-p ] || exit 3
 case "$3" in
 101) printf "COMMAND PID FD\na\nb\nc\n" ;;
@@ -129,8 +129,8 @@ unk gs getconf_exit sig "getconf ended by signal 15"; unk ss sysctl sig "sysctl 
 export PSX="exit 1"; unk px proc_rss_mb python3 "ps ended 1"; PSX="exit 0"; unk pz proc_rss_mb python3 "no process named python3"
 PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; PSX='printf " 606 - python3\n"'; unk rss-bad-cell-beside-good proc_rss_mb python3 "ps printed no whole memory in the line that starts with 606"; unset PSX
 unk pr proc_rss_mb nobody "no process named nobody"; unk pf proc_open_files nobody "no process named nobody"
-unk rss-bad-cell proc_rss_mb dashy "ps printed no whole memory in the line that starts with 9"; unk open-bad-cell proc_open_files dashy "ps printed no whole memory in the line that starts with 9"; unk rss-no-cell proc_rss_mb celly "ps printed no whole memory in the line that starts with 8"; unk open-no-cell proc_open_files celly "ps printed no whole memory in the line that starts with 8"
-unk pe proc_open_files errp "lsof ended 1"
+unk rss-bad-cell proc_rss_mb dashy "ps printed no whole memory in the line that starts with 9"; unk open-bad-cell proc_open_files dashy "ps printed no whole memory in the line that starts with 9"; unk rss-no-cell proc_rss_mb 77 "ps printed no whole memory in the line that starts with 8"; unk open-no-cell proc_open_files 77 "ps printed no whole memory in the line that starts with 8"
+unk pe proc_open_files errp "lsof ended 1"; ok spaced-name "sn\tproc_rss_mb\tmy prog\tmax\t1\tnow\tw\n" 1 "OVER sn: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 unk pn proc_open_files emptyp "lsof printed nothing"
 unk psig proc_open_files sigy "lsof ended by signal 15"
 unk de dir_entries "$T/nope" "$T/nope is missing"
