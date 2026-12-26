@@ -127,9 +127,9 @@ unk sf sysctl frac "sysctl printed no whole number"
 unk sw swap_used_mb int "sysctl printed no used number"
 unk gs getconf_exit sig "getconf ended by signal 15"; unk ss sysctl sig "sysctl ended by signal 15"
 export PSX="exit 1"; unk px proc_rss_mb python3 "ps ended 1"; PSX="exit 0"; unk pz proc_rss_mb python3 "no process named python3"
-PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; PSX='printf " 606 - python3\n"'; unk rss-bad-cell-beside-good proc_rss_mb python3 "ps printed no whole memory for pid 606"; unset PSX
+PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; PSX='printf " 606 - python3\n"'; unk rss-bad-cell-beside-good proc_rss_mb python3 "ps printed no whole memory in the line that starts with 606"; unset PSX
 unk pr proc_rss_mb nobody "no process named nobody"; unk pf proc_open_files nobody "no process named nobody"
-unk rss-bad-cell proc_rss_mb dashy "ps printed no whole memory for pid 9"; unk open-bad-cell proc_open_files dashy "ps printed no whole memory for pid 9"; unk rss-no-cell proc_rss_mb celly "ps printed no whole memory for pid 8"; unk open-no-cell proc_open_files celly "ps printed no whole memory for pid 8"
+unk rss-bad-cell proc_rss_mb dashy "ps printed no whole memory in the line that starts with 9"; unk open-bad-cell proc_open_files dashy "ps printed no whole memory in the line that starts with 9"; unk rss-no-cell proc_rss_mb celly "ps printed no whole memory in the line that starts with 8"; unk open-no-cell proc_open_files celly "ps printed no whole memory in the line that starts with 8"
 unk pe proc_open_files errp "lsof ended 1"
 unk pn proc_open_files emptyp "lsof printed nothing"
 unk psig proc_open_files sigy "lsof ended by signal 15"

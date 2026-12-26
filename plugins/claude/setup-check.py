@@ -124,7 +124,7 @@ def processes(name):
         p = line.split(None, 2)
         if p and p[-1].rsplit("/", 1)[-1] == name:  # a line of another name is skipped
             if len(p) < 3 or not p[1].isdigit():
-                raise Unknown("ps printed no whole memory for pid %s" % p[0])
+                raise Unknown("ps printed no whole memory in the line that starts with %s" % p[0])
             found.append((p[0], int(p[1])))
     if not found:
         raise Unknown("no process named %s" % name)
