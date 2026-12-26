@@ -38,7 +38,7 @@ def put(stream, text):
 
 def read_list(path):
     """The lines of the list and the first 8 hex digits of the sha256 of its file."""
-    for reason, hit in (("is missing", not os.path.lexists(path)),
+    for reason, hit in (("is missing or cannot be reached", not os.path.lexists(path)),
                         ("is a dead link", os.path.islink(path) and not os.path.exists(path)),
                         ("is a folder", os.path.isdir(path)), ("is no file", os.path.exists(path) and not os.path.isfile(path))):
         if hit:
@@ -167,7 +167,7 @@ def launchd_unlisted(arg):
                 raise ValueError  # a pipe would block the open
             with open(os.path.join(path, name), "rb") as handle:
                 label = plistlib.load(handle)["Label"]
-            if not isinstance(label, str):
+            if not isinstance(label, str) or not label.strip():
                 raise ValueError
         except Exception:
             label = name

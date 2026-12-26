@@ -55,7 +55,7 @@ plist jobs c '<key>Label</key><string>listed</string>'
 plist jobs e "<key>Label</key><string>lab${N}listed</string>"
 plist jobs h '<key>X</key><string>1</string>'
 plist jobs i '<key>Label</key><integer>5</integer>'
-E=$'\xc3\xa9'; plist jobs-u u "<key>Label</key><string>lab-$E</string>"; mkfifo "$T/jobs-u/p.plist"
+E=$'\xc3\xa9'; plist jobs-u u "<key>Label</key><string>lab-$E</string>"; mkfifo "$T/jobs-u/p.plist"; plist jobs-u v '<key>Label</key><string> </string>'
 printf 'not a plist' >"$T/jobs/b.plist"
 printf 'x' >"$T/jobs/d.txt"
 ln -s "$T/nothing" "$T/jobs/g.plist"
@@ -99,11 +99,11 @@ ok lu-at-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 
 ok lu-over-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t3\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit max 3; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
 ok lu-at-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
 ok lu-under-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t5\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit min 5; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
-ok order-none-log "# c\n\n \t\nZeta_9\tsysctl\tint\tmax\t1\tlog\twhy one\nalpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER Zeta_9: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
+ok order-none-log "# c\n\n \t\nzeta_9\tsysctl\tint\tmax\t1\tlog\twhy one\nAlpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER zeta_9: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
 ok tilde "td\tdir_entries\t~/hdir\tmax\t1\tnow\tw\n" 1 "OVER td: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 ok variable "vp\tdir_entries\t\$HOME/hdir\tmax\t1\tnow\tw\n" 1 "OVER vp: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""; ok below-zero "ng\tsysctl\tneg\tmin\t0\tnow\tw\n" 1 "OVER ng: -1, limit min 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 PY="env PYTHONIOENCODING=ascii python3"
-ok letter-the-stream-cannot-hold "ul\tlaunchd_unlisted\t$T/jobs-u\tmax\t0\tnow\tw\n" 1 "OVER ul: 2 (p.plist, lab-&#233;), limit max 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
+ok letter-the-stream-cannot-hold "ul\tlaunchd_unlisted\t$T/jobs-u\tmax\t0\tnow\tw\n" 1 "OVER ul: 3 (p.plist, lab-&#233;, v.plist), limit max 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 PY=python3
 ago "$T/ahead" -45; ok ahead-45s "ft\tfile_age_min\t$T/ahead\tmin\t1\tnow\tw\n" 1 "OVER ft: 0, limit min 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 printf 'a\tgetconf_exit\tx\tmax\t123456789\tnow\tw\n' >"$T/list.tsv"
@@ -113,11 +113,11 @@ o="list=$H8 is not in the last line"; rc=0; e=; grep -q "list=$H8 at=" "$T/out" 
 judge list-hash-is-the-first-8-hex-of-the-sha256 0 "" ""
 o="the last line has no line end"; rc=0; e=; [ "$(tail -c 1 "$T/out" | wc -l)" -ge 1 ] && o=
 judge final-line-end 0 "" ""
-go default-list-missing 2 "" "setup-check: refused: list file is missing"
+go default-list-missing 2 "" "setup-check: refused: list file is missing or cannot be reached"
 cp "$T/list.tsv" "$HOME/.bridlework/setups.tsv"
 go default-list 0 "$(S 1 1 0 0 0)" ""
 
-# With only the stub folder on PATH and its getconf moved away, the command is missing.
+# With only the stub folder on PATH: its getconf moved away is missing, a copy without the x bit cannot be started.
 PY=$(command -v python3); mv "$T/bin/getconf" "$T/gotconf"; PATH=$T/bin
 unk gf getconf_exit two "getconf is not on PATH"; /bin/cp "$T/gotconf" "$T/bin/getconf"; /bin/chmod 644 "$T/bin/getconf"; unk gx getconf_exit two "getconf cannot be started"; /bin/chmod 755 "$T/bin/getconf"
 PATH=$T/bin:$REAL_PATH PY=python3; mv "$T/gotconf" "$T/bin/getconf"
