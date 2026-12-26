@@ -1670,6 +1670,7 @@ fn reused_pid_at_limit_is_not_signalled() {
 /// resolves as already-gone, see `naturally_exited_entry_resolves_not_refuses`. The Linux leg reads /proc
 /// instead of /bin/ps and cannot be denied this way: the pure `boot_age_ms` table and
 /// `supervisor_age_reader_unreadable_is_err` carry the same rule there.)
+/// Inside a macOS sandbox that refuses this profile, the test prints a skipped line and returns.
 #[test]
 #[cfg(target_os = "macos")]
 fn live_pid_unreadable_age_refuses_check() {
@@ -1695,7 +1696,7 @@ fn live_pid_unreadable_age_refuses_check() {
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    // Already inside a macOS sandbox a second profile is refused (rc 71 and the sandbox_apply line), so
+    // Inside a macOS sandbox a second, different profile is refused (rc 71 and the sandbox_apply line), so
     // the arm below checks nothing there: say so and return. Any other result falls through to the asserts.
     if c.status.code() == Some(71)
         && err(&c).contains("sandbox_apply: Operation not permitted")
