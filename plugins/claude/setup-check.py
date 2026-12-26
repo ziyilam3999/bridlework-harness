@@ -29,7 +29,7 @@ class Unknown(Exception):
 
 
 def put(stream, text):
-    """Write one line now: a character that cannot be printed is ?, a letter the stream cannot hold is its code."""
+    """Write one line now: a character that cannot be printed is ?, one that the stream cannot hold is its code."""
     enc = stream.encoding or "utf-8"
     fixed = "".join(c if c.isprintable() else "?" for c in text)
     stream.buffer.write(fixed.encode(enc, "xmlcharrefreplace") + b"\n")
@@ -113,12 +113,12 @@ def sysctl(arg, swap=False):
     if swap:
         out = " ".join(re.findall(r"used = (\S+)", out)).split(".")[0]
     if not re.fullmatch(r"-?[0-9]+", out.strip()):
-        raise Unknown("sysctl printed no whole number")
+        raise Unknown("sysctl printed no %s number" % ("used" if swap else "whole"))
     return int(out)
 
 
 def processes(name):
-    """(pid, rss in KB) of the processes whose program file has the name: the whole last part of the path."""
+    """(pid, rss in KB) of the processes with this name: the whole last part of what ps prints as comm."""
     out = command(["ps", "-axwwo", "pid=,rss=,comm="])
     found = [(p[0], int(p[1])) for p in (line.split(None, 2) for line in out.splitlines())
              if len(p) == 3 and p[1].isdigit() and p[2].rsplit("/", 1)[-1] == name]
@@ -157,12 +157,14 @@ def file_age_min(arg):
 
 
 def launchd_unlisted(arg):
-    """The job files of a folder whose Label is no id of the list; one whose Label cannot be read goes by its file name."""
+    """The number and names of the .plist files whose Label is no id of the list; an unreadable Label goes by the file name."""
     path, names = path_of(arg), []
     for name in sorted(os.listdir(path)):
         if not name.endswith(".plist"):
             continue
         try:
+            if not os.path.isfile(os.path.join(path, name)):
+                raise ValueError  # a pipe would block the open
             with open(os.path.join(path, name), "rb") as handle:
                 label = plistlib.load(handle)["Label"]
             if not isinstance(label, str):
@@ -177,7 +179,7 @@ def launchd_unlisted(arg):
 def why_not(e):
     """Why a measure is UNKNOWN: the word of an OSError of a path, else the text of the error."""
     if isinstance(e, OSError):
-        return "%s %s" % (e.filename, {errno.ENOENT: "is missing", errno.ENOTDIR: "is no folder"}.get(e.errno, "cannot be read"))
+        return "%s %s" % (e.filename, {errno.ENOENT: "is missing", errno.ENOTDIR: "has a part that is no folder"}.get(e.errno, "cannot be read"))
     return str(e)
 
 

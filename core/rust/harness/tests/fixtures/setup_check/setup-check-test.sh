@@ -22,16 +22,17 @@ stub() {
 }
 stub getconf '[ "$#" = 1 ] || exit 3
 [ "$1" = two ] && exit 2
+[ "$1" = sig ] && kill -TERM "$$"
 exit 0'
 stub sysctl 'case "$*" in
 "-n int") echo 4096 ;;
 "-n swap") echo "total = 8192.00M  used = 4096.50M  free = 4096.50M" ;;
 "-n frac") echo 4096.5 ;;
-"-n nothing") exit 0 ;;
+"-n nothing") exit 0 ;; "-n sig") kill -TERM "$$" ;;
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
-printf "%s\n" " 101 2048 /usr/bin/python3" " 303 4096 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
+eval "${PSX-}"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
 stub lsof '[ "$1$2" = -nP-p ] || exit 3
 case "$3" in
 101) printf "COMMAND PID FD\na\nb\nc\n" ;;
@@ -49,12 +50,12 @@ ago() { python3 -c 'import os, sys, time; os.utime(sys.argv[1], (time.time() - f
 plist() { printf '<plist version="1.0"><dict>%s</dict></plist>' "$3" >"$T/$1/$2.plist"; }
 : >"$T/dir/b"; : >"$T/dir/c"; : >"$T/dir/.hidden"; : >"$HOME/hdir/one"; : >"$HOME/hdir/two"
 : >"$T/f"; ago "$T/f" 300; : >"$T/ahead"
-plist jobs a '<key>Label</key><string>lab-a</string>'
+plist jobs a '<key>Label</key><string>listed2</string>'
 plist jobs c '<key>Label</key><string>listed</string>'
-plist jobs e "<key>Label</key><string>lab${N}e</string>"
+plist jobs e "<key>Label</key><string>lab${N}listed</string>"
 plist jobs h '<key>X</key><string>1</string>'
 plist jobs i '<key>Label</key><integer>5</integer>'
-E=$'\xc3\xa9'; plist jobs-u u "<key>Label</key><string>lab-$E</string>"
+E=$'\xc3\xa9'; plist jobs-u u "<key>Label</key><string>lab-$E</string>"; mkfifo "$T/jobs-u/p.plist"
 printf 'not a plist' >"$T/jobs/b.plist"
 printf 'x' >"$T/jobs/d.txt"
 ln -s "$T/nothing" "$T/jobs/g.plist"
@@ -89,10 +90,11 @@ four pr proc_rss_mb python3 6
 four pf proc_open_files python3 5
 four de dir_entries "$T/dir" 3
 four fa file_age_min "$T/f" 5
-free=$(python3 -c 'import os, sys; v = os.statvfs(sys.argv[1]); print(int(v.f_bavail * v.f_frsize / 2 ** 30))' "$T")
+mkdir "$T/py" && export PYTHONPATH=$T/py free=7  # statvfs: the path must be there, the free space is made up
+printf '%s\n' 'import os, types' 'real = os.statvfs' 'os.statvfs = lambda p: real(p) and types.SimpleNamespace(f_bavail=2097151, f_frsize=4096)' >"$T/py/sitecustomize.py"
 four df disk_free_gb "$T" "$free"
 Q="listed\tnone\t-\t-\t-\t-\twatched by hand\nb.plist\tnone\t-\t-\t-\t-\twatched by hand\ng.plist\tnone\t-\t-\t-\t-\twatched by hand\n"
-M="(lab-a, lab?e, h.plist, i.plist)"
+M="(listed2, lab?listed, h.plist, i.plist)"
 ok lu-at-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
 ok lu-over-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t3\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit max 3; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
 ok lu-at-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
@@ -100,15 +102,15 @@ ok lu-under-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t5\tnow\tw\n$Q" 1 "OVER lu: 
 ok order-none-log "# c\n\n \t\nzeta\tsysctl\tint\tmax\t1\tlog\twhy one\nalpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER zeta: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
 ok tilde "td\tdir_entries\t~/hdir\tmax\t1\tnow\tw\n" 1 "OVER td: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 ok variable "vp\tdir_entries\t\$HOME/hdir\tmax\t1\tnow\tw\n" 1 "OVER vp: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
-PY="env PYTHONIOENCODING=ascii python3 -X utf8=0"  # -X utf8=0 keeps the variable in force on a C locale
-ok letter-the-stream-cannot-hold "ul\tlaunchd_unlisted\t$T/jobs-u\tmax\t0\tnow\tw\n" 1 "OVER ul: 1 (lab-&#233;), limit max 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
+PY="env PYTHONIOENCODING=ascii python3"
+ok letter-the-stream-cannot-hold "ul\tlaunchd_unlisted\t$T/jobs-u\tmax\t0\tnow\tw\n" 1 "OVER ul: 2 (p.plist, lab-&#233;), limit max 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 PY=python3
-ok ahead-45s "ft\tfile_age_min\t$T/ahead\tmin\t1\tnow\tw\n" 1 "OVER ft: 0, limit min 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
+ago "$T/ahead" -45; ok ahead-45s "ft\tfile_age_min\t$T/ahead\tmin\t1\tnow\tw\n" 1 "OVER ft: 0, limit min 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 printf 'a\tgetconf_exit\tx\tmax\t1\tnow\tw\n' >"$T/list.tsv"
 H8=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:8])' "$T/list.tsv")
 go list-hash-is-8-hex 0 "SETUP-CHECK ok=1 rows=1 over=0 unknown=0 unmeasured=0 list=H at=T" "" "$T/list.tsv"
 o="list=$H8 is not in the last line"; rc=0; e=; grep -q "list=$H8 at=" "$T/out" && o=
-judge list-hash-is-the-sha256-of-the-list-file 0 "" ""
+judge list-hash-is-the-first-8-hex-of-the-sha256 0 "" ""
 o="the last line has no line end"; rc=0; e=; [ "$(tail -c 1 "$T/out" | wc -l)" -ge 1 ] && o=
 judge final-line-end 0 "" ""
 go default-list-missing 2 "" "setup-check: refused: list file is missing"
@@ -122,16 +124,20 @@ PATH=$T/bin:$REAL_PATH PY=python3; mv "$T/gotconf" "$T/bin/getconf"
 unk sy sysctl nope "sysctl ended 1"
 unk sn sysctl nothing "sysctl printed no whole number"
 unk sf sysctl frac "sysctl printed no whole number"
-unk sw swap_used_mb int "sysctl printed no whole number"
+unk sw swap_used_mb int "sysctl printed no used number"
+unk gs getconf_exit sig "getconf ended by signal 15"; unk ss sysctl sig "sysctl ended by signal 15"
+export PSX="exit 1"; unk px proc_rss_mb python3 "ps ended 1"; PSX="exit 0"; unk pz proc_rss_mb python3 "no process named python3"
+PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; unset PSX
 unk pr proc_rss_mb nobody "no process named nobody"
 unk pf proc_open_files nobody "no process named nobody"
 unk pe proc_open_files errp "lsof ended 1"
 unk pn proc_open_files emptyp "lsof printed nothing"
 unk psig proc_open_files sigy "lsof ended by signal 15"
 unk de dir_entries "$T/nope" "$T/nope is missing"
-unk dd dir_entries "$T/f" "$T/f is no folder"
+unk dd dir_entries "$T/f" "$T/f has a part that is no folder"
 unk fa file_age_min "$T/nope" "$T/nope is missing"
-unk ff file_age_min "$T" "$T is no file"
+unk ff file_age_min "$T" "$T is no file"; mkfifo "$T/pipe"; unk fp file_age_min "$T/pipe" "$T/pipe is no file"
+ok lu-unread-named "lu\tlaunchd_unlisted\t$T/jobs\tmax\t0\tnow\tw\nlisted\tnone\t-\t-\t-\t-\tw\n" 1 "OVER lu: 6 (listed2, b.plist, lab?listed, g.plist, h.plist, i.plist), limit max 0; tell=now; why this limit: w${N}$(S 0 2 1 0 1)" ""
 ago "$T/ahead" -120; unk ft file_age_min "$T/ahead" "$T/ahead was changed over a minute ahead"
 unk df disk_free_gb "$T/nope" "$T/nope is missing"
 unk lu launchd_unlisted "$T/nope" "$T/nope is missing"
@@ -140,6 +146,7 @@ unk rp dir_entries rel/dir "rel/dir is not a full path"
 no six-cells "a\tgetconf_exit\tx\tmax\tnow\tw\n" "line 1: 6 cells where 7 are needed"
 no empty-cell "a\tgetconf_exit\t\tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
 no blank-edge "a\tgetconf_exit\tx \tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
+no blank-front "a\tgetconf_exit\t x\tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
 no id-twice "# c\na\tgetconf_exit\tx\tmax\t1\tnow\tw\na\tsysctl\tint\tmax\t1\tnow\tw\n" "line 3: id a twice"
 no id-char "a/b\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"
 no probe "a\tprobe\tx\tmax\t1\tnow\tw\n" "line 1: unknown probe"
@@ -151,6 +158,7 @@ no limit-text "a\tgetconf_exit\tx\tmax\tx\tnow\tw\n" "line 1: the limit is not 1
 no limit-10-digits "a\tgetconf_exit\tx\tmax\t1234567890\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"
 no tell-word "a\tgetconf_exit\tx\tmax\t1\tlater\tw\n" "line 1: tell is not now or log"
 no none-cells "a\tnone\tx\t-\t-\t-\tw\n" "line 1: a none line needs - in cells 3 to 6"
+no none-cell-6 "a\tnone\t-\t-\t-\tnow\tw\n" "line 1: a none line needs - in cells 3 to 6"; no eight-cells "a\tgetconf_exit\tx\tmax\t1\tnow\tw\tz\n" "line 1: 8 cells where 7 are needed"
 no nothing-but-none "a\tnone\t-\t-\t-\t-\twatched\n" "the list measures nothing"
 no comments-only "# c\n\n" "the list measures nothing"
 no empty "" "list file is empty"
