@@ -67,8 +67,8 @@ pub const DESIGN_TIER_KEY: &str = "factory.design_tier";
 /// The OPTIONAL section (ticket 3703): builder state a signer brief must not name. `<entry-name>: <text>`.
 const BUILDER_STATE: &str = "builder_state";
 /// The second OPTIONAL section (ticket scratch-clean-clones): a file without it loads exactly as before. Every verb
-/// that loads the config checks the section's keys; only `harness scratch clean` uses their values. Each key is
-/// optional, at most once.
+/// that loads the config checks the section's keys; `harness scratch clean` and `harness scratch alarm` use their
+/// values. Each key is optional, at most once.
 const CLEANUP: &str = "cleanup";
 const SECTIONS: [&str; 8] = ["repos", "budgets", "shadow", "lanes", "friction", "factory", BUILDER_STATE, CLEANUP];
 /// Sections 0..REQUIRED_SECTIONS must be present; the rest are optional.
@@ -126,9 +126,9 @@ pub struct Config {
     cleanup: Cleanup,
 }
 
-/// The OPTIONAL `cleanup` section (ticket scratch-clean-clones), the settings of `harness scratch clean`
-/// (`docs/scratch.md`). Every key is optional; `None` means the file does not set it. The two path values are
-/// kept as written and never printed.
+/// The OPTIONAL `cleanup` section (ticket scratch-clean-clones), the settings of `harness scratch clean` and
+/// `harness scratch alarm` (`docs/scratch.md`). Every key is optional; `None` means the file does not set it. The
+/// two path values are kept as written and never printed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cleanup {
     /// `cleanup.jobs_root`: the folder that holds one folder per job (`<jobs_root>/<id>/tmp`).
