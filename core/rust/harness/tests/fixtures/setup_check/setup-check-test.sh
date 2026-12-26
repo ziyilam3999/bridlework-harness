@@ -31,7 +31,7 @@ stub sysctl 'case "$*" in
 "-n swap") echo "total = 8192.00M  used = 4096.50M  free = 4095.50M" ;;
 "-n frac") echo 4096.5 ;;
 "-n nothing") exit 0 ;; "-n sig") kill -TERM "$$" ;;
-"-n three") printf "2400\t0\t9\n" ;; "-n neg3") echo "-1 0 5" ;; "-n lines") printf "1\n2\n" ;; "-n mixed") printf "1 x\n" ;; "-n used2") echo "used = 5 used = 6" ;;
+"-n three") printf "2400\t-1\t9\n" ;; "-n neg3") echo "-1 0 5" ;; "-n lines") printf "1\n2\n" ;; "-n mixed") printf "1 x\n" ;; "-n used2") echo "used = 5 used = 6" ;;
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
@@ -155,10 +155,11 @@ ok first-below-zero "nz\tsysctl\tneg3\tmin\t0\tnow\tw\n" 1 "OVER nz: -1, limit m
 four nf proc_open_files nofdy 2; unk nf-nofd proc_open_files fdnoy "lsof may not read process 708"
 # mi <name> <body>: a file in the form of /proc/meminfo
 mi() { printf '%b' "$2" >"$T/$1"; }
-mi meminfo 'MemTotal: 8192000 kB\nSwapTotal: 8192000 kB\nSwapFree: 4096000 kB\nHello: there\n'; mi m0 'SwapTotal: 0 kB\nSwapFree: 0 kB\n'
+mi meminfo 'MemTotal: 8192000 kB\nSwapTotal:    8192000 kB\nSwapFree:  4096000 kB\nHello: there\n'; mi m0 'SwapTotal: 0 kB\nSwapFree: 0 kB\n'
 mi mt 'SwapTotal: 1 kB\nSwapTotal: 2 kB\nSwapFree: 0 kB\n'; mi mf 'SwapTotal: 8 kB\nSwapFree: 1 kB\nSwapFree: 1 kB\n'
 mi mm 'MemTotal: 9 kB\nSwapFree: 1 kB\n'; mi me ''; mi mu 'SwapTotal: 8192 MB\nSwapFree: 1 kB\n'; mi mc 'SwapTotal: 8192 kB\r\nSwapFree: 1 kB\n'
 mi mfm 'SwapTotal: 1 kB\n'; unk sm-free-missing swap_used_mb "$T/mfm" "$T/mfm holds 0 SwapFree lines in kB where 1 is needed"
+mi mg 'SwapTotal:8 kB\nSwapFree: 1 kB\n'; mi md 'SwapTotal: 1.5 kB\nSwapFree: 1 kB\n'
 mi ms 'MySwapTotal: 8192 kB\nSwapFree: 1 kB\n'; mi mmore 'SwapTotal: 100 kB\nSwapFree: 200 kB\n'
 four sm swap_used_mb "$T/meminfo" 4000
 ok swap-none "sa\tswap_used_mb\t$T/m0\tmax\t0\tnow\tw\n" 0 "$(S 1 1 0 0 0)" ""
@@ -167,6 +168,8 @@ unk sm-free-twice swap_used_mb "$T/mf" "$T/mf holds 2 SwapFree lines in kB where
 unk sm-total-missing swap_used_mb "$T/mm" "$T/mm holds 0 SwapTotal lines in kB where 1 is needed"
 unk sm-empty swap_used_mb "$T/me" "$T/me holds 0 SwapTotal lines in kB where 1 is needed"
 unk sm-unit swap_used_mb "$T/mu" "$T/mu holds 0 SwapTotal lines in kB where 1 is needed"
+unk sm-no-blank swap_used_mb "$T/mg" "$T/mg holds 0 SwapTotal lines in kB where 1 is needed"
+unk sm-dot swap_used_mb "$T/md" "$T/md holds 0 SwapTotal lines in kB where 1 is needed"
 unk sm-cr swap_used_mb "$T/mc" "$T/mc holds 0 SwapTotal lines in kB where 1 is needed"
 unk sm-ends-like swap_used_mb "$T/ms" "$T/ms holds 0 SwapTotal lines in kB where 1 is needed"
 unk sm-free-over-total swap_used_mb "$T/mmore" "$T/mmore holds more SwapFree than SwapTotal"
