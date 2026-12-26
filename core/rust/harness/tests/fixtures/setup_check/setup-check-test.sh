@@ -25,14 +25,14 @@ stub getconf '[ "$#" = 1 ] || exit 3
 [ "$1" = sig ] && kill -TERM "$$"
 exit 0'
 stub sysctl 'case "$*" in
-"-n int") echo 4096 ;;
-"-n swap") echo "total = 8192.00M  used = 4096.50M  free = 4096.50M" ;;
+"-n int") echo 4096 ;; "-n neg") echo -1 ;;
+"-n swap") echo "total = 8192.00M  used = 4096.50M  free = 4095.50M" ;;
 "-n frac") echo 4096.5 ;;
 "-n nothing") exit 0 ;; "-n sig") kill -TERM "$$" ;;
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
-eval "${PSX-}"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
+eval "${PSX-}"; printf "\377 1\n9 - python3\n"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
 stub lsof '[ "$1$2" = -nP-p ] || exit 3
 case "$3" in
 101) printf "COMMAND PID FD\na\nb\nc\n" ;;
@@ -99,14 +99,14 @@ ok lu-at-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 
 ok lu-over-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t3\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit max 3; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
 ok lu-at-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
 ok lu-under-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t5\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit min 5; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
-ok order-none-log "# c\n\n \t\nzeta\tsysctl\tint\tmax\t1\tlog\twhy one\nalpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER zeta: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
+ok order-none-log "# c\n\n \t\nZeta_9\tsysctl\tint\tmax\t1\tlog\twhy one\nalpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER Zeta_9: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
 ok tilde "td\tdir_entries\t~/hdir\tmax\t1\tnow\tw\n" 1 "OVER td: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
-ok variable "vp\tdir_entries\t\$HOME/hdir\tmax\t1\tnow\tw\n" 1 "OVER vp: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
+ok variable "vp\tdir_entries\t\$HOME/hdir\tmax\t1\tnow\tw\n" 1 "OVER vp: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""; ok below-zero "ng\tsysctl\tneg\tmin\t0\tnow\tw\n" 1 "OVER ng: -1, limit min 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 PY="env PYTHONIOENCODING=ascii python3"
 ok letter-the-stream-cannot-hold "ul\tlaunchd_unlisted\t$T/jobs-u\tmax\t0\tnow\tw\n" 1 "OVER ul: 2 (p.plist, lab-&#233;), limit max 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 PY=python3
 ago "$T/ahead" -45; ok ahead-45s "ft\tfile_age_min\t$T/ahead\tmin\t1\tnow\tw\n" 1 "OVER ft: 0, limit min 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
-printf 'a\tgetconf_exit\tx\tmax\t1\tnow\tw\n' >"$T/list.tsv"
+printf 'a\tgetconf_exit\tx\tmax\t123456789\tnow\tw\n' >"$T/list.tsv"
 H8=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:8])' "$T/list.tsv")
 go list-hash-is-8-hex 0 "SETUP-CHECK ok=1 rows=1 over=0 unknown=0 unmeasured=0 list=H at=T" "" "$T/list.tsv"
 o="list=$H8 is not in the last line"; rc=0; e=; grep -q "list=$H8 at=" "$T/out" && o=
@@ -119,7 +119,7 @@ go default-list 0 "$(S 1 1 0 0 0)" ""
 
 # With only the stub folder on PATH and its getconf moved away, the command is missing.
 PY=$(command -v python3); mv "$T/bin/getconf" "$T/gotconf"; PATH=$T/bin
-unk gf getconf_exit two "getconf is not on PATH"
+unk gf getconf_exit two "getconf is not on PATH"; /bin/cp "$T/gotconf" "$T/bin/getconf"; /bin/chmod 644 "$T/bin/getconf"; unk gx getconf_exit two "getconf cannot be started"; /bin/chmod 755 "$T/bin/getconf"
 PATH=$T/bin:$REAL_PATH PY=python3; mv "$T/gotconf" "$T/bin/getconf"
 unk sy sysctl nope "sysctl ended 1"
 unk sn sysctl nothing "sysctl printed no whole number"
@@ -148,19 +148,18 @@ no empty-cell "a\tgetconf_exit\t\tmax\t1\tnow\tw\n" "line 1: an empty cell or a 
 no blank-edge "a\tgetconf_exit\tx \tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
 no blank-front "a\tgetconf_exit\t x\tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
 no id-twice "# c\na\tgetconf_exit\tx\tmax\t1\tnow\tw\na\tsysctl\tint\tmax\t1\tnow\tw\n" "line 3: id a twice"
-no id-char "a/b\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"
+no id-char "a/b\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"; no id-letter "a\303\251\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"
 no probe "a\tprobe\tx\tmax\t1\tnow\tw\n" "line 1: unknown probe"
 no arg-dash "a\tgetconf_exit\t-x\tmax\t1\tnow\tw\n" "line 1: the arg starts with -"
 no sysctl-set "a\tsysctl\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds ="
 no swap-set "a\tswap_used_mb\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds ="
 no side-word "a\tgetconf_exit\tx\tlimit\t1\tnow\tw\n" "line 1: the limit word is not max or min"
-no limit-text "a\tgetconf_exit\tx\tmax\tx\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"
+no limit-text "a\tgetconf_exit\tx\tmax\tx\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"; no limit-other-digit "a\tgetconf_exit\tx\tmax\t\331\241\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"; no limit-minus "a\tgetconf_exit\tx\tmax\t-1\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"
 no limit-10-digits "a\tgetconf_exit\tx\tmax\t1234567890\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"
 no tell-word "a\tgetconf_exit\tx\tmax\t1\tlater\tw\n" "line 1: tell is not now or log"
-no none-cells "a\tnone\tx\t-\t-\t-\tw\n" "line 1: a none line needs - in cells 3 to 6"
+no none-cells "a\tnone\tx\t-\t-\t-\tw\n" "line 1: a none line needs - in cells 3 to 6"; no none-cell-4 "a\tnone\t-\tmax\t-\t-\tw\n" "line 1: a none line needs - in cells 3 to 6"; no none-cell-5 "a\tnone\t-\t-\t1\t-\tw\n" "line 1: a none line needs - in cells 3 to 6"
 no none-cell-6 "a\tnone\t-\t-\t-\tnow\tw\n" "line 1: a none line needs - in cells 3 to 6"; no eight-cells "a\tgetconf_exit\tx\tmax\t1\tnow\tw\tz\n" "line 1: 8 cells where 7 are needed"
-no nothing-but-none "a\tnone\t-\t-\t-\t-\twatched\n" "the list measures nothing"
-no comments-only "# c\n\n" "the list measures nothing"
+no nothing-but-none "a\tnone\t-\t-\t-\t-\twatched\n" "the list measures nothing"; no comments-only "# c\n\n" "the list measures nothing"
 no empty "" "list file is empty"
 no no-final-line-end "a\tgetconf_exit\tx\tmax\t1\tnow\tw" "list file has no final line end"
 no nul "a\tgetconf_exit\tx\tmax\t1\tnow\tw\000\n" "list file holds a NUL"
@@ -168,8 +167,9 @@ no cr "a\tgetconf_exit\tx\tmax\t1\tnow\tw\r\n" "list file holds a CR"
 no not-utf8 "a\tgetconf_exit\tx\tmax\377\t1\tnow\tw\n" "list file is not UTF-8"
 ln -s "$T/nope" "$T/dead.tsv"
 go dead-link 2 "" "setup-check: refused: list file is a dead link" "$T/dead.tsv"
-go folder 2 "" "setup-check: refused: list file is a folder" "$T"
+go folder 2 "" "setup-check: refused: list file is a folder" "$T"; mkfifo "$T/fifo.tsv"; go fifo 2 "" "setup-check: refused: list file is no file" "$T/fifo.tsv"
 printf 'a\tgetconf_exit\tx\tmax\t1\tnow\tw\n' >"$T/locked.tsv"; chmod 000 "$T/locked.tsv"
+mkdir "$T/nr"; chmod 000 "$T/nr"; [ "$(id -u)" = 0 ] || unk nr dir_entries "$T/nr" "$T/nr cannot be read"; chmod 700 "$T/nr"
 [ "$(id -u)" = 0 ] || go unreadable 2 "" "setup-check: refused: list file cannot be read" "$T/locked.tsv"
 go two-args 2 "" "setup-check: refused: one list path or none" "$T/list.tsv" "$T/list.tsv"
 go empty-arg 2 "" "setup-check: refused: one list path or none" ""

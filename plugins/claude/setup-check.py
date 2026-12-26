@@ -40,7 +40,7 @@ def read_list(path):
     """The lines of the list and the first 8 hex digits of the sha256 of its file."""
     for reason, hit in (("is missing", not os.path.lexists(path)),
                         ("is a dead link", os.path.islink(path) and not os.path.exists(path)),
-                        ("is a folder", os.path.isdir(path))):
+                        ("is a folder", os.path.isdir(path)), ("is no file", os.path.exists(path) and not os.path.isfile(path))):
         if hit:
             raise Refused("list file " + reason)
     try:
