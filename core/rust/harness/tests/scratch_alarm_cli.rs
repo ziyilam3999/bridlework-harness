@@ -140,7 +140,7 @@ fn sa_sub_folders() {
 #[test]
 fn sa_links() {
     let a = arm();
-    // the links point at the tmp of h, over the limit: a followed one would print a line
+    // the links point at the job h or at its tmp, which is over the limit: a followed one would print a line
     let h = job(&a.jobs, "h", 2 * BLOCK);
     // the second name would put this tmp over the limit if the file counted twice
     let twice = job(&a.jobs, "d", BLOCK);
@@ -161,7 +161,7 @@ fn sa_unreadable() {
     let mut a = arm();
     job(&a.jobs, "a", BLOCK + 1);
     job(&a.jobs, "p", 2 * BLOCK);
-    // job folders m and o; p is over the limit and its tmp holds 000 folders. The 000 folder of n is made before its readable one, that of q after it: a listing by creation order or by name hash meets the 000 folder of n first, one by reverse creation that of q
+    // job folders m and o; p is over the limit and its tmp holds 000 folders. The 000 folder of n is made before its readable one, that of q after it: a listing by creation order or by the name hash of macOS meets the 000 folder of n first, one by reverse creation that of q
     for d in ["m", "o", "n/tmp/x", "n/tmp/y", "q/tmp/b", "q/tmp/a", "p/tmp/a", "p/tmp/z"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
     for d in ["m", "o", "n/tmp/x", "q/tmp/a", "p/tmp/a", "p/tmp/z"] { mode(&mut a, d, 0o000); }
     // m comes first of the unreadable jobs in name order
