@@ -28,6 +28,10 @@
 //! records plus the parked records, read under the lanes dir lock at start and again before each delete. A run
 //! holds a non-blocking `flock` on the jobs root. No absolute path, home folder or user name is printed on either
 //! stream: item lines name a clone by its path below the job tmp, in hex when that is not printable ASCII.
+//!
+//! `harness scratch alarm` (below under "the alarm") is read only: it prints a line when the disk of the jobs root
+//! has less free space than `cleanup.alarm_free_gb`, and one per job tmp of the jobs root whose files take more disk
+//! than `cleanup.alarm_job_tmp_gb`.
 
 use crate::config::Config;
 use crate::lane;
@@ -46,7 +50,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use Verdict::{Delete, Keep};
 
-pub const USAGE: &str = "usage: harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--quarantine] [--apply --record <abs file>] [--ts-ms <n>] | harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --quarantine [--apply --record <abs file>] [--ts-ms <n>]";
+pub const USAGE: &str = "usage: harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --job-tmp <abs> [--only <name> ...] [--quarantine] [--apply --record <abs file>] [--ts-ms <n>] | harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --quarantine [--apply --record <abs file>] [--ts-ms <n>] | harness scratch alarm --config <abs file>";
 
 /// Fixed cap on entries visited by the walk of the job tmp (depth 1 and 2). Over it: exit 3, nothing deleted. It is
 /// the only walk cap that stops the run.
@@ -154,7 +158,7 @@ pub struct CleanArgs {
 }
 
 /// A usage refusal is one line too (the contract: a refusal is one stderr line `scratch: <phrase>`); the bare
-/// `harness scratch` and `harness scratch <anything but clean>` print the usage text.
+/// `harness scratch` and `harness scratch <a word other than clean or alarm>` print the usage text.
 fn usage_err(m: &str) -> Stop {
     Stop(2, m.to_string())
 }
@@ -263,7 +267,7 @@ pub fn parse_clean(a: &[String]) -> Result<CleanArgs, Stop> {
 }
 
 /// The result of one run: the stdout lines in order (empty for a refusal), the exit code, and the one stderr line of
-/// a refusal or a stop (prefix included).
+/// a refusal, a stop or an alarm run with a job tmp that cannot be read (prefix included).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Run {
     pub lines: Vec<String>,
@@ -330,9 +334,10 @@ pub fn clean_with_all_limits(args: &CleanArgs, limits: Limits, qlimits: Quaranti
     }
 }
 
-/// `harness scratch clean ...` (the arguments after `scratch`). Exit 0 done (or everything kept); 2 refused (one
+/// `harness scratch clean ...` and `harness scratch alarm ...` (the arguments after `scratch`). The exits of `alarm`
+/// are at `alarm_cmd`. For `clean`: exit 0 done (or everything kept); 2 refused (one
 /// stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted), or the usage text for `harness scratch`
-/// alone or with another word; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp or
+/// alone or with a word that is neither; 3: busy, lanes unreadable, the job tmp walk cap or an unreadable job tmp or
 /// quarantine dir, the thread guard, a failed record append (these stop the run), or at least one failed delete (the
 /// run goes on).
 pub fn scratch_cmd(a: &[String]) -> i32 {
@@ -340,6 +345,9 @@ pub fn scratch_cmd(a: &[String]) -> i32 {
         eprintln!("{USAGE}");
         return 2;
     };
+    if sub == "alarm" {
+        return alarm_cmd(rest);
+    }
     if sub != "clean" {
         eprintln!("{USAGE}");
         return 2;
@@ -359,6 +367,140 @@ pub fn scratch_cmd(a: &[String]) -> i32 {
         eprintln!("{e}");
     }
     r.code
+}
+
+// ---------------------------------------------------------------- the alarm (scratch alarm)
+
+/// The bytes of one GB, as the two alarm keys count it. The CLI passes it; an in-process test passes a smaller one.
+pub const GB: u64 = 1_000_000_000;
+
+/// One parsed `harness scratch alarm` command line.
+#[derive(Debug, Clone)]
+pub struct AlarmArgs {
+    pub config: PathBuf,
+}
+
+/// `harness scratch alarm ...` (the arguments after `alarm`): `--config <abs file>` and nothing else.
+pub fn parse_alarm(a: &[String]) -> Result<AlarmArgs, Stop> {
+    match a {
+        [] => Err(usage_err("--config is required")),
+        [_] if a[0] == "--config" => Err(usage_err("an option is missing its value")),
+        [flag, v] if flag == "--config" => {
+            plain_absolute(v).then(|| AlarmArgs { config: PathBuf::from(v) }).ok_or_else(|| usage_err("--config must be an absolute path with no `.` or `..` component"))
+        }
+        _ if a.iter().filter(|s| s.as_str() == "--config").count() > 1 => Err(usage_err("an option was given twice")),
+        // the first word that is not `--config` or its value; a stray word is not echoed: it may be a path
+        [flag, _, w, ..] if flag == "--config" && !w.starts_with("--") => Err(usage_err("unexpected argument")),
+        [w, ..] if w.starts_with("--") => Err(usage_err("unknown option")),
+        _ => Err(usage_err("unexpected argument")),
+    }
+}
+
+/// `harness scratch alarm --config <abs file>`: exit 0 with no line, 1 with one or more, 2 with one stderr line (and
+/// the other alarm lines, when that line names a job tmp that cannot be read).
+fn alarm_cmd(a: &[String]) -> i32 {
+    let r = match parse_alarm(a) {
+        Ok(x) => alarm(&x, GB, &lane::free_bytes),
+        Err(Stop(code, m)) => Run { lines: Vec::new(), code, stderr: Some(format!("scratch: {m}")) },
+    };
+    for l in &r.lines {
+        println!("{l}");
+    }
+    if let Some(e) = &r.stderr {
+        eprintln!("{e}");
+    }
+    r.code
+}
+
+/// The alarm, read only. `gb` is the bytes of one GB and `free_bytes` the free figure of a folder (`None`: it cannot
+/// be read). The exits are those of `alarm_cmd`. A job tmp that cannot be read hides no other line: stderr names the
+/// first such job in name order.
+pub fn alarm(args: &AlarmArgs, gb: u64, free_bytes: &dyn Fn(&Path) -> Option<u64>) -> Run {
+    match alarm_run(args, gb, free_bytes) {
+        Ok(r) => r,
+        Err(Stop(code, m)) => Run { lines: Vec::new(), code, stderr: Some(format!("scratch: {m}")) },
+    }
+}
+
+fn alarm_run(a: &AlarmArgs, gb: u64, free_bytes: &dyn Fn(&Path) -> Option<u64>) -> Result<Run, Stop> {
+    let miss = |k: &str| Stop(2, format!("cleanup.{k} is missing from the config"));
+    let cfg = Config::load(&a.config).map_err(|e| Stop(2, format!("config unreadable ({e})")))?;
+    let c = cfg.cleanup();
+    let root = c.jobs_root.as_deref().ok_or_else(|| miss("jobs_root"))?;
+    let free_gb = c.alarm_free_gb.ok_or_else(|| miss("alarm_free_gb"))?;
+    let tmp_gb = c.alarm_job_tmp_gb.ok_or_else(|| miss("alarm_job_tmp_gb"))?;
+    let jobs_root = canonical_dir(&[], "jobs root", Path::new(root)).map_err(|Halt(code, m, _)| Stop(code, m))?;
+    let names = sorted_names(&jobs_root).map_err(|_| Stop(2, "jobs root cannot be read".to_string()))?;
+    let free = free_bytes(&jobs_root).ok_or_else(|| Stop(2, "the free space of the jobs root cannot be read".to_string()))?;
+    let mut lines = Vec::new();
+    if free < free_gb.saturating_mul(gb) {
+        lines.push(format!("alarm low-disk free_gb={} alarm_free_gb={free_gb}", free / gb));
+    }
+    // is there a real folder at the path: `Ok(false)` is a link, a file or nothing there; `Err` cannot be examined
+    let real_dir = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) if not_found(&e) => Ok(false),
+        Err(_) => Err(()),
+    };
+    let (limit, mut unreadable) = (tmp_gb.saturating_mul(gb), None);
+    for name in &names {
+        let has = real_dir(&jobs_root.join(name)).and_then(|j| if j { real_dir(&jobs_root.join(name).join("tmp")) } else { Ok(false) });
+        if has == Err(()) {
+            unreadable = unreadable.or_else(|| Some(shown(name.as_bytes())));
+            continue;
+        }
+        let (bytes, whole) = if has == Ok(true) { size(&jobs_root.join(name).join("tmp"), limit, &mut HashSet::new()) } else { (0, true) };
+        if bytes > limit {
+            lines.push(format!("alarm job-tmp job={} alarm_job_tmp_gb={tmp_gb}", shown(name.as_bytes())));
+        }
+        if !whole {
+            unreadable = unreadable.or_else(|| Some(shown(name.as_bytes())));
+        }
+    }
+    match unreadable {
+        Some(job) => Ok(Run { lines, code: 2, stderr: Some(format!("scratch: the job tmp of {job} cannot be read")) }),
+        None => Ok(Run { code: i32::from(!lines.is_empty()), lines, stderr: None }),
+    }
+}
+
+/// The bytes the regular files of `dir` take on disk (blocks times 512), a file with more than one name counted
+/// once, and whether each entry the walk came to could be read. No link is entered. The walk stops once `bytes` is
+/// over `limit`, so what lies behind that point is not looked at; an entry gone while it is walked is skipped.
+fn size(dir: &Path, limit: u64, seen: &mut HashSet<(u64, u64)>) -> (u64, bool) {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if not_found(&e) => return (0, true),
+        Err(_) => return (0, false),
+    };
+    let (mut bytes, mut whole) = (0u64, true);
+    for ent in rd {
+        let path = match ent {
+            Ok(e) => e.path(),
+            Err(e) if not_found(&e) => continue,
+            Err(_) => {
+                whole = false;
+                continue;
+            }
+        };
+        let m = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if not_found(&e) => continue,
+            Err(_) => {
+                whole = false;
+                continue;
+            }
+        };
+        if m.file_type().is_dir() {
+            let (more, w) = size(&path, limit - bytes, seen);
+            (bytes, whole) = (bytes.saturating_add(more), whole && w);
+        } else if m.is_file() && seen.insert((m.dev(), m.ino())) {
+            bytes = bytes.saturating_add(m.blocks() * 512);
+        }
+        if bytes > limit {
+            return (bytes, whole);
+        }
+    }
+    (bytes, whole)
 }
 
 // ---------------------------------------------------------------- small helpers

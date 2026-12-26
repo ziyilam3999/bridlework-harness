@@ -4,7 +4,7 @@
 
 A clone is also kept when another repo in the job tmp shares its store, since its own refs do not say what that repo holds. The shapes the scan covers (check 5): an `objects/info/alternates` line, a `commondir` file, and a symbolic link anywhere inside a repo folder that leads outside that folder (git-new-workdir links `objects`, `refs`, `packed-refs` and `config`; a link at the pack folder, at one `objects/xx` folder or at one ref file is the same shape). A link that leads inside the same repo folder names nothing. A shape outside that list is not seen (Known limits, Alternates).
 
-Code: `core/rust/harness/src/scratch.rs` (Unix only), the verb dispatch in `core/rust/harness/src/cli.rs`, the `cleanup` section in `core/rust/harness/src/config.rs` (`docs/config-contract.md`). The delete goes through the engine's no-follow delete path, `quarantine::walk_and_delete`, the one `quarantine` uses for listed entries (`docs/quarantine.md`); the live tickets are the lane records (`docs/lanes.md`). The config key `quarantine_age_days` is read by the quarantine part (`--quarantine`, below). The keys `alarm_free_gb` and `alarm_job_tmp_gb` belong to the part that follows this one (the disk alarm) and are read by neither yet.
+Code: `core/rust/harness/src/scratch.rs` (Unix only), the verb dispatch in `core/rust/harness/src/cli.rs`, the `cleanup` section in `core/rust/harness/src/config.rs` (`docs/config-contract.md`). The delete goes through the engine's no-follow delete path, `quarantine::walk_and_delete`, the one `quarantine` uses for listed entries (`docs/quarantine.md`); the live tickets are the lane records (`docs/lanes.md`). The config key `quarantine_age_days` is read by the quarantine part (`--quarantine`, below). The keys `alarm_free_gb` and `alarm_job_tmp_gb` are read by `harness scratch alarm` (the section "The alarm" below).
 
 ## The call
 
@@ -33,10 +33,10 @@ harness scratch clean --config <file> --lanes-dir <abs> --lanes-config <file> --
 | `cleanup.busy_minutes` | 1 to 1440 | yes (required with `--job-tmp`; not read by a quarantine-only run) |
 | `cleanup.quarantine_dir` | absolute path | yes, when set: a local-path remote inside it keeps the clone; required with `--quarantine` (the folder that part walks) |
 | `cleanup.quarantine_age_days` | 1 to 365 | yes (required with `--quarantine`: N, the age in days at which a session entry is old) |
-| `cleanup.alarm_free_gb` | 1 to 10000 | no (the alarm) |
-| `cleanup.alarm_job_tmp_gb` | 1 to 10000 | no (the alarm) |
+| `cleanup.alarm_free_gb` | 1 to 10000 | no (read and required by `scratch alarm`) |
+| `cleanup.alarm_job_tmp_gb` | 1 to 10000 | no (read and required by `scratch alarm`) |
 
-A file without the section loads exactly as before. Every verb that loads the config checks the section's keys (a bad `cleanup` key refuses the load); only `scratch clean` uses their values. An engine older than this verb refuses the unknown section, so the section is added to a private file only after the engine named by bw.conf `ENGINE` is rebuilt from a master that holds this ticket.
+A file without the section loads exactly as before. Every verb that loads the config checks the section's keys (a bad `cleanup` key refuses the load); only `scratch clean` and `scratch alarm` use their values. An engine older than this verb refuses the unknown section, so the section is added to a private file only after the engine named by bw.conf `ENGINE` is rebuilt from a master that holds this ticket.
 
 ## Candidates
 
@@ -98,7 +98,7 @@ A clone is removed only through the engine's no-follow delete path (`quarantine:
 
 ## Refusals (exit 2) and stops (exit 3)
 
-A refusal is exit 2, one stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted; `harness scratch` alone and `harness scratch <another word>` are exit 2 with the usage text (a line with no `scratch:` prefix) instead.
+A refusal is exit 2, one stderr line `scratch: <phrase>`, nothing on stdout, nothing deleted; `harness scratch` alone and `harness scratch <a word other than clean or alarm>` are exit 2 with the usage text (a line with no `scratch:` prefix) instead.
 
 | phrase | when |
 | --- | --- |
@@ -119,7 +119,11 @@ A refusal is exit 2, one stderr line `scratch: <phrase>`, nothing on stdout, not
 
 A stop is exit 3 with one stderr line: `scratch: busy` (another run holds the lock, or the jobs root cannot be opened or locked), `scratch: lanes unreadable`, `scratch: over the job tmp walk cap; nothing was deleted`, `scratch: the job tmp cannot be read; nothing was deleted`, `scratch: the quarantine dir cannot be read; nothing was deleted` (with `--quarantine`: its top-level listing cannot be read; read before the first verdict of either part, so nothing was deleted), `scratch: record append failed`, and the one-thread line of a delete. `scratch: record append failed` stops the run at once: earlier deletes stand and later items are not handled.
 
-## Exit codes
+## The alarm (`scratch alarm`)
+
+The call is `harness scratch alarm --config <abs file>`. Read only: nothing is written, locked or deleted. The config needs `cleanup.jobs_root` and both alarm keys (1 GB is 1000000000 bytes). It prints `alarm low-disk free_gb=<n> alarm_free_gb=<limit>` when the disk of the jobs root has less free space than the limit (`<n>` is the free bytes rounded down to GB), then `alarm job-tmp job=<name> alarm_job_tmp_gb=<limit>` for each real folder `<jobs_root>/<name>/tmp` whose files take more disk than the limit (the allocated size, blocks times 512), in byte order of the names; `<name>` is printed as `<rel>` is above (hex when a byte is outside 0x21-0x7e). A value equal to its limit prints no line. No link is followed at `<name>`, at `tmp` or below; a file with more than one name counts once; a file gone during the walk is skipped (no test: it needs a race). Exit 0 with no line, 1 with one or more, 2 with one stderr line `scratch: <phrase>`. Exit 2 with nothing on stdout: a bad command line (no `--config`, another flag, one argument too many, a `--config` path that is relative or has a `.` or `..` part), `config unreadable (...)`, `cleanup.<key> is missing from the config` for each of the three keys, `jobs root cannot be resolved`, `jobs root is not a directory`, `jobs root cannot be read`, `the free space of the jobs root cannot be read`. Exit 2 with the other alarm lines still printed: `the job tmp of <name> cannot be read`, which names the first such job in name order; a job over the limit in the part that was read has its line too. A folder of mode 444 that holds an entry is one that cannot be read (the lookup of the entry is refused, but for root), and so is a path longer than the file system's limit. The walk of a job tmp has no cap on entries and stops once the job is over its limit: what lies behind that point is not looked at, so an unreadable folder there is not reported. Its time on a large jobs folder was not measured. Nothing calls the verb yet. The tests are `core/rust/harness/tests/scratch_alarm_cli.rs`.
+
+## Exit codes of `scratch clean`
 
 - `0`: the run finished and no delete failed (kept clones and kept quarantine items are not failures).
 - `2`: a refusal, a record that cannot be opened, or the usage text (a missing or unknown sub-verb); nothing deleted, nothing on stdout.
