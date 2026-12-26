@@ -161,8 +161,8 @@ fn sa_unreadable() {
     let mut a = arm();
     job(&a.jobs, "a", BLOCK + 1);
     job(&a.jobs, "p", 2 * BLOCK);
-    // job folders m and o; p is over the limit and holds a 000 folder; the 000 folder of n is made before its readable one, that of q after it
-    for d in ["m", "o", "n/tmp/x", "n/tmp/z", "q/tmp/b", "q/tmp/a", "p/x"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
+    // job folders m and o; p is over the limit and holds a 000 folder. The 000 folder of n is made before its readable one, that of q after it: a listing by creation order or by name hash meets the 000 folder of n first, one by reverse creation that of q
+    for d in ["m", "o", "n/tmp/x", "n/tmp/y", "q/tmp/b", "q/tmp/a", "p/x"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
     for d in ["m", "o", "n/tmp/x", "q/tmp/a", "p/x"] { mode(&mut a, d, 0o000); }
     // m comes first of the unreadable jobs in name order
     is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=p alarm_job_tmp_gb=1"], 2, "scratch: the job tmp of m cannot be read");
