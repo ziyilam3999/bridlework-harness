@@ -32,7 +32,7 @@ stub sysctl 'case "$*" in
 *) exit 1 ;;
 esac'
 stub ps '[ "$*" = "-axwwo pid=,rss=,comm=" ] || exit 3
-eval "${PSX-}"; printf "\377 1\n9 - python3\n"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
+eval "${PSX-}"; printf "\377 1\n9 - dashy\n8 celly\n7 - othery\n"; printf "%s\n" " 101 3000 /usr/bin/python3" " 303 4000 /opt/py thon/python3" " 202 3072 python3.9" " 404 1024 xpython3" " 505 1536 python3x" " 999 1 hangy" " 777 1 sigy" " 555 1 errp" " 444 1 emptyp"'
 stub lsof '[ "$1$2" = -nP-p ] || exit 3
 case "$3" in
 101) printf "COMMAND PID FD\na\nb\nc\n" ;;
@@ -50,14 +50,14 @@ ago() { python3 -c 'import os, sys, time; os.utime(sys.argv[1], (time.time() - f
 plist() { printf '<plist version="1.0"><dict>%s</dict></plist>' "$3" >"$T/$1/$2.plist"; }
 : >"$T/dir/b"; : >"$T/dir/c"; : >"$T/dir/.hidden"; : >"$HOME/hdir/one"; : >"$HOME/hdir/two"
 : >"$T/f"; ago "$T/f" 300; : >"$T/ahead"
-plist jobs a '<key>Label</key><string>listed2</string>'
-plist jobs c '<key>Label</key><string>listed</string>'
+plist jobs a '<key>Label</key><string>listed2</string>'; plist jobs c '<key>Label</key><string>listed</string>'
 plist jobs e "<key>Label</key><string>lab${N}listed</string>"
 plist jobs h '<key>X</key><string>1</string>'
 plist jobs i '<key>Label</key><integer>5</integer>'
+# A blank at the edge of a listed id, or another letter case, keeps the job unlisted.
+plist jobs j "<key>Label</key><string> listed</string>"; plist jobs k '<key>Label</key><string>LISTED</string>'
 E=$'\xc3\xa9'; plist jobs-u u "<key>Label</key><string>lab-$E</string>"; mkfifo "$T/jobs-u/p.plist"; plist jobs-u v '<key>Label</key><string> </string>'
-printf 'not a plist' >"$T/jobs/b.plist"
-printf 'x' >"$T/jobs/d.txt"
+printf 'not a plist' >"$T/jobs/b.plist"; printf 'x' >"$T/jobs/d.txt"
 ln -s "$T/nothing" "$T/jobs/g.plist"
 
 # S <ok> <rows> <over> <unknown> <unmeasured>: the last line of a run, its list hash and its time masked
@@ -94,11 +94,11 @@ mkdir "$T/py" && export PYTHONPATH=$T/py free=7  # statvfs: the path must be the
 printf '%s\n' 'import os, types' 'real = os.statvfs' 'os.statvfs = lambda p: real(p) and types.SimpleNamespace(f_bavail=2097151, f_frsize=4096)' >"$T/py/sitecustomize.py"
 four df disk_free_gb "$T" "$free"
 Q="listed\tnone\t-\t-\t-\t-\twatched by hand\nb.plist\tnone\t-\t-\t-\t-\twatched by hand\ng.plist\tnone\t-\t-\t-\t-\twatched by hand\n"
-M="(listed2, lab?listed, h.plist, i.plist)"
-ok lu-at-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
-ok lu-over-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t3\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit max 3; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
-ok lu-at-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t4\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
-ok lu-under-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t5\tnow\tw\n$Q" 1 "OVER lu: 4 $M, limit min 5; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
+M="(listed2, lab?listed, h.plist, i.plist,  listed, LISTED)"  # two blanks before listed: the join, then the one of its Label
+ok lu-at-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t6\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
+ok lu-over-max "lu\tlaunchd_unlisted\t$T/jobs\tmax\t5\tnow\tw\n$Q" 1 "OVER lu: 6 $M, limit max 5; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
+ok lu-at-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t6\tnow\tw\n$Q" 0 "$(S 1 4 0 0 3)" ""
+ok lu-under-min "lu\tlaunchd_unlisted\t$T/jobs\tmin\t7\tnow\tw\n$Q" 1 "OVER lu: 6 $M, limit min 7; tell=now; why this limit: w${N}$(S 0 4 1 0 3)" ""
 ok order-none-log "# c\n\n \t\nzeta_9\tsysctl\tint\tmax\t1\tlog\twhy one\nAlpha\tnone\t-\t-\t-\t-\twatched\nbeta\tgetconf_exit\ttwo\tmin\t3\tnow\twhy two\n" 1 "OVER zeta_9: 4096, limit max 1; tell=log; why this limit: why one${N}OVER beta: 2, limit min 3; tell=now; why this limit: why two${N}$(S 0 3 2 0 1)" ""
 ok tilde "td\tdir_entries\t~/hdir\tmax\t1\tnow\tw\n" 1 "OVER td: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
 ok variable "vp\tdir_entries\t\$HOME/hdir\tmax\t1\tnow\tw\n" 1 "OVER vp: 2, limit max 1; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""; ok below-zero "ng\tsysctl\tneg\tmin\t0\tnow\tw\n" 1 "OVER ng: -1, limit min 0; tell=now; why this limit: w${N}$(S 0 1 1 0 0)" ""
@@ -127,9 +127,9 @@ unk sf sysctl frac "sysctl printed no whole number"
 unk sw swap_used_mb int "sysctl printed no used number"
 unk gs getconf_exit sig "getconf ended by signal 15"; unk ss sysctl sig "sysctl ended by signal 15"
 export PSX="exit 1"; unk px proc_rss_mb python3 "ps ended 1"; PSX="exit 0"; unk pz proc_rss_mb python3 "no process named python3"
-PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; unset PSX
-unk pr proc_rss_mb nobody "no process named nobody"
-unk pf proc_open_files nobody "no process named nobody"
+PSX='kill -TERM "$$"'; unk pk proc_rss_mb python3 "ps ended by signal 15"; PSX='printf " 606 - python3\n"'; unk rss-bad-cell-beside-good proc_rss_mb python3 "ps printed no whole memory for pid 606"; unset PSX
+unk pr proc_rss_mb nobody "no process named nobody"; unk pf proc_open_files nobody "no process named nobody"
+unk rss-bad-cell proc_rss_mb dashy "ps printed no whole memory for pid 9"; unk open-bad-cell proc_open_files dashy "ps printed no whole memory for pid 9"; unk rss-no-cell proc_rss_mb celly "ps printed no whole memory for pid 8"; unk open-no-cell proc_open_files celly "ps printed no whole memory for pid 8"
 unk pe proc_open_files errp "lsof ended 1"
 unk pn proc_open_files emptyp "lsof printed nothing"
 unk psig proc_open_files sigy "lsof ended by signal 15"
@@ -137,11 +137,11 @@ unk de dir_entries "$T/nope" "$T/nope is missing"
 unk dd dir_entries "$T/f" "$T/f has a part that is no folder"
 unk fa file_age_min "$T/nope" "$T/nope is missing"
 unk ff file_age_min "$T" "$T is no file"; mkfifo "$T/pipe"; unk fp file_age_min "$T/pipe" "$T/pipe is no file"
-ok lu-unread-named "lu\tlaunchd_unlisted\t$T/jobs\tmax\t0\tnow\tw\nlisted\tnone\t-\t-\t-\t-\tw\n" 1 "OVER lu: 6 (listed2, b.plist, lab?listed, g.plist, h.plist, i.plist), limit max 0; tell=now; why this limit: w${N}$(S 0 2 1 0 1)" ""
+ok lu-unread-named "lu\tlaunchd_unlisted\t$T/jobs\tmax\t0\tnow\tw\nlisted\tnone\t-\t-\t-\t-\tw\n" 1 "OVER lu: 8 (listed2, b.plist, lab?listed, g.plist, h.plist, i.plist,  listed, LISTED), limit max 0; tell=now; why this limit: w${N}$(S 0 2 1 0 1)" ""
 ago "$T/ahead" -120; unk ft file_age_min "$T/ahead" "$T/ahead was changed over a minute ahead"
 unk df disk_free_gb "$T/nope" "$T/nope is missing"
 unk lu launchd_unlisted "$T/nope" "$T/nope is missing"
-unk rp dir_entries rel/dir "rel/dir is not a full path"
+unk rp dir_entries rel/dir "rel/dir is not a full path"; mkdir "$T/d:x"; ok colon-path "cp\tdir_entries\t$T/d:x\tmax\t0\tnow\tw\n" 0 "$(S 1 1 0 0 0)" ""
 
 no six-cells "a\tgetconf_exit\tx\tmax\tnow\tw\n" "line 1: 6 cells where 7 are needed"
 no empty-cell "a\tgetconf_exit\t\tmax\t1\tnow\tw\n" "line 1: an empty cell or a blank at its edge"
@@ -151,8 +151,8 @@ no id-twice "# c\na\tgetconf_exit\tx\tmax\t1\tnow\tw\na\tsysctl\tint\tmax\t1\tno
 no id-char "a/b\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"; no id-letter "a\303\251\tgetconf_exit\tx\tmax\t1\tnow\tw\n" "line 1: the id has a character outside A-Z a-z 0-9 . _ -"
 no probe "a\tprobe\tx\tmax\t1\tnow\tw\n" "line 1: unknown probe"
 no arg-dash "a\tgetconf_exit\t-x\tmax\t1\tnow\tw\n" "line 1: the arg starts with -"
-no sysctl-set "a\tsysctl\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds ="
-no swap-set "a\tswap_used_mb\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds ="
+no sysctl-set "a\tsysctl\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds = or :"; no sysctl-colon "a\tsysctl\tx:1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds = or :"
+no swap-set "a\tswap_used_mb\tx=1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds = or :"; no swap-colon "a\tswap_used_mb\tx:1\tmax\t1\tnow\tw\n" "line 1: the arg of sysctl or swap_used_mb holds = or :"
 no side-word "a\tgetconf_exit\tx\tlimit\t1\tnow\tw\n" "line 1: the limit word is not max or min"
 no limit-text "a\tgetconf_exit\tx\tmax\tx\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"; no limit-other-digit "a\tgetconf_exit\tx\tmax\t\331\241\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"; no limit-minus "a\tgetconf_exit\tx\tmax\t-1\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"
 no limit-10-digits "a\tgetconf_exit\tx\tmax\t1234567890\tnow\tw\n" "line 1: the limit is not 1 to 9 digits"

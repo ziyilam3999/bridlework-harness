@@ -83,7 +83,7 @@ def parse(lines):
             rows.append((rid, probe, arg, side, 0, tell, why))
             continue
         need(not arg.startswith("-"), "the arg starts with -", n)
-        need("=" not in arg or probe not in ("sysctl", "swap_used_mb"), "the arg of sysctl or swap_used_mb holds =", n)
+        need(not ("=" in arg or ":" in arg) or probe not in ("sysctl", "swap_used_mb"), "the arg of sysctl or swap_used_mb holds = or :", n)
         need(side in ("max", "min"), "the limit word is not max or min", n)
         need(re.fullmatch(r"[0-9]{1,9}", limit), "the limit is not 1 to 9 digits", n)
         need(tell in ("now", "log"), "tell is not now or log", n)
@@ -119,9 +119,13 @@ def sysctl(arg, swap=False):
 
 def processes(name):
     """(pid, rss in KB) of the processes with this name: the whole last part of what ps prints as comm."""
-    out = command(["ps", "-axwwo", "pid=,rss=,comm="])
-    found = [(p[0], int(p[1])) for p in (line.split(None, 2) for line in out.splitlines())
-             if len(p) == 3 and p[1].isdigit() and p[2].rsplit("/", 1)[-1] == name]
+    found = []
+    for line in command(["ps", "-axwwo", "pid=,rss=,comm="]).splitlines():
+        p = line.split(None, 2)
+        if p and p[-1].rsplit("/", 1)[-1] == name:  # a line of another name is skipped
+            if len(p) < 3 or not p[1].isdigit():
+                raise Unknown("ps printed no whole memory for pid %s" % p[0])
+            found.append((p[0], int(p[1])))
     if not found:
         raise Unknown("no process named %s" % name)
     return found
