@@ -100,13 +100,15 @@ def static_checks(text, readme):
             if re.search(r"(^|[;&|(]\s*)(curl|wget)\b", line) and not (('"$BASE/' in line or '"$SRC_URL"' in line) and "http" not in line):
                 badnet.append(i)
     res.append(("static-downloads-only-via-BASE-and-SRC_URL", not badnet, "in %s" % badnet))
+    soft = [l for i in ("download", "upgrade-download") for l in blocks.get(i, "").split("\n") if l.startswith("curl ") and not (l.startswith("curl -f") and l.endswith(" &&"))]
+    res.append(("static-download-lines-fail-on-http-error-and-chain", not soft, "%s" % soft))
     res.append(("static-repo-line", re.search(r"^REPO=ziyilam3999/bridlework-harness$", vb, re.M) is not None and "<owner>" not in text, "REPO line or owner placeholder"))
     head = text.split("\n## ", 1)[0]
-    want = ("Linux x86_64", "Apple silicon Mac (arm64)", "in order", "one terminal window", "404", "Build from source")
+    want = ("Linux x86_64", "Apple silicon Mac (arm64)", "in order", "one terminal window", "stop at the first block", "404", "Build from source")
     res.append(("static-first-lines-both-systems-and-404", all(w in head for w in want), "the first lines lack %s" % [w for w in want if w not in head]))
-    res.append(("static-no-publish-claim", not re.search(r"\bpublish(es|ed)?\b", text), "a sentence says what is published"))
+    res.append(("static-no-publish-claim", not re.search(r"(?i)\bpublish", text), "a sentence says what is published"))
     fences = FENCE_ALL_RE.findall(text)
-    badc = [b[:60] for b in fences if re.search(r"(^|[\s;&|(])#|<[a-z][a-z-]*>", b, re.M)]
+    badc = [b[:60] for b in fences if re.search(r"(^|[\s;&|(])#|<[A-Za-z][A-Za-z_-]*>", b, re.M)]
     res.append(("static-no-comment-or-placeholder-in-code-blocks", not badc, "in %r" % badc[:3]))
     up = text.split("\n## Upgrade\n", 1)[1].split("<!-- step:", 1)[0] if "\n## Upgrade\n" in text else ""
     res.append(("static-upgrade-says-when-and-which-blocks", all(w in up for w in ("only when", "newer version", "new terminal window", "vars", "plugin")), "Upgrade before its first block: %r" % up[:200]))
@@ -411,7 +413,7 @@ def arm_planted():
         check("planted-f%d-%s-absent-fails-prereqs" % (n + 2, t), red(r, "prereqs", "xcode-select --install"), "results %s" % r)
     # (g) a stubbed uname: vars picks its engine, or refuses and download runs no curl
     log = os.path.join(S, "curl-calls")
-    for sysname, machine in (("Linux", "x86_64"), ("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "aarch64")):
+    for sysname, machine in (("Linux", "x86_64"), ("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "aarch64"), ("Linux", "arm64")):
         ud = stub(os.path.join(S, "un-" + sysname), "uname", '[ "$1" = -s ] && echo %s || echo %s' % (sysname, machine))
         cd = stub(os.path.join(S, "cu"), "curl", 'echo call >> "$SMOKE_CURL_LOG"\nexec "$SMOKE_CURL" "$@"')
         open(log, "w").close()
@@ -419,7 +421,7 @@ def arm_planted():
         tri = TRIPLES.get(sysname + ":" + machine)
         tag = "planted-g-uname-%s-%s-" % (sysname, machine)
         if tri:
-            check(tag + "picks-its-engine", lt("vars")[0] == 0 and lt("vars")[1].strip().split("\n")[-1] == OLD + " " + tri and r[1][1] == (tri == TRIPLE),
+            check(tag + "picks-its-engine", lt("vars")[0] == 0 and lt("vars")[1].strip() == OLD + " " + tri and r[1][1] == (tri == TRIPLE),
                   "vars %r, download %r" % (lt("vars")[1][-200:], r[1][2][-300:]))
         else:
             check(tag + "vars-refuses-and-download-fetches-nothing", r[0][1] is False and lt("vars")[0] != 0 and ("%s %s" % (sysname, machine)) in lt("vars")[1]
