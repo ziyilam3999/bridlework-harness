@@ -10,7 +10,8 @@ beside them applies. `ci/install-guide-smoke.sh` runs the step blocks against a 
 Conventions in the `Expected:` lines: `exit N` is the exit code of the block (0 when absent), a `code` token must appear in
 the output, a digits-only token must be a whole output line, and `×N` after a token means exactly N lines contain it.
 
-A release has exactly three assets: the plugin tarball, the engine tarball, and `SHA256SUMS`. The example config and the
+A release has exactly four assets: the plugin tarball, one engine tarball for Linux x86_64, one for Apple silicon Macs, and
+`SHA256SUMS`. You download three of them: the engine for your machine and the other two. The example config and the
 example project are not in those assets; the guide takes them from the tag's source archive.
 
 ## Install
@@ -47,8 +48,8 @@ sha256() { case "$(uname -s)" in Darwin) shasum -a 256 "$@" ;; *) sha256sum "$@"
 ```
 Expected: exit 0; the last output line is `0.1.0 x86_64-unknown-linux-gnu` on Linux and `0.1.0 aarch64-apple-darwin` on a Mac
 
-Download the three release assets, plus the tag's source archive, into a new empty folder. The block stops at the first file
-it cannot fetch whole.
+Download the three release assets for this machine, plus the tag's source archive, into a new empty folder. The block stops
+at the first file it cannot fetch whole.
 
 <!-- step: download -->
 ```sh
@@ -63,8 +64,9 @@ ls | wc -l | tr -d ' '
 ```
 Expected: `4`
 
-Verify the downloads. `SHA256SUMS` also lists `release-notes.md`, which is the release's description and not a download,
-so use `--ignore-missing`. If any line says `FAILED` the command exits non-zero: stop, delete the folder and download again.
+Verify the downloads. `SHA256SUMS` also lists the engine of the other machine type, and `release-notes.md`, which is the
+release's description and not a download, so use `--ignore-missing`. If any line says `FAILED` the command exits non-zero:
+stop, delete the folder and download again.
 `src.tar.gz` is **not** covered by `SHA256SUMS`: it is GitHub's own archive of the tag.
 
 <!-- step: verify -->
