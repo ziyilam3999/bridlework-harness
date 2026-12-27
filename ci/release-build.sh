@@ -1,23 +1,24 @@
 #!/bin/sh
-# Release build. Usage: ci/release-build.sh <github-ref> <dist-dir>
+# Release build. Usage: ci/release-build.sh <github-ref> <dist-dir> [<extra-engine>...]
 # Packs the tracked plugins/claude bundle at HEAD into a reproducible tarball and writes release-notes.md and SHA256SUMS.
 # It also packs the engine at core/rust/target/release/harness (the same binary that ran the scan and the plugin check) into a
-# reproducible tarball named from the engine's own header (ELF or Mach-O), never from the host.
-# Exit 0 clean, 1 on any refusal (fail closed). Prints only dist_files=4 and the file names.
+# reproducible tarball named from the engine's own header (ELF or Mach-O), not from the host; each extra engine path given after
+# the dist folder is packed the same way.
+# Exit 0 clean, 1 on any refusal (fail closed). Prints dist_files=<count> and the file names.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 root="$here/.."
 eng="$root/core/rust/target/release/harness"
 ref="$1"
 dist="$2"
-if [ "$#" -ne 2 ] || [ -z "$ref" ] || [ -z "$dist" ]; then
-  echo "release-build: usage: ci/release-build.sh <github-ref> <dist-dir>" >&2
+if [ "$#" -lt 2 ] || [ -z "$ref" ] || [ -z "$dist" ]; then
+  echo "release-build: usage: ci/release-build.sh <github-ref> <dist-dir> [<extra-engine>...]" >&2
   exit 1
 fi
 if [ ! -x "$eng" ]; then
   echo "release-build: engine missing; build it first" >&2
   exit 1
 fi
-exec python3 -I - "$root" "$eng" "$ref" "$dist" <<'PY'
+exec python3 -I - "$root" "$eng" "$ref" "$dist" "$@" <<'PY'
 import gzip, io, json, os, re, subprocess, sys, tarfile
 
 root, eng, ref, dist = sys.argv[1:5]
@@ -58,10 +59,11 @@ if tagc.returncode != 0 or tagc.stdout.decode().strip() != head:
     die("tag does not name the checked-out commit")
 
 
-def target_of(path):
+def engine_of(data, what):
     """Name the target from the binary's own header; refuse anything unknown."""
-    with open(path, "rb") as fh:
-        h = fh.read(32)
+    if len(data) > MAX_ENGINE:
+        die("%s is over the size bound" % what)
+    h = data[:32]
     if h[:4] == b"\x7fELF" and len(h) >= 20 and h[4] == 2 and h[5] == 1:
         mach = int.from_bytes(h[18:20], "little")
         if mach == 0x3E:
@@ -74,17 +76,37 @@ def target_of(path):
             return "x86_64-apple-darwin"
         if cpu == 0x0100000C:
             return "aarch64-apple-darwin"
-    die("engine is not a known target")
+    die("%s is not a known target" % what)
 
 
-size = os.path.getsize(eng)
-if size > MAX_ENGINE:
-    die("engine is over the size bound")
-triple = target_of(eng)
+def read_extra(path):
+    """The target and the bytes of one extra engine, read once, so the header names the bytes that are packed."""
+    try:
+        if not os.path.isfile(path):
+            die("extra engine is not a file")
+        data = open(path, "rb").read(MAX_ENGINE + 1)
+    except OSError:
+        die("extra engine is unreadable")
+    return engine_of(data, "extra engine"), data
+
+
+try:
+    edata = open(eng, "rb").read(MAX_ENGINE + 1)
+except OSError:
+    die("engine is unreadable")
+triple = engine_of(edata, "engine")
 if subprocess.run([eng, "plugin", "check", "--repo", root], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
     die("plugin check failed")
 if os.path.lexists(dist) and (not os.path.isdir(dist) or os.listdir(dist)):
     die("dist folder exists and is not empty")
+# Each engine is checked before the dist folder is made, so a bad extra engine after a good one refuses the whole run.
+packed = [(triple, edata)]
+for path in sys.argv[5:]:
+    et, xdata = read_extra(path)
+    if any(et == t for t, _ in packed):
+        die("two engines for %s" % et)
+    packed.append((et, xdata))
+packed.sort()
 ctime = int(git("show", "-s", "--format=%ct", "HEAD").strip())
 
 entries = []
@@ -117,40 +139,40 @@ with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tf:
 with open(os.path.join(dist, name), "wb") as fh:
     with gzip.GzipFile(filename="", mode="wb", fileobj=fh, mtime=ctime, compresslevel=9) as gz:
         gz.write(raw.getvalue())
-ename = "bridlework-harness-engine-%s-%s.tar.gz" % (ver, triple)
-edir = "bridlework-harness-engine-%s-%s/" % (ver, triple)
-edata = open(eng, "rb").read()
-if len(edata) > MAX_ENGINE:
-    die("engine is over the size bound")
-license_blob = git("cat-file", "blob", "HEAD:LICENSE", raw=True)
-eraw = io.BytesIO()
-with tarfile.open(fileobj=eraw, mode="w", format=tarfile.GNU_FORMAT) as tf:
-    for mname, mdata, mmode in ((edir + "harness", edata, 0o755), (edir + "LICENSE", license_blob, 0o644)):
-        ti = tarfile.TarInfo(mname)
-        ti.size = len(mdata)
-        ti.mtime = ctime
-        ti.uid = ti.gid = 0
-        ti.uname = ti.gname = ""
-        ti.mode = mmode
-        ti.type = tarfile.REGTYPE
-        tf.addfile(ti, io.BytesIO(mdata))
-with open(os.path.join(dist, ename), "wb") as fh:
-    with gzip.GzipFile(filename="", mode="wb", fileobj=fh, mtime=ctime, compresslevel=9) as gz:
-        gz.write(eraw.getvalue())
+enames = []
+for t, edata in packed:
+    ename = "bridlework-harness-engine-%s-%s.tar.gz" % (ver, t)
+    edir = "bridlework-harness-engine-%s-%s/" % (ver, t)
+    license_blob = git("cat-file", "blob", "HEAD:LICENSE", raw=True)
+    eraw = io.BytesIO()
+    with tarfile.open(fileobj=eraw, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for mname, mdata, mmode in ((edir + "harness", edata, 0o755), (edir + "LICENSE", license_blob, 0o644)):
+            ti = tarfile.TarInfo(mname)
+            ti.size = len(mdata)
+            ti.mtime = ctime
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
+            ti.mode = mmode
+            ti.type = tarfile.REGTYPE
+            tf.addfile(ti, io.BytesIO(mdata))
+    with open(os.path.join(dist, ename), "wb") as fh:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=fh, mtime=ctime, compresslevel=9) as gz:
+            gz.write(eraw.getvalue())
+    enames.append(ename)
 notes = (
     "# bridlework-harness v%s\n\n"
-    "Assets: %s (the plugins/claude bundle at this tag) and %s (the harness engine, built from this tag).\n\n"
-    "See docs/release.md.\n" % (ver, name, ename)
+    "Assets: %s (the plugins/claude bundle at this tag) and %s (the harness engine%s, built from this tag).\n\n"
+    "See docs/release.md.\n" % (ver, name, ", ".join(enames), "s" if len(enames) > 1 else "")
 )
 with open(os.path.join(dist, "release-notes.md"), "w", encoding="utf-8", newline="\n") as fh:
     fh.write(notes)
 import hashlib
 sums = ""
-for fn in sorted([name, ename, "release-notes.md"]):
+for fn in sorted([name, "release-notes.md"] + enames):
     sums += "%s  %s\n" % (hashlib.sha256(open(os.path.join(dist, fn), "rb").read()).hexdigest(), fn)
 with open(os.path.join(dist, "SHA256SUMS"), "w", encoding="utf-8", newline="\n") as fh:
     fh.write(sums)
-print("dist_files=4")
+print("dist_files=%d" % len(os.listdir(dist)))
 for fn in sorted(os.listdir(dist)):
     print(fn)
 PY
