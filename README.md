@@ -7,21 +7,22 @@
 
 # harness
 
-bridlework-harness holds Claude Code to one job: the files listed for that job.
+bridlework-harness holds Claude Code to one job.
 With the plugin loaded, the edit tools are refused outside the files listed for the job.
-The job cannot be marked done until its check has passed.
+Nor can Claude Code mark the job done, with the plugin loaded, until the job's check has passed.
 
 ## Start here
 
 The first thing to do is the install guide: [docs/install.md](docs/install.md). Run its step blocks in order, in one
 terminal window, and stop at the first block that shows something other than its `Expected:` line. The guide installs the
 harness, then runs a sample job to prove the install works.
+The guide calls a job a "ticket" and its check a "gate".
 
 - Passed: the last block before the Upgrade part prints `last_gate=pass` and `gate_current=yes`. Stop there. The Upgrade
   part is for a machine that has the harness already and wants a newer version.
 - Machines: Linux x86_64, or a Mac with Apple silicon (M1 and later).
 - Tools: `git`, `python3`, `curl`, `tar` and `bash`.
-- Another machine, or error 404 in the download step: use the guide's Build from source part.
+- Another machine, or error 404 in the download step: use the guide's Build from source part. It also needs Rust and a C compiler.
 - No Claude account is needed for the sample job.
 
 ## What is not here
@@ -43,11 +44,11 @@ Apache-2.0; see [LICENSE](LICENSE).
 
     cd core/rust && cargo build --release
 
-The hook looks for the binary at `core/rust/target/release/harness`.
+The git hooks look for the binary at `core/rust/target/release/harness`.
 
 ### Hooks
 
-Turn the hooks on in a clone: `git config core.hooksPath .githooks`
+Turn the git hooks on in a clone: `git config core.hooksPath .githooks`
 
 ### Cutting a release
 
