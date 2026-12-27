@@ -849,6 +849,10 @@ def parse_gh_call(ws):
 READER = re.compile(r"(head|tail)( -n ?[0-9]+| -[0-9]+)?")   # reads the pipe only, and writes no file
 
 
+def lone_amp(st):  # in the call, or inside its substitutions
+    return st.background or any(lone_amp(tokenize(text)) for _, text in st.subs)
+
+
 def runs_alone(st, ws):
     """The hook reads the file before the call runs, so gh comes first, with only head or tail piped after it. Returns its redirect targets."""
     words, redirs, op = st.runs[0]
@@ -860,7 +864,7 @@ def runs_alone(st, ws):
         words, targets, after = st.runs[1]
         if not targets and READER.fullmatch(" ".join(w.raw for w in words)):
             op = after
-    if st.background or not (op[:1] in ("", "\n", ";") or op in ("&&", "||")):  # G:bodyfile_beside
+    if lone_amp(st) or not (op[:1] in ("", "\n", ";") or op in ("&&", "||")):  # G:bodyfile_beside
         refuse("refused: gh text: body file with a pipe or a single & in the call; send the gh command alone, or add only | tail or | head")
     return redirs
 

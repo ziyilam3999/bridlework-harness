@@ -354,6 +354,7 @@ ac07_body_file_alone() {
   ok twin-then-and "$g && echo sent"
   ok twin-then-or "$g || echo failed"
   ok twin-then-semicolon "$g; echo \$?"
+  ok twin-then-substitution "$g; echo \$(true && true)"
   ok twin-then-newline "$g
 echo sent
 "
@@ -398,6 +399,7 @@ $g" "$r"
   no beside-dash-pipe "$g <-| sync" "$r"
   no beside-amp "$g & $w" "$r"
   no beside-late-amp "$g && echo sent & $w" "$r"
+  no beside-substitution-amp "$g; echo \$(true & true)" "$r"
   no beside-zsh-amp "$g &! $w" "$r"
   no beside-late-zsh-amp "$g && echo sent &! $w" "$r"
   r="an expansion"
