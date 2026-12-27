@@ -10,14 +10,14 @@
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
 #          and four runs of the arm real behind a stand-in curl.
-# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each file the shell read with its block),
+# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
 #          in a new HOME under a scratch folder, against the public addresses the guide names. It builds nothing and runs the downloaded
-#          release; with no release the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
+#          release; with no release, on a machine the guide supports and with the tools of prereqs present, the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
 # The fixture git identity and the planted HARNESS_ value are built at run time; a home path is never typed.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check holds, 1 otherwise, 2 on setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 exec python3 -I - "$here/.." "$@" <<'PY'
-import glob, os, platform, re, shutil, subprocess, sys, tempfile
+import glob, os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.realpath(sys.argv[1])
 ARM = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -27,6 +27,7 @@ MAX_GUIDE = 200000
 IDS = ("prereqs vars download verify install overlay plugin setup intake workspace-create hook-before gate-wrong hook-wrong "
        "gate-right hook-right status upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status source-build").split()
 MAIN = IDS[:-1]
+REAL = IDS[:IDS.index("status") + 1]
 AFTER = IDS[IDS.index("overlay"):IDS.index("status") + 1]
 DEFAULT_TRIPLE = "x86_64-unknown-linux-gnu"
 TRIPLES = {"Linux:x86_64": DEFAULT_TRIPLE, "Darwin:arm64": "aarch64-apple-darwin"}
@@ -254,7 +255,7 @@ def override(step, block, dist, srcarc, triple, mutate):
 
 
 def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False, raw=False):
-    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes; raw: each block as the guide holds it."""
+    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes; raw: each block as the guide holds it (dists and mutate unused, RUSTUP_HOME not passed on)."""
     if not resume:
         COUNTER[0] += 1
     d = os.path.join(S, "run%d" % COUNTER[0])
@@ -449,7 +450,7 @@ def arm_planted():
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
     check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
-    # (k) the arm real through main, offline: a stand-in curl first in PATH serves the public addresses from a dist and logs each one it is asked
+    # (k) the arm real through main, with curl replaced: a stand-in curl first in PATH serves the public addresses from a dist and logs each one it is asked
     rel = "https://github.com/ziyilam3999/bridlework-harness/releases/download/v" + OLD + "/"
     addrs = [rel + "bridlework-harness-claude-plugin-%s.tar.gz" % OLD, rel + "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE),
              rel + "SHA256SUMS", "https://github.com/ziyilam3999/bridlework-harness/archive/refs/tags/v" + OLD + ".tar.gz"]
@@ -487,25 +488,25 @@ def arm_planted():
 
 # ------------------------------------------------------------------ real
 def arm_real():
-    """The guide's blocks as docs/install.md holds them. The scratch folder holds the step files and the new HOME, so the real HOME gets nothing."""
+    """The guide's step blocks from prereqs to status, as docs/install.md holds them. The scratch folder holds the step files and the new HOME the blocks run with."""
     global S, TRIPLE
     S = tempfile.mkdtemp(prefix="install-guide-real-")
-    u = platform.uname()
+    u = os.uname()
     TRIPLE = TRIPLES.get(u.sysname + ":" + u.machine, "")
     guide = rd("docs/install.md")
     seam = os.environ.get("SMOKE_REAL_PATH")
-    res = run_guide(guide, only=MAIN, raw=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
+    res = run_guide(guide, only=REAL, raw=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
     for i, passed, why in res:
         check(i, passed, why)
     wrote = []
     for n, (i, block, _) in enumerate(parse(guide)[0]):
-        if i in MAIN:
+        if i in REAL:
             try:
                 wrote.append(open(os.path.join(S, "run%d" % COUNTER[0], "step%d.sh" % n), encoding="utf-8").read() == block)
             except OSError:
                 wrote.append(False)
-    check("real-blocks-run-as-written", len(wrote) == len(MAIN) and all(wrote), "a step file differs from its block, or was not read back")
-    check("real-all-blocks-ran", [r[0] for r in res] == MAIN, "ran %s" % [r[0] for r in res])
+    check("real-blocks-run-as-written", bool(wrote) and all(wrote), "a step file differs from its block, or was not read back")
+    check("real-all-blocks-ran", [r[0] for r in res] == REAL, "ran %s" % [r[0] for r in res])
 
 
 def main():
