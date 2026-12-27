@@ -155,26 +155,40 @@ if f["repo_id"] != map_id:  # G:repo_id_cmp
     refuse("refused: the status repo id differs from the repo map")
 
 
-def check_tree():
-    # Clean means what the gate means: empty `git status --porcelain=v1 -z --untracked-files=all`, pinned like the gate's own call.
+def git_out(args):
+    # One git call, pinned like the gate's own (git_pinned in ticket_gate.rs).
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # G:git_env
+    env["GIT_NO_LAZY_FETCH"] = "1"
     argv = [
-        "git", "--no-optional-locks", "--git-dir", os.path.join(root, ".git"), "--work-tree", root,
+        "git", "--no-optional-locks", "--no-replace-objects", "--git-dir", os.path.join(root, ".git"), "--work-tree", root,
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-        "status", "--porcelain=v1", "-z",
-        "--untracked-files=all",  # G:untracked_all
-        # G:no_ignored
-    ]
+    ] + args
     try:
         gp = subprocess.run(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=root, env=env,
             timeout=GIT_TIMEOUT,  # G:git_timeout
         )
     except (OSError, subprocess.SubprocessError):
-        refuse("refused: git status could not run in time")
+        refuse("refused: git " + args[0] + " could not run in time")
     if gp.returncode != 0:  # G:git_exit
-        refuse("refused: git status failed")
-    if gp.stdout != b"":  # G:clean_tree
+        refuse("refused: git " + args[0] + " failed")
+    return gp.stdout
+
+
+def check_tree():
+    # Clean means what the gate means: the three questions of clean_tree in ticket_gate.rs, in its order.
+    keys = git_out(["config", "--list", "--show-scope", "--name-only"]).decode("utf-8", "replace")
+    for line in keys.split("\n")[:-1]:
+        parts = line.split(None, 1)
+        if len(parts) != 2:  # G:config_shape
+            refuse("refused: the repo's git config keys could not be listed")
+        if parts[0] in ("local", "worktree") and parts[1].startswith(("hook.", "filter.", "includeif.")):  # G:config_program
+            refuse("refused: the repo's git config sets a hook, a filter or a conditional include")
+    for line in git_out(["ls-files", "--stage", "-v"]).split(b"\n")[:-1]:
+        if line[:1] not in (b"H", b"M") or line.split(b" ")[1] == b"160000":  # G:hidden_file
+            refuse("refused: the repo holds a submodule or a file git is told not to look at")
+    # G:untracked_all  G:no_ignored
+    if git_out(["status", "--porcelain=v1", "-z", "--untracked-files=all"]) != b"":  # G:clean_tree
         refuse("refused: the repo has uncommitted or untracked changes")
 
 
