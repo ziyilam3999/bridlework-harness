@@ -1,6 +1,6 @@
 #!/bin/sh
 # Smoke for docs/install.md (ticket 3679). Usage: ci/install-guide-smoke.sh <arm>
-# Arms: static run planted all (all = static, run, planted)
+# Arms: static run planted real all (all = static, run, planted)
 # static : the guide's shape (markers, ordered ids, Expected lines, first lines, the uname choice of the engine, no comment or placeholder in a code block) and the README link.
 # run    : builds a scratch repo from the worktree's tracked files, tags v0.1.0, builds the engine and runs ci/release-build.sh into
 #          dist-0.1.0, bumps the scratch copy to 0.1.1, tags, rebuilds and makes dist-0.1.1 (plus git archive sources). Then it runs
@@ -8,16 +8,20 @@
 #          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist, source archive and repo); the uname choice picks the engine.
 #          Last it runs source-build and then overlay to status, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
-#          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends.
+#          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
+#          and four runs of the arm real behind a stand-in curl.
+# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each file the shell read with its block),
+#          in a new HOME under a scratch folder, against the public addresses the guide names. It builds nothing and runs the downloaded
+#          release; with no release the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
 # The fixture git identity and the planted HARNESS_ value are built at run time; a home path is never typed.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check holds, 1 otherwise, 2 on setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 exec python3 -I - "$here/.." "$@" <<'PY'
-import glob, os, re, shutil, subprocess, sys, tempfile
+import glob, os, platform, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.realpath(sys.argv[1])
 ARM = sys.argv[2] if len(sys.argv) > 2 else ""
-ARMS = ("static", "run", "planted", "all")
+ARMS = ("static", "run", "planted", "real", "all")
 MAX_COPY = 5000
 MAX_GUIDE = 200000
 IDS = ("prereqs vars download verify install overlay plugin setup intake workspace-create hook-before gate-wrong hook-wrong "
@@ -249,8 +253,8 @@ def override(step, block, dist, srcarc, triple, mutate):
     return mutate(step, b) if mutate else b
 
 
-def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False):
-    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes."""
+def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False, raw=False):
+    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes; raw: each block as the guide holds it."""
     if not resume:
         COUNTER[0] += 1
     d = os.path.join(S, "run%d" % COUNTER[0])
@@ -268,7 +272,9 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
     for n, (i, block, exp) in enumerate(steps):
         if only is not None and i not in only:
             continue
-        if i.startswith("upgrade"):
+        if raw:
+            blk = block
+        elif i.startswith("upgrade"):
             blk = override(i, block, d1, s1, TRIPLE, mutate)
         else:
             blk = override(i, block, d0, s0, TRIPLE, mutate)
@@ -279,7 +285,7 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
     with open(os.path.join(d, "driver.sh"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(drv) + "\n")
     env = {"HOME": home, "PATH": tool_path(), "CARGO_HOME": os.path.join(d, "cargo-home"), "RUSTUP_HOME": os.path.join(d, "rustup-home")}
-    if shutil.which("rustup") and os.environ.get("RUSTUP_HOME"):
+    if not raw and shutil.which("rustup") and os.environ.get("RUSTUP_HOME"):
         env["RUSTUP_HOME"] = os.environ["RUSTUP_HOME"]
     if rust:
         real = os.path.expanduser("~")
@@ -443,14 +449,73 @@ def arm_planted():
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
     check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
+    # (k) the arm real through main, offline: a stand-in curl first in PATH serves the public addresses from a dist and logs each one it is asked
+    rel = "https://github.com/ziyilam3999/bridlework-harness/releases/download/v" + OLD + "/"
+    addrs = [rel + "bridlework-harness-claude-plugin-%s.tar.gz" % OLD, rel + "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE),
+             rel + "SHA256SUMS", "https://github.com/ziyilam3999/bridlework-harness/archive/refs/tags/v" + OLD + ".tar.gz"]
+    empty, tam, root = os.path.join(S, "kempty"), os.path.join(S, "ktam"), os.path.join(S, "kroot")
+    os.makedirs(empty)
+    shutil.copytree(D0, tam)
+    p = glob.glob(os.path.join(tam, "bridlework-harness-claude-plugin-*.tar.gz"))[0]
+    b = bytearray(open(p, "rb").read())
+    b[len(b) // 2] ^= 0xFF
+    open(p, "wb").write(bytes(b))
+    for part in ("ci", "docs"):
+        os.makedirs(os.path.join(root, part))
+    shutil.copy2(os.path.join(ROOT, "ci/install-guide-smoke.sh"), os.path.join(root, "ci"))
+    with open(os.path.join(root, "docs/install.md"), "w", encoding="utf-8") as fh:
+        fh.write(guide.split("<!-- step: status -->\n", 1)[0])
+    # (tag, dist served, exit code, first FAIL, addresses asked in order, the root the script runs from)
+    rows = (("release-is-green", D0, 0, [], addrs, ROOT), ("no-release-is-red-at-download", empty, 1, ["download"], addrs[:1], ROOT),
+            ("tampered-release-is-red-at-verify", tam, 1, ["verify"], addrs, ROOT), ("guide-without-status-is-red", D0, 1, ["real-all-blocks-ran"], addrs, root))
+    for n, (tag, dist, code, first_fail, asked, at) in enumerate(rows):
+        sd = os.path.join(S, "k%d" % n)
+        os.makedirs(sd)
+        for f in os.listdir(dist):
+            shutil.copy2(os.path.join(dist, f), sd)
+        shutil.copy2(SRC0, os.path.join(sd, "v" + OLD + ".tar.gz"))
+        log = os.path.join(sd, "calls")
+        open(log, "w").close()
+        # -O keeps the last path part, -o names the file; an address with no file behind it is a 404
+        stub(sd, "curl", 'u=""; o=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) o="$2" ;; http*) u="$1" ;; esac; shift; done\necho "$u" >> "%s"\n'
+             'f="${u##*/}"\n[ -f "%s/$f" ] && cp "%s/$f" "${o:-$f}" || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }\n' % (log, sd, sd))
+        r = run(["sh", os.path.join(at, "ci/install-guide-smoke.sh"), "real"], env={"PATH": os.environ.get("PATH", ""), "SMOKE_REAL_PATH": sd})
+        fails_ = [l[5:] for l in out(r).split("\n") if l.startswith("FAIL ")]
+        got = (r.returncode, fails_[:1], [l for l in open(log, encoding="utf-8").read().split("\n") if l])
+        check("planted-k-real-" + tag, got == (code, first_fail, asked), "exit %d, first FAIL %s, asked %s" % got)
+
+
+# ------------------------------------------------------------------ real
+def arm_real():
+    """The guide's blocks as docs/install.md holds them. The scratch folder holds the step files and the new HOME, so the real HOME gets nothing."""
+    global S, TRIPLE
+    S = tempfile.mkdtemp(prefix="install-guide-real-")
+    u = platform.uname()
+    TRIPLE = TRIPLES.get(u.sysname + ":" + u.machine, "")
+    guide = rd("docs/install.md")
+    seam = os.environ.get("SMOKE_REAL_PATH")
+    res = run_guide(guide, only=MAIN, raw=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
+    for i, passed, why in res:
+        check(i, passed, why)
+    wrote = []
+    for n, (i, block, _) in enumerate(parse(guide)[0]):
+        if i in MAIN:
+            try:
+                wrote.append(open(os.path.join(S, "run%d" % COUNTER[0], "step%d.sh" % n), encoding="utf-8").read() == block)
+            except OSError:
+                wrote.append(False)
+    check("real-blocks-run-as-written", len(wrote) == len(MAIN) and all(wrote), "a step file differs from its block, or was not read back")
+    check("real-all-blocks-ran", [r[0] for r in res] == MAIN, "ran %s" % [r[0] for r in res])
 
 
 def main():
     global S
     if ARM not in ARMS:
-        sys.stderr.write("usage: install-guide-smoke.sh <static|run|planted|all>\n")
+        sys.stderr.write("usage: install-guide-smoke.sh <static|run|planted|real|all>\n")
         return 2
     try:
+        if ARM == "real":
+            arm_real()
         if ARM in ("static", "all"):
             arm_static()
         if ARM in ("run", "planted", "all"):
