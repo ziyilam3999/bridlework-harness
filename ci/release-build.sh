@@ -18,7 +18,7 @@ if [ ! -x "$eng" ]; then
   echo "release-build: engine missing; build it first" >&2
   exit 1
 fi
-exec python3 -I - "$root" "$eng" "$ref" "$dist" "$@" <<'PY'
+exec python3 -I - "$root" "$eng" "$@" <<'PY'
 import gzip, io, json, os, re, subprocess, sys, tarfile
 
 root, eng, ref, dist = sys.argv[1:5]
@@ -60,7 +60,7 @@ if tagc.returncode != 0 or tagc.stdout.decode().strip() != head:
 
 
 def engine_of(data, what):
-    """Name the target from the binary's own header; refuse anything unknown."""
+    """Name the target from the header of these bytes; refuse bytes over the size bound or an unknown target."""
     if len(data) > MAX_ENGINE:
         die("%s is over the size bound" % what)
     h = data[:32]
@@ -99,7 +99,7 @@ if subprocess.run([eng, "plugin", "check", "--repo", root], stdin=subprocess.DEV
     die("plugin check failed")
 if os.path.lexists(dist) and (not os.path.isdir(dist) or os.listdir(dist)):
     die("dist folder exists and is not empty")
-# Each engine is checked before the dist folder is made, so a bad extra engine after a good one refuses the whole run.
+# The extra engines are checked before the dist folder is made, so a bad one refuses the whole run.
 packed = [(triple, edata)]
 for path in sys.argv[5:]:
     et, xdata = read_extra(path)
@@ -161,8 +161,8 @@ for t, edata in packed:
     enames.append(ename)
 notes = (
     "# bridlework-harness v%s\n\n"
-    "Assets: %s (the plugins/claude bundle at this tag) and %s (the harness engine%s, built from this tag).\n\n"
-    "See docs/release.md.\n" % (ver, name, ", ".join(enames), "s" if len(enames) > 1 else "")
+    "Assets: %s (the plugins/claude bundle at this tag) and %s %s.\n\n"
+    "See docs/release.md.\n" % (ver, name, ", ".join(enames), "(the harness engines)" if len(enames) > 1 else "(the harness engine, built from this tag)")
 )
 with open(os.path.join(dist, "release-notes.md"), "w", encoding="utf-8", newline="\n") as fh:
     fh.write(notes)
