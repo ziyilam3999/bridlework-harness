@@ -70,8 +70,8 @@ class W(object):
         self.quoted = False   # a quote or backslash inside the word
 
 
-# The redirects a gh call may hold, seen from the sign. Before it: a blank or a line start, then at most one digit (none before &>). Then >& and one digit, or > >> < &> and a target that does not start with ! or -; a < touches no digit.
-REDIRECT = re.compile(r"(?:(?<![^ \t\n])(?:&(?=>[^>&]))?|(?<=[0-9])(?<![^ \t\n][0-9]))(?:>&[0-9](?![^ \t\n;&|])|(?:>>?|<(?![0-9]))[ \t]*[^ \t\n<>&|;!-])")
+# The redirects a gh call may hold outside a substitution: a blank or a line start, at most one digit, then >& and one digit, or > >> < and a target; or a blank or a line start, then &> and a target. A target starts on the line of its sign, not with ! or -; no digit stands right after a <.
+REDIRECT = re.compile(r"(?:(?<![^ \t\n])(?:&(?=>[^>&]))?|(?<=[0-9])(?<![^ \t\n][0-9]))(?:>&[0-9](?![^ \t\n;&|])|(?:>>?|<(?![0-9]))[ \t]*(?!\\\n)[^ \t\n<>&|;!-])")
 
 
 class Parsed(object):

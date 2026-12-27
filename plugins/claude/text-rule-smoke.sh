@@ -432,7 +432,7 @@ $g" "$r"
   no hidden-as-long-value "gh pr edit --title a^b --body '--body-file' $g" "$r"
   for w in '' a c d e f m p r s w; do no "hidden-as-value -${w}F" "gh pr edit --title a^b --body -${w}F $g" "$r"; done
   g="gh pr comment 1 -F '$b'"; r="in a form"
-  for w in '<->' '<1-9>' '<5->' '<-9>' ' <0-5>' ' > <->' ' ><1-9>' ' 12>log' ' 12>log 2>&1' ' 12>log &>log' ' > </dev/null' ' &&>log' $' >\ntrue' '>log' '2>log' ' 2&>log' '&>log' ' &>>log' ' &>&1' ' >|log' ' <>log' ' 2>&-' \
+  for w in '<->' '<1-9>' '<5->' '<-9>' ' <0-5>' ' > <->' ' ><1-9>' ' 12>log' ' 12>log 2>&1' ' 12>log &>log' ' > </dev/null' ' &&>log' $' > \\\n!log' $' > \\\n-log' $' >\ntrue' '>log' '2>log' ' 2&>log' '&>log' ' &>>log' ' &>&1' ' >|log' ' <>log' ' 2>&-' \
     ' >&log' ' 2>&1x' ' >&12' ' > -x' ' >&-x' " >! '$b'" " >!'$b'" ' > !x' ' >>!x' ' <1' ' <&0' ' >'; do no "odd $w" "$g$w" "$r"; done
   for w in $'2\\\n>log' $'<\\\n/dev/null' $'>\\\n>log' $'$\\\nX' $'"$\\\nX"' $'a\\\nb' $'a\\ \\\nb' $'"a \\\n b"' $'b;\\\n true' $'a\\\nb \\\n c'; do no "line $w" "gh pr comment 1 -b hi $w" "$r"; done
   r="redirect target"
