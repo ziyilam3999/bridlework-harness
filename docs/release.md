@@ -6,9 +6,9 @@ Installing a release: see `docs/install.md`.
 
 ## What is published
 
-The `plugins/claude` bundle at the tag, as one tarball (`bridlework-harness-claude-plugin-X.Y.Z.tar.gz`), the engine as a
-second tarball (`bridlework-harness-engine-X.Y.Z-<triple>.tar.gz`), plus `SHA256SUMS`.
-The release notes are a fixed template. Both tarballs are reproducible: the same tag and the same engine bytes give the same bytes.
+The `plugins/claude` bundle at the tag, as one tarball (`bridlework-harness-claude-plugin-X.Y.Z.tar.gz`), the engine as two
+more (`bridlework-harness-engine-X.Y.Z-<triple>.tar.gz`, for Linux x86_64 and for Apple chip Macs), plus `SHA256SUMS`.
+The release notes are a fixed template. The tarballs are reproducible: the same tag and the same engine bytes give the same bytes.
 
 ## Steps
 
@@ -24,16 +24,23 @@ Only strict `vX.Y.Z` tags start the job (no pre-release suffix).
 
 ## What the job checks
 
+The `mac` job runs on `macos-15` with no secret. It builds the engine and refuses it when `codesign --verify` fails or
+`--version` differs from the tag. It hands the file on with a checksum; the `scan` job checks that and packs the file with
+the Linux engine. The handed-on file stays on the run page for one day.
+
 The `scan` job refuses (and nothing is published) when any of these holds:
 
 - the tag is not strict semver, or differs from the Cargo package version or the `plugin.json` version;
 - `harness plugin check` fails;
+- the Mac engine does not match its checksum, or its file header names the same target as the Linux engine or an unknown one;
 - the privacy scan (`ci/privacy-release-artifacts.sh`) finds anything in a file name or in the content of any dist file or
   tarball member, or the list secret is missing or blank.
 
-Only after `scan` passes does the `publish` job start. It is the only job with write access. It runs no code from the tagged
-tree: it checks `SHA256SUMS` and the file set, then calls `gh release create`. Publishing a tag that already has a release
-fails; it never overwrites.
+Only after `scan` passes does the `publish` job start, in the environment `release`. When that environment has a required
+reviewer (repository settings, Environments), the job waits for an approval; with no rule set there it does not wait.
+`publish` is the only job with write access. It runs no code from the tagged tree: it checks `SHA256SUMS`, the file set and
+that there is one Linux x86_64 and one Apple chip engine, then calls `gh release create`. Publishing a tag that already has a
+release fails; it never overwrites.
 
 A refused run shows `surface:class-id` lines on stdout. Stderr holds the item index and one location line per hit, never the
 matched content.
@@ -50,10 +57,10 @@ from 1 in the text the scan read (the name is line 1, a non-text item is decoded
 
 ## Engine binary
 
-The `harness` engine ships as `bridlework-harness-engine-<version>-<triple>.tar.gz` (the release job runs on linux x86_64, so
-the published asset is `x86_64-unknown-linux-gnu`). It holds `harness` and `LICENSE`. It is the same binary that ran the scan,
-and the scan reads the tarball member like every other file. The fixture generators (`harness fixtures ...`) are compiled only
-into debug builds, and the detector's search strings are stored encoded, so a release build holds no test marker. Point
+The `harness` engine ships as `bridlework-harness-engine-<version>-<triple>.tar.gz`, for `x86_64-unknown-linux-gnu` (the
+same binary that ran the scan) and `aarch64-apple-darwin` (built by the `mac` job; it has no Apple developer signature). Each
+holds `harness` and `LICENSE`, and the scan reads the tarball members like every other file. The fixture generators
+(`harness fixtures ...`) are compiled only into debug builds, and the detector's search strings are stored encoded, so a release build holds no test marker. Point
 `HARNESS_BIN` at the unpacked `harness`, or build it from source (`cargo build --release --locked` in `core/rust`).
 
 ## Tests
