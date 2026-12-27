@@ -346,7 +346,7 @@ refuse_hidden_files() {
   [ -z "$(git -C "$R" status --porcelain)" ] || fail "replace ref: git status shows the change, so the row proves nothing"
   same_as_gate "replace ref" uncommitted
   dirty_world
-  # a git whose `config` or `ls-files` fails, or whose `config` prints a line without a key
+  # a git whose `config` or `ls-files` fails or prints a last line with no line end, or whose `config` prints a line without a key
   mkdir -p "$W/stubbin"; HPATH=$W/stubbin:$PATH
   for k in "config|exit 1|git config failed" "ls-files|exit 128|git ls-files failed" "config|echo local; exit 0|could not be listed" \
     "config|printf 'local filter.x.clean'; exit 0|git config sets" "ls-files|printf 'h x y'; exit 0|told not to look at"; do
