@@ -9,7 +9,7 @@
 
 bridlework-harness holds Claude Code to one job.
 With the plugin loaded, the edit tools are refused outside the files listed for the job.
-Nor can Claude Code mark the job done, with the plugin loaded, until the job's check has passed.
+Nor can Claude Code's `TaskUpdate` tool mark a task completed, with the plugin loaded, until the job's check has passed.
 
 ## Start here
 
@@ -17,6 +17,7 @@ The first thing to do is the install guide: [docs/install.md](docs/install.md). 
 terminal window, and stop at the first block that shows something other than its `Expected:` line. The guide installs the
 harness, then runs a sample job to prove the install works.
 The guide calls a job a "ticket" and its check a "gate".
+What bridlework is, on one short page with a picture: [docs/how-it-works.md](docs/how-it-works.md).
 
 - Passed: the last block before the Upgrade part prints `last_gate=pass` and `gate_current=yes`. Stop there. The Upgrade
   part is for a machine that has the harness already and wants a newer version.
