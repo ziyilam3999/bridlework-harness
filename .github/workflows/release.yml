@@ -3,12 +3,51 @@ name: release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  # A rehearsal: mac and scan run as for a release, publish is skipped.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # The Apple chip Mac engine. This job holds no secret; the scan job packs and scans the file it hands on.
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build engine
+        run: cargo build --release --locked
+        working-directory: core/rust
+      - name: Check engine
+        run: |
+          eng=core/rust/target/release/harness
+          codesign --verify --strict "$eng"
+          got=$("$eng" --version)
+          want=${GITHUB_REF_NAME#v}
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            want=$(python3 -I -c 'import json; print(json.load(open("plugins/claude/.claude-plugin/plugin.json"))["version"])')
+          fi
+          if [ "$got" != "harness $want" ]; then
+            echo "mac: the engine version differs from the tag (in a rehearsal: from plugin.json)" >&2
+            exit 1
+          fi
+          mkdir mac-engine
+          cp "$eng" mac-engine/harness
+          cd mac-engine
+          shasum -a 256 harness > SHA256SUMS
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-engine
+          path: mac-engine
+          if-no-files-found: error
+          retention-days: 1
   scan:
+    needs: mac
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: privacy-gate
@@ -20,8 +59,22 @@ jobs:
       - name: Build engine
         run: cargo build --release --locked
         working-directory: core/rust
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-engine
+          path: ${{ runner.temp }}/mac-engine
+      # A rehearsal makes the tag in this checkout only, so the build script has one to check.
       - name: Build release
-        run: sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist"
+        run: |
+          (cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)
+          ref=$GITHUB_REF
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            tag=v$(python3 -I -c 'import json; print(json.load(open("plugins/claude/.claude-plugin/plugin.json"))["version"])')
+            git tag -f "$tag"
+            ref=refs/tags/$tag
+          fi
+          sh ci/release-build.sh "$ref" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"
       - name: Scan
         env:
           HARNESS_PRIVACY_LIST_SECRET: ${{ secrets.PRIVACY_LIST }}
@@ -32,8 +85,12 @@ jobs:
           name: release-dist
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
+  # Only a tag push publishes. The lint wants the next three lines exactly as they are.
   publish:
     needs: scan
+    if: github.event_name == 'push'
+    # GitHub waits here for an approval when the environment `release` has a required reviewer, and only then.
+    environment: release
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -63,8 +120,13 @@ jobs:
           fi
           plugin="$1"
           set -- bridlework-harness-engine-*.tar.gz
-          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
-            echo "publish: expected exactly one engine tarball" >&2
+          if [ "$#" -ne 2 ]; then
+            echo "publish: expected exactly two engine tarballs" >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md "$plugin" "$1" SHA256SUMS
+          set -- bridlework-harness-engine-*-x86_64-unknown-linux-gnu.tar.gz bridlework-harness-engine-*-aarch64-apple-darwin.tar.gz
+          if [ "$#" -ne 2 ] || [ ! -f "$1" ] || [ ! -f "$2" ]; then
+            echo "publish: expected one Linux and one Mac engine tarball" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md "$plugin" "$1" "$2" SHA256SUMS

@@ -32,11 +32,25 @@ SECRET_STEP_KEYS = {"name", "run", "env", "uses", "with", "id", "working-directo
 SECRET_JOB_KEYS = {"runs-on", "timeout-minutes", "environment", "steps"}
 SECRET_TOP_KEYS = {"name", "on", "permissions", "jobs"}
 # The ONE named exception to the write ban (ticket 3676): release.yml, job `publish`, the exact grant `contents: write`, and the
-# job keys `needs` and `permissions`. It holds only while that job has no secrets., no actions/checkout, no environment: and
-# `needs: scan`; each line that breaks that is refused as release-publish-shape. Every other file and job keeps today's rules.
+# job keys `needs` and `permissions`. It holds only while that job has no secrets., no actions/checkout, no environment: but
+# `release` (the approval stop) and `needs: scan`; each line that breaks that is refused as release-publish-shape. In the same
+# file job `scan` may hold `needs: mac`, everything outside the jobs `scan` and `publish` (so job `mac`) may hold no secret and no
+# `environment:` (release-mac-shape, see MAC_REFUSED), a job id may stand there once (release-job-id-twice), and a job key with a
+# value on its line may not go on on the next one (release-job-key-continued). Job `publish` starts with exactly the lines of
+# RELEASE_HEAD, so a run started by hand skips it; that `if:` is the one job-level condition allowed. Every other file and job
+# keeps today's rules.
 RELEASE_WORKFLOW = "release.yml"
 RELEASE_PUBLISH_JOB = "publish"
 RELEASE_NEEDS = "scan"
+RELEASE_ENVIRONMENT = "release"
+# Compared with the raw lines, with nothing between them: a condition further down can stand inside a quoted value that began
+# on a line above it, where YAML reads it as text.
+RELEASE_HEAD = ["  publish:", "    needs: scan", "    if: github.event_name == 'push'"]
+# What release-mac-shape refuses on a line, comments included (`#` is plain text inside a block scalar): the word `secrets` in any
+# case, as GitHub reads expression names without regard to case; any `${{ }}` expression, whatever it names; a backslash, as a
+# double-quoted value can spell either of them with escapes; a `*` with a sign after it, as a YAML alias can bring in a
+# value from another job.
+MAC_REFUSED = re.compile(r"\bsecrets\b|\$\{\{|\\|\*\S", re.I)
 SECRET_WD = "core/rust"        # the engine build dir: allowed as a working-directory only, and never on a step that holds the secret
 FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore", "types"}
 # A YAML mapping key, with optional quotes and optional space before the colon: `if: x`, `"if": x`, `'if' : x`.
@@ -299,10 +313,10 @@ def skeleton_bad(path):
     return bad
 
 
-def release_publish(path, cl):
+def release_publish(path, cl, lines):
     """(allowed, bad): for release.yml only, the line indexes inside job `publish` that the named exception accepts (the exact
-    `contents: write` grant under the job's own `permissions:`, and the job keys `needs` / `permissions`), and the
-    release-publish-shape refusals (line numbers). Any other file name gets ((), ())."""
+    `contents: write` grant under the job's own `permissions:`, the job keys `needs` / `permissions`, and the condition of
+    RELEASE_HEAD), and the release-publish-shape refusals (line numbers). Any other file name gets ((), ())."""
     if os.path.basename(path) != RELEASE_WORKFLOW:
         return set(), []
     sec = section(cl, "jobs")
@@ -323,7 +337,10 @@ def release_publish(path, cl):
         return set(), []
     end = end if end is not None else sec[1]
     allowed, bad = set(), []
-    needs = None
+    if lines[start:start + 3] == RELEASE_HEAD:
+        allowed.add(start + 2)
+    else:
+        bad.append((start + 1, "release-publish-shape"))
     prev = None
     for i in range(start + 1, end):
         c = cl[i]
@@ -336,10 +353,9 @@ def release_publish(path, cl):
             bad.append((n, "release-publish-shape"))
         if re.search(r"actions/checkout", c):
             bad.append((n, "release-publish-shape"))
-        if k and k[1] == "environment":
+        if k and k[1] == "environment" and (ind != 4 or k[3] != RELEASE_ENVIRONMENT):
             bad.append((n, "release-publish-shape"))
         if ind == 4 and k and k[1] == "needs":
-            needs = n
             allowed.add(i)
             if k[3] != RELEASE_NEEDS:
                 bad.append((n, "release-publish-shape"))
@@ -348,8 +364,40 @@ def release_publish(path, cl):
         if ind == 6 and re.fullmatch(r"\s*contents:\s*write", c) and prev is not None and re.fullmatch(r"    permissions:", cl[prev]):
             allowed.add(i)
         prev = i if ind <= 6 else prev
-    if needs is None:
-        bad.append((start + 1, "release-publish-shape"))
+    return allowed, bad
+
+
+def release_build_jobs(path, cl, lines):
+    """(allowed, bad) for release.yml only: the `needs: mac` line of job `scan`, what no part but `scan` and `publish` may hold, a
+    job id that stands twice, and a job key whose value goes on on a deeper line (YAML joins the lines, so the value read here
+    would not be the whole one). cl: the comment-stripped lines; lines: the raw ones."""
+    allowed, bad = set(), []
+    valued = False
+    if os.path.basename(path) != RELEASE_WORKFLOW:
+        return allowed, bad
+    sec = section(cl, "jobs") or (0, 0)
+    job = None
+    ids = set()
+    for i, c in enumerate(cl):
+        k = kv(c)
+        ind = len(c) - len(c.lstrip())
+        in_jobs = sec[0] < i < sec[1]
+        if c.strip() and not in_jobs:
+            job = None
+        elif ind == 2 and k:
+            job = k[1]
+            if job in ids:
+                bad.append((i + 1, "release-job-id-twice"))
+            ids.add(job)
+        if job not in ("scan", RELEASE_PUBLISH_JOB) and (MAC_REFUSED.search(lines[i]) or (k and k[1] == "environment")):
+            bad.append((i + 1, "release-mac-shape"))
+        if not c.strip() or not in_jobs:
+            continue
+        if valued and ind > 4:
+            bad.append((i + 1, "release-job-key-continued"))
+        valued = ind == 4 and bool(k and k[3])
+        if job == "scan" and k and k[1] == "needs" and k[3] == "mac":
+            allowed.add(i)
     return allowed, bad
 
 
@@ -411,8 +459,10 @@ def lint(path, lines):
     bad = []
     cl = [code(x) for x in lines]
     has_perm = False
-    rel_ok, rel_bad = release_publish(path, cl)
+    rel_ok, rel_bad = release_publish(path, cl, lines)
     bad.extend(rel_bad)
+    build_ok, build_bad = release_build_jobs(path, cl, lines)
+    bad.extend(build_bad)
     for i, c in enumerate(cl):
         if not c.strip():
             continue
@@ -420,7 +470,7 @@ def lint(path, lines):
         if "continue-on-error" in c:
             bad.append((n, "continue-on-error"))
         k = kv(c)
-        if k and k[1] == "if" and k[0] == 4:
+        if k and k[1] == "if" and k[0] == 4 and i not in rel_ok:
             bad.append((n, "job-level-if"))
         if re.search(r"github\.event\.pull_request\.head|github\.head_ref", c):
             bad.append((n, "checkout-pr-head"))
@@ -492,7 +542,7 @@ def lint(path, lines):
     bad.extend(lint_14c(path, cl, lines))
     # by name, or by content (a renamed or copied workflow that reads the list secret is held to the same rule)
     if os.path.basename(path) in SECRET_WORKFLOWS or "PRIVACY_LIST" in "\n".join(lines):
-        bad.extend(secret_keys_bad(cl, rel_ok))
+        bad.extend(secret_keys_bad(cl, rel_ok | build_ok))
     if os.path.basename(path) == "final-gate.yml":
         bad.extend(skeleton_bad(path))
     return bad
