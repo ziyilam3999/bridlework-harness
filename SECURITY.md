@@ -8,19 +8,20 @@ check a "gate".
 With the plugin loaded in Claude Code and the settings of [docs/install.md](docs/install.md) made:
 
 - The edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) are refused outside the files listed for the job. They
-  are refused in `.git` and `.claude` folders too. A symbolic link is followed first, so an edit through a link that leads
-  out of the repository is refused.
-- The `TaskUpdate` tool cannot mark a task completed until the job's last check result is a pass for the current commit,
-  with no uncommitted or untracked files.
-- A `gh` command in a shell call that would publish a title, a body, a comment or release notes to the public repository
-  you name is scanned first, against your list of private words and some known shapes of private values. A hit is refused.
+  are refused in the repository's `.git` and `.claude` folders too. A symbolic link is followed first, so an edit through
+  a link that leads out of the repository is refused.
+- The `TaskUpdate` tool cannot mark a task completed until the job's last check result is a pass for the current commit
+  and `git status` is clean.
+- A `gh` command in a call of the `Bash` tool that would publish a title, a body, a comment or release notes to the public
+  repository you name is scanned first, against your list of private words and some known shapes of private values. A hit
+  is refused.
 - When one of these three hooks runs and cannot decide, it refuses.
 
 The engine's `ticket gate` command runs the job's checks. It gives no pass when the repository has uncommitted or
 untracked files, when the commit is another one at the end of the run, or when a check runs out of time.
 
-In a clone of this repository with its git hooks turned on, a commit or a push is refused when the scan finds a private
-value, or cannot run.
+In a clone of this repository with its git hooks turned on, a `git commit` or a push is refused when the scan finds a
+private value, or cannot run. A commit that git makes in a merge, a rebase or a cherry-pick may be scanned only at the push.
 
 ## Against whom
 
@@ -35,8 +36,8 @@ start. What the worker does through a shell command is the worker's doing, not o
 - It is not a sandbox. The file list limits the four edit tools only. A shell command, or another tool, can write wherever
   your account can. For a hard wall, add one of your own, such as a separate account or a container.
 - It does not limit what the worker reads, or what it sends over the network. The `gh` scan above is the only check the
-  plugin makes on outgoing text. It reads the typed command, not what `git push` or another program sends, and it does
-  not scan text for a repository other than the one you name.
+  plugin makes on outgoing text. It reads the typed command and a text file that command names, not what `git push` or
+  another program sends, and it does not scan text for a repository other than the one you name.
 - The scan knows certain shapes and the words on your list. A private value of another kind can pass.
 - It relies on Claude Code to run the hooks and to obey their answer. A hook that is not loaded, or is stopped before it
   answers, refuses nothing.
