@@ -304,9 +304,11 @@ def stub_bin():
         with open(p, "w") as fh:
             fh.write('#!/bin/sh\necho "$*" >> "$GH_MARKER"\nexit 0\n')
         os.chmod(p, 0o755)
+        # macOS: `codesign --verify --strict` prints nothing and exits 0 on a signed engine, 1 on one with the signature taken off
+        # ("code object is not signed at all"). The stub knows that one call; any other flag, order or count is exit 2.
         c = os.path.join(d, "codesign")
         with open(c, "w") as fh:
-            fh.write('#!/bin/sh\nfor f; do :; done\n! grep -q "^# unsigned" "$f"\n')
+            fh.write('#!/bin/sh\n[ "$#" -eq 3 ] && [ "$1 $2" = "--verify --strict" ] && [ -f "$3" ] || exit 2\n! grep -q "^# unsigned" "$3"\n')
         os.chmod(c, 0o755)
     return d
 
@@ -562,6 +564,11 @@ def arm_static():
     check("static-scan-only-sums-and-packs-the-mac-engine", used == [
         "name: mac-engine", "path: ${{ runner.temp }}/mac-engine", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
         'sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"'])
+    # a run line can reach the file without its folder name (a glob), so the commands read from the job's steps are compared with a list
+    check("static-scan-runs-these-lines-only", [l for s in scan["steps"] for l in (s["run"] or "").splitlines()] == [
+        "cargo build --release --locked", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
+        'sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"',
+        'sh ci/privacy-release-artifacts.sh "$RUNNER_TEMP/dist"'])
     check("static-scan-needs-mac", scan["props"].get("needs") == "mac")
     check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Download", "Build release", "Scan", "Upload"])
     allsec = [(jid, s["name"]) for jid, j in jobs.items() for s in j["steps"] if "secrets." in s["text"]]
@@ -624,6 +631,51 @@ def arm_lint():
     for name, t, fname, rule in muts:
         rc, out = lint_on(t, fname)
         check("lint-refused:%s" % name, rc == 1 and (rule is None or (":" + rule) in out))
+    arm_lint_release_jobs(text)
+
+
+def arm_lint_release_jobs(text):
+    """The rules for release.yml's jobs: each case adds `new` after (or, for `None`, at the end of) the file's own text and must be
+    refused by that rule on the last line of `new`, so no other rule can stand in for it."""
+    def refused(label, after, new, rule, fname="release.yml", base=text):
+        t = base + new if after is None else mutate(base, after, after + new)
+        at = (t if after is None else t[:t.index(after + new)] + after + new).count("\n")
+        rc, out = lint_on(t, fname)
+        check("lint-refused:%s" % label, rc == 1 and "%s:%d:%s" % (fname, at, rule) in out.split("\n"))
+
+    mac, chk = "    runs-on: macos-15\n", "          eng=core/rust/target/release/harness\n"
+    extra = "  extra:\n    runs-on: ubuntu-latest\n"
+    for label, after, new in (
+            ("secrets-capital-without-braces", mac, "    if: Secrets.X != ''\n"),
+            ("secrets-inherit", mac, "    secrets: inherit\n"),
+            ("secrets-computed-index", mac, "    if: SECRETS[format('PRIVACY_{0}', 'LIST')]\n"),
+            ("secrets-tojson", mac, "    if: toJson( sEcReTs )\n"),
+            ("token-expression", mac, "    env:\n      X: ${{ github.token }}\n"),
+            ("escaped-expression", mac, '    env:\n      X: "$\\x7b{ s\\x65crets.X }}"\n'),
+            ("alias", mac, "    env: *shared\n"),
+            ("alias-in-a-list", mac, "    env: [*.shared]\n"),
+            ("secret-after-a-hash", chk, "          echo x # ${{ Secrets.X }}\n"),
+            ("secret-on-a-hash-line", chk, "          # ${{ Secrets.X }}\n"),
+            ("escaped-environment-key", mac, '    "environ\\x6dent": privacy-gate\n')):
+        refused("mac-" + label, after, new, "release-mac-shape")
+    refused("other-job-secret", None, extra + "    if: Secrets.X\n", "release-mac-shape")
+    refused("other-job-environment", None, extra + "    environment: privacy-gate\n", "release-mac-shape")
+    refused("top-level-secret-after-the-jobs", None, "env:\n  X: ${{ Secrets.X }}\n", "release-mac-shape")
+    refused("top-level-secret-before-the-jobs", "name: release\n", "env:\n  X: ${{ Secrets.X }}\n", "release-mac-shape")
+    refused("job-id-twice", None, "  scan:\n", "release-job-id-twice")
+    # a job key whose value goes on on the next line, for every job key in the file that has a value, also after a blank line
+    keys = sorted(set(re.findall(r"^    [a-z-]+: .*\n", text[text.index("\njobs:\n"):], re.M)))
+    check("lint-job-keys-with-a-value-found", {k.split(":")[0].strip() for k in keys} >= {"runs-on", "timeout-minutes", "needs", "environment"})
+    for k in keys:
+        first = text[:text.index("\n" + k) + 1]
+        for label, gap in (("", ""), ("-after-a-blank-line", "\n")):
+            rc, out = lint_on(first + k + gap + "      two\n" + text[len(first + k):])
+            check("lint-refused:continued%s:%s" % (label, k.strip().replace(": ", "-")),
+                  rc == 1 and "release.yml:%d:release-job-key-continued" % ((first + k + gap).count("\n") + 1) in out.split("\n"))
+    # the exceptions hold at their own place only: job key of publish, job scan, file release.yml
+    refused("environment-release-below-the-job-keys", "          GH_TOKEN: ${{ github.token }}\n", "          environment: release\n", "release-publish-shape")
+    refused("needs-mac-in-another-job", None, extra + "    needs: mac\n", "secret-workflow-job-key")
+    refused("needs-mac-in-another-file", "  scan:\n    needs: mac\n", "", "secret-workflow-job-key", fname="other.yml")
 
 
 PLANTS = ["a-text", "b-home-path", "c-binary", "d-name"]
@@ -1013,10 +1065,13 @@ def arm_failclosed():
     # engine sets the sum file agrees with, so only the engine rule can refuse them
     plug = "bridlework-harness-claude-plugin-0.1.0.tar.gz"
     intel = "x86_64-apple-darwin"
-    for label, targets in (("three-engine-tarballs", [LINUX, MAC, intel]), ("linux-engine-only", [LINUX]), ("mac-engine-only", [MAC]),
-                           ("intel-mac-for-apple-chip", [LINUX, intel]), ("second-mac-for-linux", [MAC, intel])):
+    newer = lambda t: tar_name(t).replace("0.1.0", "0.1.1")
+    for label, engines in (("three-engine-tarballs", [tar_name(LINUX), tar_name(MAC), tar_name(intel)]), ("linux-engine-only", [tar_name(LINUX)]),
+                           ("mac-engine-only", [tar_name(MAC)]), ("intel-mac-for-apple-chip", [tar_name(LINUX), tar_name(intel)]),
+                           ("second-mac-for-linux", [tar_name(MAC), tar_name(intel)]), ("two-linux-versions", [tar_name(LINUX), newer(LINUX)]),
+                           ("two-mac-versions", [tar_name(MAC), newer(MAC)])):
         d5 = tempfile.mkdtemp(dir=TMP)
-        files = [plug, "release-notes.md"] + [tar_name(t) for t in targets]
+        files = [plug, "release-notes.md"] + engines
         for f in files:
             src = os.path.join(dist, f)
             open(os.path.join(d5, f), "wb").write(open(src, "rb").read() if os.path.exists(src) else b"x")
