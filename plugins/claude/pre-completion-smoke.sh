@@ -345,6 +345,11 @@ refuse_hidden_files() {
   git -C "$R" replace HEAD "$k"
   [ -z "$(git -C "$R" status --porcelain)" ] || fail "replace ref: git status shows the change, so the row proves nothing"
   same_as_gate "replace ref" uncommitted
+  # the repo names a file watcher that reports no change: a plain git status is empty after an edit
+  dirty_world; stub watch "printf 'token\\0'"; git -C "$R" config core.fsmonitor "$EXT/watch"
+  git -C "$R" status >/dev/null 2>&1; echo more >> "$R/docs/x.txt"
+  [ -z "$(git -C "$R" status --porcelain)" ] || fail "file watcher: git status shows the edit, so the row proves nothing"
+  same_as_gate "file watcher" uncommitted
   dirty_world
   # a git whose `config` or `ls-files` fails or prints a last line with no line end, or whose `config` prints a line without a key
   mkdir -p "$W/stubbin"; HPATH=$W/stubbin:$PATH
