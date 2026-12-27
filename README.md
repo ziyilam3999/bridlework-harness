@@ -32,7 +32,7 @@ The AI itself is not in this repository. The program that hands out the jobs is 
 ## Report a security problem
 
 Report it privately: use "Report a vulnerability" on the Security tab of the repository. Put no details in a public
-issue. There is no written security policy yet; see [SECURITY.md](SECURITY.md).
+issue. What is guarded, and where it stops, is in [SECURITY.md](SECURITY.md).
 
 ## Licence
 
