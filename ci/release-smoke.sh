@@ -484,13 +484,13 @@ def tar_name(t):
 
 def engine_tar(path, t):
     """(member names, harness bytes, harness mode, whole) of an engine tarball; ([], b"", None, False) when it cannot be read
-    or holds no harness member. `whole`: the tar fills whole 10240-byte records and ends with its two zero blocks."""
+    or a member it reads is missing. `whole`: whole records, two end blocks, the repo's LICENSE (0644), owner 0, gzip's time."""
     edir = tar_name(t)[:-len(".tar.gz")] + "/"
     try:
-        raw = gzip.decompress(open(path, "rb").read())
+        gz = open(path, "rb").read(); raw = gzip.decompress(gz)
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as et:
             mem = {m.name: m for m in et.getmembers()}
-            return sorted(mem), et.extractfile(edir + "harness").read(), mem[edir + "harness"].mode, len(raw) % 10240 == 0 and raw.endswith(b"\x00" * 1024)
+            return sorted(mem), et.extractfile(edir + "harness").read(), mem[edir + "harness"].mode, len(raw) % 10240 == 0 and raw.endswith(b"\x00" * 1024) and et.extractfile(edir + "LICENSE").read() == open(os.path.join(ROOT, "LICENSE"), "rb").read() and mem[edir + "LICENSE"].mode == 0o644 and all(m.mtime == int.from_bytes(gz[4:8], "little") > 0 and (m.uid, m.gid, m.uname, m.gname) == (0, 0, "", "") for m in mem.values())
     except Exception:
         return [], b"", None, False
 
@@ -956,16 +956,17 @@ def arm_failclosed():
 
     refused("two-extras-one-target", "two engines for " + far[0], [write_file(standin(far[0])), write_file(standin(far[0]))])
     refused("extra-and-the-built-one", "two engines for " + host, [write_file(standin(host))])
-    for label, data in (("unknown-header", b"#!/bin/sh\necho not an engine\n"), ("empty-file", b""), ("macho-cut-after-4-bytes", MACHO_HEAD), ("elf-cut-after-4-bytes", ELF_HEAD)):
+    elf, mac = standin("x86_64-unknown-linux-gnu"), standin("aarch64-apple-darwin")
+    for label, data in (("unknown-header", b"#!/bin/sh\necho not an engine\n"), ("empty-file", b""), ("macho-cut-after-4-bytes", MACHO_HEAD), ("elf-cut-after-4-bytes", ELF_HEAD), ("elf-unknown-machine", elf[:18] + b"\x28\x00" + elf[20:]), ("elf-wrong-magic", b"\x7fELG" + elf[4:]), ("elf-32-bit", elf[:4] + b"\x01" + elf[5:]), ("elf-big-endian", elf[:5] + b"\x02" + elf[6:]), ("macho-unknown-cpu", mac[:4] + b"\x07\x00\x00\x00" + mac[8:]), ("macho-wrong-magic", b"\xcf\xfa\xed\xff" + mac[4:])):
         refused(label, "extra engine is not a known target", [write_file(data)])
     for label, p in (("empty-argument", ""), ("missing-path", os.path.join(TMP, "no-such-engine")), ("folder", tempfile.mkdtemp(dir=TMP)), ("broken-link", broken)):
         refused(label, "extra engine is not a file", [p])
     refused("unreadable", "extra engine is unreadable", [write_file(standin(far[0]), 0o000)])
     refused("one-byte-over-64-mib", "extra engine is over the size bound", [write_file(standin(far[0], MAX_ENGINE + 1))])
-    for n, args in enumerate(([], ["refs/tags/" + TAG])):
+    for label, args in (("0-argument", []), ("1-argument", ["refs/tags/" + TAG]), ("an-empty-ref", ["", "dist"]), ("an-empty-dist-folder", ["refs/tags/" + TAG, ""])):
         had = set(os.listdir(TMP))
         rc, o, e = build_args(repo, *args)
-        check("failclosed-usage-with-%d-argument" % n, rc == 1 and o == "" and set(os.listdir(TMP)) == had
+        check("failclosed-usage-with-%s" % label, rc == 1 and o == "" and set(os.listdir(TMP)) == had
               and e == "release-build: usage: ci/release-build.sh <github-ref> <dist-dir> [<extra-engine>...]\n")
 
 
