@@ -1,7 +1,7 @@
 # How bridlework works
 
 Bridlework helps hold Claude Code, the AI tool that writes code, to a job you wrote. It is not an AI and not a skill (a
-page the AI reads). It is a small program, plus a plugin: an add-on that Claude Code loads.
+page the AI reads). It is a program, plus a plugin: an add-on that Claude Code loads.
 
 ## Where it runs
 
@@ -24,9 +24,9 @@ With the plugin loaded, Claude Code's edit tools are refused outside the files y
 
 ## How to get it
 
-Copy the steps of the [install guide](install.md) into a terminal, the window where you type commands. They install
-bridlework and run a sample job, without the AI. Error 404 at the download step means no ready-made file: use the guide's
-part "Build from source".
+Copy the steps of the [install guide](install.md), up to its Upgrade part, into a terminal, the window where you type
+commands. They install bridlework and run a sample job, without the AI. Error 404 at the download step means no ready-made
+file: use the guide's part "Build from source".
 
 A job of your own also needs Claude Code, and the settings in the guide's part "Load the guard hooks for one session".
 The guide calls a job a "ticket" and its check a "gate".

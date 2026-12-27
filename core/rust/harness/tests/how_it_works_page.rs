@@ -1,4 +1,4 @@
-//! `docs/how-it-works.md` is linked from the README, keeps its picture and its links, and names what the install guide names.
+//! `docs/how-it-works.md` is linked from the README, has one mermaid block and two links, and shares five phrases with the install guide.
 use std::path::Path;
 
 const PAGE: &str = include_str!("../../../../docs/how-it-works.md");
