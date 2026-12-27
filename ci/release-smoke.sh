@@ -5,12 +5,13 @@
 # the step's own `env:` values. The job graph (which job waits for which) is READ FROM .github/workflows/release.yml; the driver
 # never hard-codes "publish after scan". Checkout, Build engine, Upload and Download are stood in for (scratch repo, a copy of the
 # built engine, the dist folder copied across). `gh` is a stub on PATH that records its argv to a marker file.
+# The extra-engine checks call ci/release-build.sh directly, with stand-in engines.
 # The deny list is the dummy sentinel list, never the real secret; a home path is assembled at run time from pieces.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check of the arm holds, 1 otherwise,
 # 2 on a setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 exec python3 -I - "$here/.." "$@" <<'PY'
-import hashlib, io, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
+import gzip, hashlib, io, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
 
 ROOT = os.path.realpath(sys.argv[1])
 ARM = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -445,6 +446,55 @@ def build_dist(repo):
     return rc, dist
 
 
+# Stand-in engines for the extra-engine checks: the header bytes of a target, then zero padding; write_file's default mode is 0644.
+MAX_ENGINE = 64 * 1024 * 1024
+
+
+def standin(triple, size=None):
+    """The bytes of a stand-in engine: the target's header, then zero padding up to `size` bytes (default: 64 bytes of padding)."""
+    head, code = TARGETS[triple]
+    h = head + (b"\x02\x01" + b"\x00" * 12 + code.to_bytes(2, "little") if head == ELF_HEAD else code.to_bytes(4, "little"))
+    return h + b"\x00" * ((size or len(h) + 64) - len(h))
+
+
+def write_file(data, mode=0o644):
+    """Write bytes to a temp file with this mode; returns the path."""
+    p = os.path.join(tempfile.mkdtemp(dir=TMP), "file")
+    open(p, "wb").write(data)
+    os.chmod(p, mode)
+    return p
+
+
+def build_args(repo, *args):
+    """Run ci/release-build.sh in a scratch repo with these arguments; (rc, stdout, stderr)."""
+    p = subprocess.run(["sh", "ci/release-build.sh"] + list(args), cwd=repo, env=base_env({"GITHUB_REF": "refs/tags/" + TAG}),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+
+def build_with(repo, extras):
+    """ci/release-build.sh as the release job gives it (the ref, then a new dist folder path), then the extra engine paths; (rc, stdout, stderr, that dist folder path)."""
+    dist = os.path.join(tempfile.mkdtemp(dir=TMP), "dist")
+    return build_args(repo, "refs/tags/" + TAG, dist, *extras) + (dist,)
+
+
+def tar_name(t):
+    return "bridlework-harness-engine-0.1.0-%s.tar.gz" % t
+
+
+def engine_tar(path, t):
+    """(member names, harness bytes, harness mode, whole) of an engine tarball; ([], b"", None, False) when it cannot be read
+    or a member it reads is missing. `whole`: whole records, two end blocks, the repo's LICENSE (0644), owner 0, gzip's time."""
+    edir = tar_name(t)[:-len(".tar.gz")] + "/"
+    try:
+        gz = open(path, "rb").read(); raw = gzip.decompress(gz)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as et:
+            mem = {m.name: m for m in et.getmembers()}
+            return sorted(mem), et.extractfile(edir + "harness").read(), mem[edir + "harness"].mode, len(raw) % 10240 == 0 and raw.endswith(b"\x00" * 1024) and et.extractfile(edir + "LICENSE").read() == open(os.path.join(ROOT, "LICENSE"), "rb").read() and mem[edir + "LICENSE"].mode == 0o644 and all(m.mtime == int.from_bytes(gz[4:8], "little") > 0 and (m.uid, m.gid, m.uname, m.gname) == (0, 0, "", "") for m in mem.values())
+    except Exception:
+        return [], b"", None, False
+
+
 # ------------------------------------------------------------------ arms
 def arm_static():
     try:
@@ -549,6 +599,9 @@ LOOSE_LINE = "word=" + LOOSE_VAL
 KEY_VAL = "AK" + "IA" + "ABCDEFGH" + "IJKLMNOP"
 ELF_HEAD = b"\x7fE" + b"LF"
 MACHO_HEAD = b"\xcf\xfa\xed\xfe"
+# The header kind and machine code of each target the packer knows.
+TARGETS = {"x86_64-unknown-linux-gnu": (ELF_HEAD, 0x3E), "aarch64-unknown-linux-gnu": (ELF_HEAD, 0xB7),
+           "x86_64-apple-darwin": (MACHO_HEAD, 0x01000007), "aarch64-apple-darwin": (MACHO_HEAD, 0x0100000C)}
 
 
 def has_window(blob, value, n=8):
@@ -669,6 +722,38 @@ def arm_clean():
     rc2, d2 = build_dist(scratch())
     same = rc1 == 0 and rc2 == 0 and open(os.path.join(d1, "SHA256SUMS")).read() == open(os.path.join(d2, "SHA256SUMS")).read()
     check("clean-build-twice-byte-identical-sha256sums", same)
+    # extra engines: a stand-in (header bytes, not executable) for each of the three targets that are not the host's
+    host = engine_triple(ENGINE)
+    repo = scratch()
+    src = {t: ENGINE if t == host else write_file(standin(t)) for t in TARGETS}
+    others = [src[t] for t in TARGETS if t != host]
+    names = [tar_name(t) for t in sorted(TARGETS)]
+    listed = names + [plug, "release-notes.md"]
+    rc, o, e, d = build_with(repo, others)
+    check("clean-extra-engines-exit-0-print-dist-files-then-the-names", rc == 0 and o.split("\n") == ["dist_files=7"] + sorted(listed + ["SHA256SUMS"]) + [""])
+    for t in TARGETS:
+        mem, hb, mode, whole = engine_tar(os.path.join(d, tar_name(t)), t)
+        check("clean-extra-engine-tarball-%s" % t, rc == 0 and whole and mem == [tar_name(t)[:-7] + "/LICENSE", tar_name(t)[:-7] + "/harness"]
+              and hb == open(src[t], "rb").read() and mode == 0o755)
+    lines = [l for l in open(os.path.join(d, "SHA256SUMS")).read().split("\n") if l] if rc == 0 else []
+    check("clean-extra-engines-sha256sums-lists-plugin-engines-and-notes-in-name-order",
+          len(lines) == 6 and [l.split("  ", 1)[1] for l in lines] == sorted(listed) and dict(reversed(l.split("  ", 1)) for l in lines)
+          == {f: hashlib.sha256(open(os.path.join(d, f), "rb").read()).hexdigest() for f in listed})
+    notes = open(os.path.join(d, "release-notes.md")).read() if rc == 0 else ""
+    check("clean-extra-engines-notes-name-the-engine-tarballs-in-name-order",
+          "and %s (the harness engines)" % ", ".join(names) in notes)
+    rc2, o2, e2, d2 = build_with(repo, others[::-1])
+    digests = lambda dd: {f: hashlib.sha256(open(os.path.join(dd, f), "rb").read()).hexdigest() for f in os.listdir(dd)}
+    check("clean-extra-engine-order-changes-no-byte", rc == 0 and rc2 == 0 and o == o2 and digests(d) == digests(d2))
+    rc0, o0, e0, d0 = build_with(repo, [])
+    check("clean-no-extra-engine-prints-dist-files-4-and-the-four-names",
+          rc0 == 0 and o0.split("\n") == ["dist_files=4"] + sorted([plug, ename, "SHA256SUMS", "release-notes.md"]) + [""])
+    check("clean-no-extra-engine-notes-stay-as-they-were", (open(os.path.join(d0, "release-notes.md")).read() if rc0 == 0 else "")
+          == "# bridlework-harness v0.1.0\n\nAssets: %s (the plugins/claude bundle at this tag) and %s (the harness engine, built from this tag).\n\nSee docs/release.md.\n" % (plug, ename))
+    big = [t for t in TARGETS if t != host][0]
+    rcb, ob, eb, db = build_with(repo, [write_file(standin(big, MAX_ENGINE))])
+    check("clean-extra-engine-of-64-mib-is-taken", rcb == 0
+          and engine_tar(os.path.join(db, tar_name(big)), big)[:3] == ([tar_name(big)[:-7] + "/LICENSE", tar_name(big)[:-7] + "/harness"], standin(big, MAX_ENGINE), 0o755))
 
 
 def arm_realbundle():
@@ -855,6 +940,41 @@ def arm_failclosed():
         fh.write("%s  %s\n" % (hashlib.sha256(open(os.path.join(d5, second), "rb").read()).hexdigest(), second))
     rc, marker, _ = publish_in(d5)
     check("failclosed-publish-two-engine-tarballs", rc != 0 and not marker)
+
+    # extra engines: each bad kind alone and after a good one
+    repo = scratch()
+    host = engine_triple(ENGINE)
+    far = [t for t in TARGETS if t != host]
+    good = write_file(standin(far[0]))
+    broken = os.path.join(tempfile.mkdtemp(dir=TMP), "broken")
+    os.symlink(broken + "-missing", broken)
+
+    def refused(label, msg, extras):
+        for pre, tag in (([], ""), ([good], "-after-a-good-one")):
+            rc, o, e, d = build_with(repo, pre + extras)
+            check("failclosed-extra-engine-%s%s" % (label, tag), rc == 1 and e == "release-build: %s\n" % msg and o == "" and not os.path.exists(d))
+
+    refused("two-extras-one-target", "two engines for " + far[0], [write_file(standin(far[0])), write_file(standin(far[0]))])
+    refused("extra-and-the-built-one", "two engines for " + host, [write_file(standin(host))])
+    elf, mac = standin("x86_64-unknown-linux-gnu"), standin("aarch64-apple-darwin")
+    for label, data in (("unknown-header", b"#!/bin/sh\necho not an engine\n"), ("empty-file", b""), ("macho-cut-after-4-bytes", MACHO_HEAD), ("elf-cut-after-4-bytes", ELF_HEAD), ("elf-unknown-machine", elf[:18] + b"\x28\x00" + elf[20:]), ("elf-wrong-magic", b"\x7fELG" + elf[4:]), ("elf-32-bit", elf[:4] + b"\x01" + elf[5:]), ("elf-big-endian", elf[:5] + b"\x02" + elf[6:]), ("macho-unknown-cpu", mac[:4] + b"\x07\x00\x00\x00" + mac[8:]), ("macho-wrong-magic", b"\xcf\xfa\xed\xff" + mac[4:])):
+        refused(label, "extra engine is not a known target", [write_file(data)])
+    for label, p in (("empty-argument", ""), ("missing-path", os.path.join(TMP, "no-such-engine")), ("folder", tempfile.mkdtemp(dir=TMP)), ("broken-link", broken)):
+        refused(label, "extra engine is not a file", [p])
+    refused("unreadable", "extra engine is unreadable", [write_file(standin(far[0]), 0o000)])
+    built = os.path.join(repo, "core", "rust", "target", "release", "harness")
+    os.chmod(built, 0o111)  # it still counts as executable, but cannot be read
+    try:
+        rc, o, e, d = build_with(repo, [])
+    finally:
+        os.chmod(built, 0o755)
+    check("failclosed-engine-unreadable", rc == 1 and e == "release-build: engine is unreadable\n" and o == "" and not os.path.exists(d))
+    refused("one-byte-over-64-mib", "extra engine is over the size bound", [write_file(standin(far[0], MAX_ENGINE + 1))])
+    for label, args in (("0-argument", []), ("1-argument", ["refs/tags/" + TAG]), ("an-empty-ref", ["", "dist"]), ("an-empty-dist-folder", ["refs/tags/" + TAG, ""])):
+        had = set(os.listdir(TMP))
+        rc, o, e = build_args(repo, *args)
+        check("failclosed-usage-with-%s" % label, rc == 1 and o == "" and set(os.listdir(TMP)) == had
+              and e == "release-build: usage: ci/release-build.sh <github-ref> <dist-dir> [<extra-engine>...]\n")
 
 
 ARMS = {"static": [arm_static], "lint": [arm_lint], "planted": [arm_planted], "clean": [arm_clean],
