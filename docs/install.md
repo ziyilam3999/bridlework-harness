@@ -24,7 +24,7 @@ case "$(uname -s)" in Darwin) SUM=shasum ;; *) SUM=sha256sum ;; esac
 MISSING=""
 for t in curl tar git python3 bash "$SUM"; do command -v "$t" >/dev/null || MISSING="$MISSING $t"; done
 for t in git python3; do "$t" --version >/dev/null 2>&1 || MISSING="$MISSING $t"; done
-[ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\n' "$MISSING"; exit 1 )
+[ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\n' "$MISSING"; exit 1 ) &&
 git --version && python3 --version
 ```
 Expected: exit 0; `git version` and `Python 3`
@@ -52,7 +52,7 @@ it cannot fetch whole.
 <!-- step: download -->
 ```sh
 DL="$HOME/downloads/$VERSION"
-[ -n "$TRIPLE" ] || ( echo "The vars block set no engine build for this machine: use Build from source." >&2; exit 1 )
+[ -n "$TRIPLE" ] || ( echo "The vars block set no engine build for this machine: use Build from source." >&2; exit 1 ) &&
 mkdir -p "$DL" && cd "$DL" &&
 curl -fLO "$BASE/bridlework-harness-claude-plugin-$VERSION.tar.gz" &&
 curl -fLO "$BASE/bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" &&
@@ -269,7 +269,7 @@ Expected: `4`
 
 <!-- step: upgrade-verify -->
 ```sh
-cd "$DL" && sha256sum -c --ignore-missing SHA256SUMS
+cd "$DL" && sha256 -c --ignore-missing SHA256SUMS
 ```
 Expected: exit 0; `: OK` ×2
 

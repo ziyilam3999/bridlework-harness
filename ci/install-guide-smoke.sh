@@ -56,7 +56,7 @@ def check(i, cond, why=""):
 
 
 def rd(p):
-        with open(os.path.join(ROOT, p), encoding="utf-8", newline="") as fh:
+    with open(os.path.join(ROOT, p), encoding="utf-8", newline="") as fh:
         data = fh.read(MAX_GUIDE + 1)
     if len(data) > MAX_GUIDE:
         raise Setup(p + " is over the size bound")
@@ -88,6 +88,7 @@ def static_checks(text, readme):
     vb = blocks.get("vars", "")
     res.append(("static-vars-picks-triple-by-uname", 'case "$(uname -s):$(uname -m)" in' in vb and all(t in vb for t in TRIPLES.values()),
                 "vars block lacks the uname choice of %s" % sorted(TRIPLES.values())))
+    res.append(("static-vars-has-literal-triple", all("TRIPLE=" + t in vb for t in TRIPLES.values()), "vars block lacks a literal TRIPLE= value"))
     others = [i for i, b in blocks.items() if i != "vars" and any(t in b for t in TRIPLES.values())]
     res.append(("static-triple-only-in-vars", not others, "also in %s" % others))
     res.append(("static-plugin-exports-five", all(("export " + v + "=") in blocks.get("plugin", "") for v in
@@ -247,9 +248,10 @@ def override(step, block, dist, srcarc, triple, mutate):
 
 
 def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False):
-    """Run the guide's blocks (in order, optionally only the ids in `only`) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes."""
-    COUNTER[0] += 1
-    d = os.path.join(S, "run%d" % (COUNTER[0] - 1 if resume else COUNTER[0]))
+    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes."""
+    if not resume:
+        COUNTER[0] += 1
+    d = os.path.join(S, "run%d" % COUNTER[0])
     home = os.path.join(d, "h")
     if not resume:
         os.makedirs(home)
@@ -257,6 +259,8 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
         os.makedirs(os.path.join(d, "rustup-home"))
     d0, s0, d1, s1 = dists or (D0, SRC0, D1, SRC1)
     steps, _ = parse(guide)
+    if only is not None:
+        steps.sort(key=lambda s: only.index(s[0]) if s[0] in only else len(steps))
     drv = []
     sel = []
     for n, (i, block, exp) in enumerate(steps):
@@ -420,10 +424,10 @@ def arm_planted():
         else:
             check(tag + "vars-refuses-and-download-fetches-nothing", r[0][1] is False and lt("vars")[0] != 0 and ("%s %s" % (sysname, machine)) in lt("vars")[1]
                   and r[1][1] is False and lt("download")[0] != 0 and not os.path.getsize(log), "vars %r, download %r" % (lt("vars")[1][-200:], r[1][2][-300:]))
-    # (h) the other system's checksum tool exits 1: verify must still pass
-    r = run_guide(guide, only=("prereqs", "vars", "download", "verify"),
+    # (h) the other system's checksum tool exits 1: verify and upgrade-verify must still pass
+    r = run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "upgrade-download", "upgrade-verify"),
                   extra_env={"PATH": first(stub(os.path.join(S, "oth"), "sha256sum" if sums == "shasum" else "shasum", "exit 1"))})
-    check("planted-h-verify-uses-this-systems-tool", len(r) == 4 and all(c for _, c, _ in r), "results %s" % r)
+    check("planted-h-verify-uses-this-systems-tool", len(r) == 7 and all(c for _, c, _ in r), "results %s" % r)
     # (i) a failed upgrade: the old engine stays
     run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "plugin"))
     res = dict((i, c) for i, c, _ in run_guide(guide, only=("vars", "plugin", "upgrade-download", "upgrade-verify", "upgrade-switch"), resume=True,
