@@ -9,7 +9,7 @@
 #          Last it runs source-build and then overlay to status, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
-#          and four runs of the arm real behind a stand-in curl.
+#          and five runs of the arm real behind a stand-in curl.
 # real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
 #          in a new HOME under a scratch folder, against the public addresses the guide names. It builds nothing and runs the downloaded
 #          release; with no release, on a machine the guide supports and with the tools of prereqs present, the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
@@ -466,9 +466,17 @@ def arm_planted():
     shutil.copy2(os.path.join(ROOT, "ci/install-guide-smoke.sh"), os.path.join(root, "ci"))
     with open(os.path.join(root, "docs/install.md"), "w", encoding="utf-8") as fh:
         fh.write(guide.split("<!-- step: status -->\n", 1)[0])
+    changed = os.path.join(S, "kchanged")   # a copy of the script that adds a comment line to each block it runs as written
+    shutil.copytree(root, changed)
+    with open(os.path.join(changed, "docs/install.md"), "w", encoding="utf-8") as fh:
+        fh.write(guide)
+    sc = os.path.join(changed, "ci/install-guide-smoke.sh")
+    text = open(sc, encoding="utf-8").read().replace("            blk = block\n", '            blk = block + "\\n#"\n', 1)
+    open(sc, "w", encoding="utf-8").write(text)
     # (tag, dist served, exit code, first FAIL, addresses asked in order, the root the script runs from)
     rows = (("release-is-green", D0, 0, [], addrs, ROOT), ("no-release-is-red-at-download", empty, 1, ["download"], addrs[:1], ROOT),
-            ("tampered-release-is-red-at-verify", tam, 1, ["verify"], addrs, ROOT), ("guide-without-status-is-red", D0, 1, ["real-all-blocks-ran"], addrs, root))
+            ("tampered-release-is-red-at-verify", tam, 1, ["verify"], addrs, ROOT), ("guide-without-status-is-red", D0, 1, ["real-all-blocks-ran"], addrs, root),
+            ("changed-block-is-red", D0, 1, ["real-blocks-run-as-written"], addrs, changed))
     for n, (tag, dist, code, first_fail, asked, at) in enumerate(rows):
         sd = os.path.join(S, "k%d" % n)
         os.makedirs(sd)
@@ -483,7 +491,8 @@ def arm_planted():
         r = run(["sh", os.path.join(at, "ci/install-guide-smoke.sh"), "real"], env={"PATH": os.environ.get("PATH", ""), "SMOKE_REAL_PATH": sd})
         fails_ = [l[5:] for l in out(r).split("\n") if l.startswith("FAIL ")]
         got = (r.returncode, fails_[:1], [l for l in open(log, encoding="utf-8").read().split("\n") if l])
-        check("planted-k-real-" + tag, got == (code, first_fail, asked), "exit %d, first FAIL %s, asked %s" % got)
+        under = out(r).split("FAIL download\n")[-1].split("FAIL ")[0]   # the output shown under a failed download
+        check("planted-k-real-" + tag, got == (code, first_fail, asked) and (first_fail != ["download"] or "error: 404" in under), "exit %d, first FAIL %s, asked %s" % got)
 
 
 # ------------------------------------------------------------------ real
