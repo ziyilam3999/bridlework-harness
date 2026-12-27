@@ -70,6 +70,10 @@ class W(object):
         self.quoted = False   # a quote or backslash inside the word
 
 
+# The redirects a gh call may hold, seen from the sign. Before it: a blank or a line start, then at most one digit (none before &>). Then >& and one digit, or > >> < &> and a target that does not start with ! or -; a < touches no digit.
+REDIRECT = re.compile(r"(?:(?<![^ \t\n])(?:&(?=>[^>&]))?|(?<=[0-9])(?<![^ \t\n][0-9]))(?:>&[0-9](?![^ \t\n;&|])|(?:>>?|<(?![0-9]))[ \t]*[^ \t\n<>&|;!-])")
+
+
 class Parsed(object):
     def __init__(self):
         self.cmds = []
@@ -78,7 +82,7 @@ class Parsed(object):
         self.subs = []        # (kind, text): "cmd" = the inside of $(..), backticks, <(..); "nest" = a group whose commands are not run
         self.pats = set()     # indexes into cmds of case-pattern words (the words before an unmatched ")")
         self.runs = []        # (words, redirect target words, up to 2 characters from the operator that ends it); a bare redirect too
-        self.odd = False      # a redirect outside a substitution that zsh and bash may read in different ways
+        self.odd = False      # outside a substitution: a redirect not of the form REDIRECT, or a backslash at a line end in a word, in double quotes, or with no blank or line start before it
         self.background = False   # a lone & (or zsh &! and &|) outside a substitution
 
 
@@ -219,9 +223,8 @@ def tokenize(s):
             if redir:
                 redir = False
                 redirs.append(w)
-                st.odd = st.odd or re.match("-.", w.raw) is not None  # G:dash_target  (bash reads >&-x as >&- and the word x; > -x is taken as odd too)
-            elif w.raw.isdigit() and end < n and s[end] in "<>":  # a file descriptor prefix such as the 2 of 2>&1
-                st.odd = st.odd or re.fullmatch("[0-9]", w.raw) is None  # G:fd_number  (12> : zsh reads a word, bash a file number)
+            elif w.raw.isdigit() and end < n and s[end] in "<>":
+                pass  # a file descriptor prefix such as the 2 of 2>&1
             else:
                 cur.append(w)
             w = None
@@ -264,6 +267,7 @@ def tokenize(s):
                 pending = []
             continue
         if c == "\\" and i + 1 < n and s[i + 1] == "\n":
+            st.odd = st.odd or w is not None or s[i - 1:i] not in ("", " ", "\t", "\n")  # G:line_break
             i += 2
             continue
         if c == "#" and w is None:
@@ -284,6 +288,7 @@ def tokenize(s):
             continue
         if c == "&":
             if i + 1 < n and s[i + 1] == ">":
+                st.odd = st.odd or not REDIRECT.match(s, i)  # G:redirect_form
                 endword(i)
                 redir = True
                 i += 2
@@ -313,14 +318,13 @@ def tokenize(s):
                     hs = heredoc_start(s, i)
                     if hs is not None:
                         pending.append((hs[0], hs[1]))
-            redir, start = True, i
+            st.odd = st.odd or not REDIRECT.match(s, i)  # G:redirect_form
+            redir = True
             i += 1
             while i < n and s[i] in "<>&|-":
                 if s[i] == "-" and not (i > 0 and s[i - 1] == "<"):
                     break
                 i += 1
-            plain = re.fullmatch(r"<[&>]?|>>?&?\|?", s[start:i]) and not re.match("<[0-9]", s[start:i + 1])
-            st.odd = st.odd or not plain  # G:odd_redirect  (such as <-&, the zsh globs b.md<1-9> and b.md<->, or a < that touches a digit)
             continue
         if c == "(" and w is not None and s[i + 1:i + 2] != ")":  # G:glued_paren
             # a "(" touching a word is part of that word: a zsh glob group (g(h|x), /abs/(g)h) or an array value (a=(b c))
@@ -373,6 +377,7 @@ def tokenize(s):
                         refuse("refused: gh text: unparseable command (quote)")
                     e = s[i + 1]
                     if e == "\n":
+                        st.odd = True  # G:line_break
                         i += 2
                         continue
                     if e in '$\\"`':
@@ -397,7 +402,7 @@ def tokenize(s):
                         note_paren(st, s, i + 1, k)
                         i = k
                         continue
-                    if nx and (nx.isalnum() or nx in "_@*#?!$-{["):
+                    if nx and (nx.isalnum() or nx in "_@*#?!$-{[~=^+"):
                         x.dyn = True
                     x.text += d
                     i += 1
@@ -439,7 +444,7 @@ def tokenize(s):
                 x.text += s[i:j + 1]
                 i = j + 1
                 continue
-            if nx and (nx.isalnum() or nx in "_@*#?!$-{[\"'"):
+            if nx and (nx.isalnum() or nx in "_@*#?!$-{[~=^+\"'"):
                 x.dyn = True
             x.text += c
             i += 1
@@ -849,7 +854,7 @@ def parse_gh_call(ws):
 
 # ------------------------------------------------------------------ body files
 READER = re.compile(r"(head|tail)( -n ?[0-9]+| -[0-9]+)?")   # reads the pipe only, and writes no file
-PLAIN = re.compile(r"""(?![=!])([A-Za-z0-9_./+@%,:!-]|(?<![=:])=|'[^']*'|\\.|"([^"\\$`]|\\.|\$(?=[\s"'%&),./:;<>|]|\\[^\n]))*")+""", re.S)   # a word that zsh and bash both take as written
+PLAIN = re.compile(r"""(?!=)([\w./+@%,:!\]-]|(?<![=:])=|\$\Z|'[^']*'|\\.|"([^"\\$`]|\\.|\$(?=[\s"'%&),./:;<>|\\]))*")+""", re.S)   # a word that zsh and bash both take as written
 
 
 def lone_amp(st):  # in the call, or inside its substitutions
@@ -1073,8 +1078,8 @@ def main():
         refuse("refused: gh text: heredoc in a gh command")
     if st.paren:  # G:wrapper
         refuse("refused: gh text: grouping in a gh command")
-    if st.odd:  # G:odd_redirect
-        refuse("refused: gh text: a redirect that zsh and bash may read in different ways; use a plain one such as > /tmp/log or 2>&1")
+    if st.odd:  # G:redirect_form
+        refuse("refused: gh text: a redirect or a backslash at a line end in a form that is not read here; use > file, 2> file, 2>&1, &> file or a backslash outside quotes, each with a blank before it")
 
     calls = []
     analysed = 0

@@ -350,7 +350,16 @@ ac07_body_file_alone() {
   g="gh pr comment 1 -F '$b'"; w="cp '$IN/marker.txt' '$b'"
   ok twin-alone "$g"
   ok twin-merged-output "$g 2>&1"
-  ok twin-output-file "$g > '$IN/log.txt' 2>> /dev/null 2>&- >| /dev/null 0</dev/null 3<&- 4<> /dev/null"
+  for w in ' > log' ' >>log' $'\t<\t/dev/null' ' 0</dev/null' ' 2>/dev/null' ' &>/dev/null' ' 3> l.9 2>&3' ' >&2; true' ' 2>&1|tail -1'; do
+    ok "twin-redirect$w" "gh pr create --title \"x\" --body-file '$b'$w"
+  done
+  ok twin-typed "gh pr comment 1 -b 5\$, 2>&1& true"
+  ok twin-redirect-new-line "$g"$'\n>log true'
+  ok twin-lines "gh pr create \\
+  --title \"x\" \\
+--body-file '$b'	\\
+	2>&1 \\
+ | tail -1"
   ok twin-then-and "$g && echo sent"
   ok twin-then-or "$g || echo failed"
   ok twin-then-semicolon "$g; echo \$?"
@@ -395,40 +404,37 @@ $g" "$r"
   no beside-pipe-count-plus "$g | tail -n +2" "$r"
   no beside-pipe-follow "$g | tail -f" "$r"
   no beside-pipe-redirect "$g | > '$b'" "$r"
-  no beside-dash-amp "gh pr comment 1 -b hi <-& ls a b" "zsh and bash"
-  no beside-dash-pipe "gh pr comment 1 -b hi <-| cat -n" "zsh and bash"
+  no beside-dash-amp "gh pr comment 1 -b hi <-& ls a b" "in a form"
+  no beside-dash-pipe "gh pr comment 1 -b hi <-| cat -n" "in a form"
   no beside-amp "$g & $w" "$r"
   no beside-late-amp "$g && echo sent & $w" "$r"
-  no beside-substitution-amp "$g; echo \$(true & true)" "$r"
+  no beside-substitution-amp "$g; echo \$(true & true)" "$r"; no beside-deep-amp "$g; echo \$(echo \$(true & true))" "$r"
   no beside-zsh-amp "$g &! $w" "$r"
   no beside-late-zsh-amp "$g && echo sent &! $w" "$r"
   r="an expansion"
   no expansion-assign "X=\$($w) $g" "$r"
   no expansion-redirect "$g > \$($w; echo /dev/null)" "$r"
-  no expansion-procsub "$g 2> >($w)" "$r"
+  no expansion-procsub "$g 2> >($w)" "in a form"; no expansion-procsub-word "X=<($w) $g" "$r"
   no expansion-redirect-variable "$g > \$LOG" "$r"
   for w in '*' '?' '[t]xt' '{a,b}'; do no "glob $w" "$g > '$IN'/clean.$w" "$r"; done
   no expansion-assign-tilde "X=~ $g" "$r"; no expansion-assign-backtick "X=\"\`true\`\" $g" "$r"
   no expansion-assign-tilde-colon "X=/a:~/b $g" "$r"
-  for w in '$~X' '$=X' '$^X' '$+X' "\$\\
-X"; do
+  for w in '$~X' '$=X' '$^X' '$+X'; do
     no "bare $w" "X=$w $g" "$r"; no "quoted $w" "$g > \"$w\"" "$r"
+    no "typed $w" "gh pr edit 5 -t $w-FS" "expansion in a"; no "typed quoted $w" "gh pr edit 5 -t \"$w-FS\"" "expansion in a"
   done
-  for w in '#' '^' '~' '==' ':=' '}' ']' 'é'; do no "special $w" "gh pr create --title a${w}b -F '$b'" "$r"; done
-  ok twin-special-quoted "gh pr create --title \"5\$, 5\$ \\\$X #^~==}]é!\$\"'\$~X'''\"\" -F '$b'"
-  ok twin-plain-words "X=a:b=c gh pr edit 1 --add-label a_b.c/D9+e@f%g,h-i! --title a\\ b \\
- -F '$b'"
-  no expansion-dash-target "$g >&-x" "zsh and bash"
-  no redirect-zsh-clobber "gh pr comment -F '$b' >! '$b'" "$r"
-  no redirect-zsh-clobber-glued "$g >!'$b'" "$r"; no redirect-zsh-equals "$g > =ls" "$r"
-  r="zsh and bash"
-  for w in '<->' '<1-9>' '<5->' '<-9>' '<0-5>' ' > <->' ' ><1-9>' ' 12>log' ' 12>log 2>&1'; do no "number $w" "$g$w" "$r"; done
-  g="'$IN/marker.txt'"; r="gh text"
-  no hidden-without-text "gh pr edit --add-label >! --base -m -F $g" "$r"
-  no hidden-as-value "gh pr edit --body >! --title -t -F $g" "$r"
-  no hidden-as-long-value "gh pr edit --body >! --title -t '--body-file' $g" "$r"
-  no hidden-by-cluster "gh pr review --body >! --body -b -aF $g" "$r"
-  g="gh pr comment 1 -F '$b'"
+  for w in '#' '^' '~' '==' ':=' '}'; do no "special $w" "gh pr create --title a${w}b -F '$b'" "$r"; done
+  ok twin-special-quoted "gh pr create --title \"5\$, 5\$ \$%\$&\$)\$.\$/\$:\$;\$<\$>\$|\$' \\\$X #^~==}]é \$\\\\ !\$\"'\$~X'''\"\" -F '$b'"
+  ok twin-plain-words "X=a:b=c gh pr edit 1 --add-label a_b.c/D9+e@f%g,h-i! --title '!a]é' --title !a\\ ]é5\$ -F '$b'"
+  no redirect-zsh-equals "$g > =ls" "$r"
+  g="'$IN/marker.txt'"
+  no hidden-without-text "gh pr edit --add-label a^b --base -F $g" "$r"
+  no hidden-as-long-value "gh pr edit --title a^b --body '--body-file' $g" "$r"
+  for w in '' a c d e f m p r s w; do no "hidden-as-value -${w}F" "gh pr edit --title a^b --body -${w}F $g" "$r"; done
+  g="gh pr comment 1 -F '$b'"; r="in a form"
+  for w in '<->' '<1-9>' '<5->' '<-9>' ' <0-5>' ' > <->' ' ><1-9>' ' 12>log' ' 12>log 2>&1' ' 12>log &>log' ' > </dev/null' ' &&>log' $' >\ntrue' '>log' '2>log' ' 2&>log' '&>log' ' &>>log' ' &>&1' ' >|log' ' <>log' ' 2>&-' \
+    ' >&log' ' 2>&1x' ' >&12' ' > -x' ' >&-x' " >! '$b'" " >!'$b'" ' > !x' ' >>!x' ' <1' ' <&0' ' >'; do no "odd $w" "$g$w" "$r"; done
+  for w in $'2\\\n>log' $'<\\\n/dev/null' $'>\\\n>log' $'$\\\nX' $'"$\\\nX"' $'a\\\nb' $'a\\ \\\nb' $'"a \\\n b"' $'b;\\\n true' $'a\\\nb \\\n c'; do no "line $w" "gh pr comment 1 -b hi $w" "$r"; done
   r="redirect target"
   no redirect-onto-body "$g > '$b'" "$r"
   no redirect-append "$g 2>> '$b'" "$r"
