@@ -343,6 +343,84 @@ ac07_body_file() {
   fi
 }
 
+# ---------------------------------------------------------------- a body file goes with a gh command that nothing runs before or beside
+ac07_body_file_alone() {
+  new_world; mkfiles
+  local b=$IN/clean.txt g w r
+  g="gh pr comment 1 -F '$b'"; w="cp '$IN/marker.txt' '$b'"
+  ok twin-alone "$g"
+  ok twin-merged-output "$g 2>&1"
+  ok twin-output-file "$g > '$IN/log.txt' 2> /dev/null"
+  ok twin-then-and "$g && echo sent"
+  ok twin-then-or "$g || echo failed"
+  ok twin-then-semicolon "$g; echo \$?"
+  ok twin-then-newline "$g
+echo sent
+"
+  ok twin-pipe-tail "$g 2>&1 | tail -1"
+  ok twin-pipe-tail-n "$g | tail -n 3; echo \$?"
+  ok twin-pipe-bare "$g |& tail"
+  ok twin-pipe-head "$g | head -20 && $w"
+  ok twin-comment-before "# note
+$g"
+  ok twin-assign "X=1 $g"
+  ok twin-inline-chain "echo hi && gh pr comment 1 -b clean"
+  ok twin-other-repo "echo hi && $g -R other/repo"
+  r="command before"
+  no before-semicolon "$w; $g" "$r"
+  no before-and "$w && $g" "$r"
+  no before-or "false || $w; $g" "$r"
+  no before-newline "$w
+$g" "$r"
+  no before-pipe "$w | $g" "$r"
+  no before-amp "$w & $g" "$r"
+  no before-group "{ $w; }; $g" "$r"
+  no before-assign-only "X=1; $g" "$r"
+  no before-bare-redirect "< '$IN/marker.txt' > '$b'; $g" "$r"
+  no before-other-gh "gh pr view 1 > '$b'; $g" "$r"
+  no before-notes-file "$w; gh release create v1 --title T --notes-file '$b'" "$r"
+  r="command beside"
+  no beside-pipe "$g | $w" "$r"
+  no beside-pipe-both "$g |& $w" "$r"
+  no beside-pipe-nothing "$g |" "$r"
+  no beside-pipe-tee "$g | tee '$b'" "$r"
+  no beside-tail-redirect "$g | tail -1 > '$b'" "$r"
+  no beside-tail-pipe "$g | tail -1 | $w" "$r"
+  no beside-tail-amp "$g | tail -1 & $w" "$r"
+  no beside-tail-file "$g | tail -1 '$b'" "$r"
+  no beside-pipe-redirect "$g | > '$b'" "$r"
+  no beside-dash-amp "$g <-& sync" "$r"
+  no beside-dash-pipe "$g <-| sync" "$r"
+  no beside-amp "$g & $w" "$r"
+  no beside-late-amp "$g && echo sent & $w" "$r"
+  no beside-zsh-amp "$g &! $w" "$r"
+  no beside-late-zsh-amp "$g && echo sent &! $w" "$r"
+  r="an expansion"
+  no expansion-assign "X=\$($w) $g" "$r"
+  no expansion-redirect "$g > \$($w; echo /dev/null)" "$r"
+  no expansion-procsub "$g 2> >($w)" "$r"
+  no expansion-redirect-variable "$g > \$LOG" "$r"
+  r="redirect target"
+  no redirect-onto-body "$g > '$b'" "$r"
+  no redirect-append "$g 2>> '$b'" "$r"
+  no redirect-before-gh "> '$b' $g" "$r"
+  no redirect-zsh-clobber "gh pr comment -F '$b' >! '$b'" "$r"
+  no redirect-zsh-clobber-glued "$g >!'$b'" "$r"
+  ln "$b" "$IN/hard.txt"; no redirect-hard-link "$g > '$IN/hard.txt'" "$r"
+  no stdin-attached "gh pr comment 1 --body-file=-" stdin
+}
+
+# ---------------------------------------------------------------- a call that takes too long to read
+ac20_slow_call() {
+  new_world
+  local n; n=$(command grep -E '^CALL_BUDGET = [0-9]+$' "$HOOK_SRC" | sed 's/.*= //')
+  [ "${n:-99}" -eq 20 ] || fail "the call budget is '$n', expected 20"
+  { printf '{"tool_name":"Bash","tool_input":{"command":"gh pr comment 1 -b \\"'; head -c 600000 /dev/zero | tr '\0' x; printf '\\""}}'; } > "$W/long"
+  SINKN=0; run_hook_file "$W/long"; expect_allow long-call
+  sed 's/^CALL_BUDGET = .*/CALL_BUDGET = 1/' "$HOOK_SRC" > "$EXT/hook.sh"
+  run_hook_file "$W/long"; expect_refuse long-call-over-the-budget "internal error"
+}
+
 # ---------------------------------------------------------------- AC 8
 ac08_stat_swap() {
   new_world; mkfiles
@@ -904,7 +982,7 @@ ac23_anchors() {
   ok twin-after "$c"
 }
 
-CASES="ac01_clean_and_marker ac02_session_link ac03_engine_inputs ac04_crash_is_refusal ac05_heredoc ac06_expansion ac07_body_file ac08_stat_swap ac09_flags ac10_api ac11_program_word ac12_target ac13_read_only ac14_no_echo ac15_testmode ac16_manifest ac18_hygiene ac19_public_repo_env ac20_fields ac20_deadline ac21_deny_list ac22_content_shapes ac23_anchors"
+CASES="ac01_clean_and_marker ac02_session_link ac03_engine_inputs ac04_crash_is_refusal ac05_heredoc ac06_expansion ac07_body_file ac07_body_file_alone ac08_stat_swap ac09_flags ac10_api ac11_program_word ac12_target ac13_read_only ac14_no_echo ac15_testmode ac16_manifest ac18_hygiene ac19_public_repo_env ac20_fields ac20_deadline ac20_slow_call ac21_deny_list ac22_content_shapes ac23_anchors"
 
 run_case() {
   FAILN=0
