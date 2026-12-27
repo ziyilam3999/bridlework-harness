@@ -1,13 +1,14 @@
 #!/bin/sh
 # Smoke for docs/install.md (ticket 3679). Usage: ci/install-guide-smoke.sh <arm>
 # Arms: static run planted all (all = static, run, planted)
-# static : the guide's shape (markers, ordered ids, Expected lines, one literal triple, no stray download hosts) and the README link.
+# static : the guide's shape (markers, ordered ids, Expected lines, first lines, the uname choice of the engine, no comment in a code block) and the README link.
 # run    : builds a scratch repo from the worktree's tracked files, tags v0.1.0, builds the engine and runs ci/release-build.sh into
 #          dist-0.1.0, bumps the scratch copy to 0.1.1, tags, rebuilds and makes dist-0.1.1 (plus git archive sources). Then it runs
 #          the guide's own blocks in ONE `sh` (env -i, fresh empty HOME) and asserts each block's Expected: line. Only the right-hand
-#          side of the BASE=, SRC_URL= and TRIPLE= lines is replaced (file:// dist paths; the triple read from the built dist).
-# planted: four plants, each must turn its own step red: tampered plugin tarball (verify), a HARNESS_ overlay value (overlay),
-#          a deleted marker (static), an upgrade version with no dist (upgrade-download).
+#          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist and repo); the uname choice picks the engine.
+#          Last it runs source-build and then overlay to status, in a HOME of their own.
+# planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
+#          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends.
 # Fixture git identity and every planted value are built at run time; a home path is never typed.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check holds, 1 otherwise, 2 on setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
@@ -20,9 +21,13 @@ ARMS = ("static", "run", "planted", "all")
 MAX_COPY = 5000
 MAX_GUIDE = 200000
 IDS = ("prereqs vars download verify install overlay plugin setup intake workspace-create hook-before gate-wrong hook-wrong "
-       "gate-right hook-right status upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status").split()
+       "gate-right hook-right status upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status source-build").split()
+MAIN = IDS[:-1]
+AFTER = IDS[IDS.index("overlay"):IDS.index("status") + 1]
 DEFAULT_TRIPLE = "x86_64-unknown-linux-gnu"
+TRIPLES = {"Linux:x86_64": DEFAULT_TRIPLE, "Darwin:arm64": "aarch64-apple-darwin"}
 OLD, NEW = "0.1.0", "0.1.1"
+LAST = {}
 oks = 0
 fails = 0
 S = None
@@ -51,7 +56,7 @@ def check(i, cond, why=""):
 
 
 def rd(p):
-    with open(os.path.join(ROOT, p), encoding="utf-8") as fh:
+        with open(os.path.join(ROOT, p), encoding="utf-8", newline="") as fh:
         data = fh.read(MAX_GUIDE + 1)
     if len(data) > MAX_GUIDE:
         raise Setup(p + " is over the size bound")
@@ -61,6 +66,10 @@ def rd(p):
 # ------------------------------------------------------------------ guide parsing
 FENCE_RE = re.compile(r"^```sh\n(.*?)^```\n", re.M | re.S)
 STEP_RE = re.compile(r"^<!-- step: ([a-z-]+) -->\n```sh\n(.*?)^```\nExpected: ([^\n]*)\n", re.M | re.S)
+FENCE_ALL_RE = re.compile(r"^```[a-z]*\n(.*?)^```", re.M | re.S)
+RUSTUP = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && . \"$HOME/.cargo/env\"\n"
+SRC_GIT_LINE = "SRC_GIT=https://github.com/ziyilam3999/bridlework-harness.git\n"
+OLD_ENGINE = "<!-- step: old-engine -->\n```sh\nPREFIX=$HOME/bridlework\ntest -x \"$PREFIX/bin/harness\" && \"$PREFIX/bin/harness\" --version\n```\nExpected: exit 0; `harness 0.1.0`\n"
 
 
 def parse(text):
@@ -75,8 +84,11 @@ def static_checks(text, readme):
     res.append(("static-every-sh-block-has-marker-and-expected", nfences == len(steps), "sh blocks=%d marked+expected=%d" % (nfences, len(steps))))
     res.append(("static-step-ids-in-order", ids == IDS, "got %s" % ids))
     blocks = dict((s[0], s[1]) for s in steps)
-    res.append(("static-vars-has-literal-triple", ("TRIPLE=" + DEFAULT_TRIPLE + "\n") in blocks.get("vars", "")))
-    others = [i for i, b in blocks.items() if i != "vars" and DEFAULT_TRIPLE in b]
+    exps = dict((s[0], s[2]) for s in steps)
+    vb = blocks.get("vars", "")
+    res.append(("static-vars-picks-triple-by-uname", 'case "$(uname -s):$(uname -m)" in' in vb and all(t in vb for t in TRIPLES.values()),
+                "vars block lacks the uname choice of %s" % sorted(TRIPLES.values())))
+    others = [i for i, b in blocks.items() if i != "vars" and any(t in b for t in TRIPLES.values())]
     res.append(("static-triple-only-in-vars", not others, "also in %s" % others))
     res.append(("static-plugin-exports-five", all(("export " + v + "=") in blocks.get("plugin", "") for v in
                ("HARNESS_BIN", "HARNESS_TICKET_FILE", "HARNESS_REPO_MAP", "HARNESS_RESULT_DIR", "HARNESS_CAPS_DIR"))))
@@ -87,7 +99,24 @@ def static_checks(text, readme):
             if re.search(r"(^|[;&|(]\s*)(curl|wget)\b", line) and not (('"$BASE/' in line or '"$SRC_URL"' in line) and "http" not in line):
                 badnet.append(i)
     res.append(("static-downloads-only-via-BASE-and-SRC_URL", not badnet, "in %s" % badnet))
-    res.append(("static-repo-line", re.search(r"^REPO='?(<owner>|[A-Za-z0-9_.-]+)/bridlework-harness'?$", blocks.get("vars", ""), re.M) is not None))
+    res.append(("static-repo-line", re.search(r"^REPO=ziyilam3999/bridlework-harness$", vb, re.M) is not None and "<owner>" not in text, "REPO line or owner placeholder"))
+    head = text.split("\n## ", 1)[0]
+    want = ("Linux x86_64", "Apple silicon Mac (arm64)", "in order", "one terminal window", "404", "Build from source")
+    res.append(("static-first-lines-both-systems-and-404", all(w in head for w in want), "the first lines lack %s" % [w for w in want if w not in head]))
+    res.append(("static-no-publish-claim", not re.search(r"\bpublish(es|ed)?\b", text), "a sentence says what is published"))
+    fences = FENCE_ALL_RE.findall(text)
+    badc = [b[:60] for b in fences if re.search(r"(^|[\s;&|(])#|<[a-z][a-z-]*>", b, re.M)]
+    res.append(("static-no-comment-or-placeholder-in-code-blocks", not badc, "in %r" % badc[:3]))
+    up = text.split("\n## Upgrade\n", 1)[1].split("<!-- step:", 1)[0] if "\n## Upgrade\n" in text else ""
+    res.append(("static-upgrade-says-when-and-which-blocks", all(w in up for w in ("only when", "newer version", "new terminal window", "vars", "plugin")), "before Upgrade: %r" % up[:200]))
+    before = text.split("<!-- step: prereqs -->", 1)[0].rstrip().split("\n\n")[-1]
+    res.append(("static-browser-line-before-prereqs", "curl" in before and "web browser" in before, "before prereqs: %r" % before[:200]))
+    res.append(("static-guide-has-unix-line-ends", "\r" not in text, "the guide holds a carriage return"))
+    sb, se = blocks.get("source-build", ""), exps.get("source-build", "")
+    res.append(("static-source-build-shape", sb.startswith(SRC_GIT_LINE) and "PREFIX=$HOME/bridlework\n" in sb and "git clone" in sb and "cargo build --release --locked" in sb
+                and '"$PREFIX/plugins/claude"' in sb and sb.rstrip().endswith('"$PREFIX/bin/harness" --version'), "source-build block: %r" % sb[:300]))
+    res.append(("static-source-build-expected-names-no-version", "last output line starts with `harness `" in se and not re.search(r"\d+\.\d+\.\d+", se), "source-build Expected: %r" % se))
+    res.append(("static-rustup-block-is-one-line", [b for b in fences if "sh.rustup.rs" in b] == [RUSTUP], "the rustup block is not the one-line command"))
     if readme is not None:
         res.append(("static-readme-links-guide", "docs/install.md" in readme))
         res.append(("static-readme-no-stale-placeholder",
@@ -209,7 +238,7 @@ COUNTER = [0]
 def override(step, block, dist, srcarc, triple, mutate):
     lines = []
     for line in block.split("\n"):
-        for var, val in (("BASE", "file://" + dist), ("SRC_URL", "file://" + srcarc), ("TRIPLE", triple)):
+        for var, val in (("BASE", "file://" + dist), ("SRC_URL", "file://" + srcarc), ("SRC_GIT", os.path.join(S, "repo"))):
             if line.startswith(var + "="):
                 line = var + "=" + val
         lines.append(line)
@@ -217,14 +246,15 @@ def override(step, block, dist, srcarc, triple, mutate):
     return mutate(step, b) if mutate else b
 
 
-def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None):
-    """Run the guide's blocks (in order, optionally only the ids in `only`) in ONE sh. Returns [(id, passed, why)]."""
+def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False):
+    """Run the guide's blocks (in order, optionally only the ids in `only`) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes."""
     COUNTER[0] += 1
-    d = os.path.join(S, "run%d" % COUNTER[0])
+    d = os.path.join(S, "run%d" % (COUNTER[0] - 1 if resume else COUNTER[0]))
     home = os.path.join(d, "h")
-    os.makedirs(home)
-    os.makedirs(os.path.join(d, "cargo-home"))
-    os.makedirs(os.path.join(d, "rustup-home"))
+    if not resume:
+        os.makedirs(home)
+        os.makedirs(os.path.join(d, "cargo-home"))
+        os.makedirs(os.path.join(d, "rustup-home"))
     d0, s0, d1, s1 = dists or (D0, SRC0, D1, SRC1)
     steps, _ = parse(guide)
     drv = []
@@ -245,25 +275,30 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None):
     env = {"HOME": home, "PATH": tool_path(), "CARGO_HOME": os.path.join(d, "cargo-home"), "RUSTUP_HOME": os.path.join(d, "rustup-home")}
     if shutil.which("rustup") and os.environ.get("RUSTUP_HOME"):
         env["RUSTUP_HOME"] = os.environ["RUSTUP_HOME"]
+    if rust:
+        real = os.path.expanduser("~")
+        env["CARGO_HOME"] = os.environ.get("CARGO_HOME") or os.path.join(real, ".cargo")
+        env["RUSTUP_HOME"] = os.environ.get("RUSTUP_HOME") or os.path.join(real, ".rustup")
     if extra_env:
         env.update(extra_env)
     args = ["env", "-i"] + ["%s=%s" % kv for kv in env.items()] + ["sh", os.path.join(d, "driver.sh")]
     run(args, cwd=d)
     res = []
     for n, i, exp in sel:
+        LAST.pop(i, None)
         try:
             rc = int(open(os.path.join(d, "rc%d" % n)).read().strip())
             text = open(os.path.join(d, "out%d" % n), encoding="utf-8", errors="replace").read()
         except OSError:
             res.append((i, False, "step did not finish (the shell ended early)"))
             continue
+        LAST[i] = (rc, text)
         okk, why = expect(exp, rc, text)
         res.append((i, okk, why + "\n" + text[-600:] if not okk else ""))
     return res
 
 
 def expect(exp, rc, text):
-    exp = exp.replace(DEFAULT_TRIPLE, TRIPLE)
     m = re.search(r"\bexit (\d+)", exp)
     want = int(m.group(1)) if m else 0
     if rc != want:
@@ -272,6 +307,12 @@ def expect(exp, rc, text):
     m = re.search(r"first output line is `([^`]+)`", exp)
     if m and (not lines or lines[0] != m.group(1)):
         return False, "first line is not %r" % m.group(1)
+    for t in TRIPLES.values():
+        if t != TRIPLE:
+            exp = re.sub(r"`[^`\n]*%s[^`\n]*`" % re.escape(t), "", exp)
+    m = re.search(r"last output line (is|starts with) `([^`]+)`", exp)
+    if m and (not lines or (lines[-1] != m.group(2) if m.group(1) == "is" else not lines[-1].startswith(m.group(2)))):
+        return False, "last line is %r, not %r" % (lines[-1:], m.group(2))
     for tok, n in re.findall(r"`([^`]+)`(?: ×(\d+))?", exp):
         if n:
             if sum(1 for l in lines if tok in l) != int(n):
@@ -286,13 +327,38 @@ def expect(exp, rc, text):
 
 # ------------------------------------------------------------------ run
 def arm_run():
-    res = run_guide(rd("docs/install.md"))
+    guide = rd("docs/install.md")
+    res = run_guide(guide, only=MAIN)
     for i, passed, why in res:
         check(i, passed, why)
-    check("run-all-steps-ran", [r[0] for r in res] == IDS, "ran %s" % [r[0] for r in res])
+    check("run-all-steps-ran", [r[0] for r in res] == MAIN, "ran %s" % [r[0] for r in res])
+    res = run_guide(guide, only=("source-build",) + tuple(AFTER), rust=True)
+    for i, passed, why in res:
+        check(i, passed, why)
+    check("run-source-build-then-overlay-to-status", [r[0] for r in res] == ["source-build"] + AFTER, "ran %s" % [r[0] for r in res])
 
 
 # ------------------------------------------------------------------ planted
+def lt(i):
+    return LAST.get(i, (-9, ""))
+
+
+def first(*dirs):
+    return ":".join(tuple(dirs) + (tool_path(),))
+
+
+def stub(sdir, name, body):
+    os.makedirs(sdir, exist_ok=True)
+    with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(os.path.join(sdir, name), 0o755)
+    return sdir
+
+
+def red(r, i, word):
+    return bool(r) and r[0][0] == i and r[0][1] is False and word in r[0][2]
+
+
 def arm_planted():
     guide = rd("docs/install.md")
     # (a) one flipped byte in the plugin tarball: verify must go red
@@ -316,7 +382,59 @@ def arm_planted():
     # (d) an upgrade version with no dist: download must go red (curl -f)
     res = dict((i, c) for i, c, _ in run_guide(guide, only=("vars", "download", "upgrade-download"),
                                                mutate=lambda s, b: b.replace("VERSION=" + NEW, "VERSION=9.9.9", 1) if s == "upgrade-download" else b))
-    check("planted-d-missing-dist-fails-download", res.get("download") and res.get("upgrade-download") is False, "results %s" % res)
+    check("planted-d-missing-dist-fails-download", res.get("download") and res.get("upgrade-download") is False and lt("upgrade-download")[0] != 0,
+          "results %s" % res)
+    # (e) each of the four download files missing: download must go red
+    names = ("bridlework-harness-claude-plugin-%s.tar.gz" % OLD, "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE), "SHA256SUMS")
+    for n, fn in enumerate(names + ("src.tar.gz",)):
+        d = os.path.join(S, "nofile%d" % n)
+        shutil.copytree(D0, d)
+        n < 3 and os.remove(os.path.join(d, fn))
+        res = dict((i, c) for i, c, _ in run_guide(guide, only=("prereqs", "vars", "download"), dists=(d, os.path.join(d, fn) if n == 3 else SRC0, D1, SRC1)))
+        check("planted-e%d-download-without-%s-is-red" % (n, fn), res.get("download") is False and lt("download")[0] != 0, "results %s" % res)
+    # (f) a git or python3 that exits 1, and each tool absent from PATH: prereqs must go red and name the fix
+    for n, t in enumerate(("git", "python3")):
+        r = run_guide(guide, only=("prereqs",), extra_env={"PATH": first(stub(os.path.join(S, "bad%d" % n), t, "exit 1"))})
+        check("planted-f%d-%s-exiting-1-fails-prereqs" % (n, t), red(r, "prereqs", "xcode-select --install"), "results %s" % r)
+    sums = "shasum" if sys.platform == "darwin" else "sha256sum"
+    for n, t in enumerate(("curl", "tar", "bash", sums)):
+        sd = os.path.join(S, "nop%d" % n)
+        os.makedirs(sd)
+        for u in ("sh", "uname", "curl", "tar", "git", "python3", "bash", "shasum", "sha256sum"):
+            if u != t and shutil.which(u):
+                os.symlink(shutil.which(u), os.path.join(sd, u))
+        r = run_guide(guide, only=("prereqs",), extra_env={"PATH": sd})
+        check("planted-f%d-%s-absent-fails-prereqs" % (n + 2, t), red(r, "prereqs", "xcode-select --install"), "results %s" % r)
+    # (g) a stubbed uname: vars picks its engine, or refuses and download runs no curl
+    log = os.path.join(S, "curl-calls")
+    for sysname, machine in (("Linux", "x86_64"), ("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "aarch64")):
+        ud = stub(os.path.join(S, "un-" + sysname), "uname", '[ "$1" = -s ] && echo %s || echo %s' % (sysname, machine))
+        cd = stub(os.path.join(S, "cu"), "curl", 'echo call >> "$SMOKE_CURL_LOG"\nexec "$SMOKE_CURL" "$@"')
+        open(log, "w").close()
+        r = run_guide(guide, only=("vars", "download"), extra_env={"PATH": first(ud, cd), "SMOKE_CURL_LOG": log, "SMOKE_CURL": shutil.which("curl")})
+        tri = TRIPLES.get(sysname + ":" + machine)
+        tag = "planted-g-uname-%s-%s-" % (sysname, machine)
+        if tri:
+            check(tag + "picks-its-engine", lt("vars")[0] == 0 and lt("vars")[1].strip().split("\n")[-1] == OLD + " " + tri and r[1][1] == (tri == TRIPLE),
+                  "vars %r, download %r" % (lt("vars")[1][-200:], r[1][2][-300:]))
+        else:
+            check(tag + "vars-refuses-and-download-fetches-nothing", r[0][1] is False and lt("vars")[0] != 0 and ("%s %s" % (sysname, machine)) in lt("vars")[1]
+                  and r[1][1] is False and lt("download")[0] != 0 and not os.path.getsize(log), "vars %r, download %r" % (lt("vars")[1][-200:], r[1][2][-300:]))
+    # (h) the other system's checksum tool exits 1: verify must still pass
+    r = run_guide(guide, only=("prereqs", "vars", "download", "verify"),
+                  extra_env={"PATH": first(stub(os.path.join(S, "oth"), "sha256sum" if sums == "shasum" else "shasum", "exit 1"))})
+    check("planted-h-verify-uses-this-systems-tool", len(r) == 4 and all(c for _, c, _ in r), "results %s" % r)
+    # (i) a failed upgrade: the old engine stays
+    run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "plugin"))
+    res = dict((i, c) for i, c, _ in run_guide(guide, only=("vars", "plugin", "upgrade-download", "upgrade-verify", "upgrade-switch"), resume=True,
+                                            mutate=lambda s, b: b.replace("VERSION=" + NEW, "VERSION=9.9.9", 1) if s == "upgrade-download" else b))
+    r = run_guide(guide + OLD_ENGINE, only=("old-engine",), resume=True)
+    check("planted-i-failed-upgrade-keeps-old-install", all(res.get(i) is False for i in ("upgrade-download", "upgrade-verify", "upgrade-switch")) and r[0][1] is True,
+          "results %s, %s" % (res, r))
+    # (j) Windows line ends: static must go red
+    crlf = guide.replace("\n", "\r\n")
+    sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
+    check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
 
 
 def main():

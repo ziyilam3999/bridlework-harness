@@ -1,9 +1,11 @@
 # Install and upgrade
 
-This guide installs a released bridlework-harness on **Linux x86_64** from the release assets, then runs the example ticket
-to prove the install works. Every step is one shell block. The line under each block starts with `Expected:` and says what
-you should see. `ci/install-guide-smoke.sh` runs these same blocks against a locally built fake release, so the guide cannot
-drift from the code.
+This guide installs bridlework-harness on **Linux x86_64** and on an **Apple silicon Mac (arm64)**, then runs the example
+ticket to prove the install works. Run the blocks in order, in one terminal window, and stop at the first block that shows
+something else than its `Expected:` line. In the download block, error 404 means the release has no file for this machine,
+or does not exist: then go to "Build from source" at the end. Every step is one shell block. The line under each block
+starts with `Expected:` and says what you should see. `ci/install-guide-smoke.sh` runs these same blocks against a locally
+built fake release, so the guide cannot drift from the code.
 
 Conventions in the `Expected:` lines: `exit N` is the exit code of the block (0 when absent), a `code` token must appear in
 the output, a digits-only token must be a whole output line, and `×N` after a token means exactly N lines contain it.
@@ -13,39 +15,49 @@ example project are not in those assets; the guide takes them from the tag's sou
 
 ## Install
 
-Check that the tools the guide uses are present.
+Use these curl steps and not a web browser: macOS can block an engine that a browser downloaded, because it has no Apple
+signature. Check that the tools the guide uses are present.
 
 <!-- step: prereqs -->
 ```sh
-for t in curl sha256sum tar git bash python3; do command -v "$t"; done
+case "$(uname -s)" in Darwin) SUM=shasum ;; *) SUM=sha256sum ;; esac
+MISSING=""
+for t in curl tar git python3 bash "$SUM"; do command -v "$t" >/dev/null || MISSING="$MISSING $t"; done
+for t in git python3; do "$t" --version >/dev/null 2>&1 || MISSING="$MISSING $t"; done
+[ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\n' "$MISSING"; exit 1 )
+git --version && python3 --version
 ```
-Expected: exit 0; six lines, one per tool, each containing `curl`, `sha256sum`, `tar`, `git`, `bash`, `python3` (one line each).
+Expected: exit 0; `git version` and `Python 3`
 
-Set the variables. Change `VERSION` to the release you want and `REPO` to the GitHub owner and name of the repository.
-`TRIPLE` is the only engine build the project publishes.
+Set the variables. Change `VERSION` to the release you want. The block picks `TRIPLE`, the engine build for this machine,
+and defines `sha256`, which runs `shasum -a 256` on a Mac and `sha256sum` on Linux.
 
 <!-- step: vars -->
 ```sh
 VERSION=0.1.0
-REPO='<owner>/bridlework-harness'
-TRIPLE=x86_64-unknown-linux-gnu
+REPO=ziyilam3999/bridlework-harness
+case "$(uname -s):$(uname -m)" in Linux:x86_64) TRIPLE=x86_64-unknown-linux-gnu ;; Darwin:arm64) TRIPLE=aarch64-apple-darwin ;; *) TRIPLE="" ;; esac
+[ -n "$TRIPLE" ] || ( echo "The download steps know only Linux x86_64 and Mac arm64, not $(uname -s) $(uname -m)." >&2; exit 1 )
 BASE=https://github.com/$REPO/releases/download/v$VERSION
 SRC_URL=https://github.com/$REPO/archive/refs/tags/v$VERSION.tar.gz
 PREFIX=$HOME/bridlework
-echo "$VERSION $TRIPLE"
+sha256() { case "$(uname -s)" in Darwin) shasum -a 256 "$@" ;; *) sha256sum "$@" ;; esac; }
+[ -n "$TRIPLE" ] && echo "$VERSION $TRIPLE"
 ```
-Expected: `0.1.0 x86_64-unknown-linux-gnu`
+Expected: exit 0; the last output line is `0.1.0 x86_64-unknown-linux-gnu` on Linux and `0.1.0 aarch64-apple-darwin` on a Mac
 
-Download the three release assets, plus the tag's source archive, into a new empty folder.
+Download the three release assets, plus the tag's source archive, into a new empty folder. The block stops at the first file
+it cannot fetch whole.
 
 <!-- step: download -->
 ```sh
 DL="$HOME/downloads/$VERSION"
+[ -n "$TRIPLE" ] || ( echo "The vars block set no engine build for this machine: use Build from source." >&2; exit 1 )
 mkdir -p "$DL" && cd "$DL" &&
 curl -fLO "$BASE/bridlework-harness-claude-plugin-$VERSION.tar.gz" &&
 curl -fLO "$BASE/bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" &&
 curl -fLO "$BASE/SHA256SUMS" &&
-curl -fL "$SRC_URL" -o src.tar.gz
+curl -fL "$SRC_URL" -o src.tar.gz &&
 ls | wc -l | tr -d ' '
 ```
 Expected: `4`
@@ -56,7 +68,7 @@ so use `--ignore-missing`. If any line says `FAILED` the command exits non-zero:
 
 <!-- step: verify -->
 ```sh
-cd "$DL" && sha256sum -c --ignore-missing SHA256SUMS
+cd "$DL" && sha256 -c --ignore-missing SHA256SUMS
 ```
 Expected: exit 0; `: OK` ×2
 
@@ -98,13 +110,12 @@ export HARNESS_TICKET_FILE="$W/tickets/ex-1.json"
 export HARNESS_REPO_MAP="example=$W/project"
 export HARNESS_RESULT_DIR="$W/res"
 export HARNESS_CAPS_DIR="$W/caps"
-# claude --plugin-dir "$PREFIX/plugins/claude"
 test -f "$PREFIX/plugins/claude/hooks/hooks.json" && env | grep -c '^HARNESS_'
 ```
 Expected: exit 0; `5`
 
-To load the plugin in Claude Code, start it with `claude --plugin-dir "$PREFIX/plugins/claude"` (the commented line above;
-there is no marketplace manifest yet). That line is **not run by the guide test**, because Claude Code is interactive. The
+To load the plugin in Claude Code, start it with `claude --plugin-dir "$PREFIX/plugins/claude"` (there is no marketplace
+manifest yet). That line is **not run by the guide test**, because Claude Code is interactive. The
 next steps run the hook the way `hooks.json` registers it, so you see what Claude Code would see.
 
 ## Load the guard hooks for one session
@@ -112,10 +123,10 @@ next steps run the hook the way `hooks.json` registers it, so you see what Claud
 Load the hooks for one session only. Start Claude Code from the shell where the `HARNESS_` variables are set:
 
 ```
-claude --plugin-dir <clone>/plugins/claude
+claude --plugin-dir "$PREFIX/plugins/claude"
 ```
 
-`<clone>` is your clone of the repository. With a release install, use `"$PREFIX/plugins/claude"` instead.
+`PREFIX` is `$HOME/bridlework` for a release install and for a source install alike.
 
 Do **not** register these hooks in the global settings (`~/.claude/settings.json`). The hooks refuse a tool call with exit 2
 when the `HARNESS_` ticket variables are not set or are not valid. With a global registration, every Claude Code session on
@@ -236,6 +247,9 @@ Expected: exit 0; `last_gate=pass` and `gate_current=yes`
 
 ## Upgrade
 
+Use this section only when a newer version than the installed one exists. A new terminal window needs the vars and the
+plugin blocks first.
+
 Install the new version next to the old one, then switch. Your work folder is untouched. Set `VERSION` to the newer tag.
 
 <!-- step: upgrade-download -->
@@ -248,7 +262,7 @@ mkdir -p "$DL" && cd "$DL" &&
 curl -fLO "$BASE/bridlework-harness-claude-plugin-$VERSION.tar.gz" &&
 curl -fLO "$BASE/bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" &&
 curl -fLO "$BASE/SHA256SUMS" &&
-curl -fL "$SRC_URL" -o src.tar.gz
+curl -fL "$SRC_URL" -o src.tar.gz &&
 ls | wc -l | tr -d ' '
 ```
 Expected: `4`
@@ -271,12 +285,13 @@ tar -xzf src.tar.gz --strip-components=1 -C "$NEW/src" &&
 ```
 Expected: exit 0; `harness 0.1.1`
 
-Switch. `HARNESS_BIN` still points at `$PREFIX/bin/harness`, which is now the new engine. To roll back, run the two `mv`
+Switch. `HARNESS_BIN` still points at `$PREFIX/bin/harness`, which is now the new engine. The block moves nothing when
+`$PREFIX.new/bin/harness` is missing, so a failed upgrade leaves the old install in place. To roll back, run the two `mv`
 commands in reverse (`mv "$PREFIX" "$PREFIX.new" && mv "$PREFIX.old" "$PREFIX"`).
 
 <!-- step: upgrade-switch -->
 ```sh
-mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
+test -x "$PREFIX.new/bin/harness" && mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
 "$HARNESS_BIN" --version
 ```
 Expected: exit 0; `harness 0.1.1`
@@ -289,29 +304,33 @@ Check the existing work folder with the new engine.
 ```
 Expected: exit 0; `last_gate=pass`
 
-## Build from source on macOS
+## Build from source
 
-The project publishes only one prebuilt engine build (see `TRIPLE` above), so on macOS you build the engine yourself. You
-need `git` and a Rust toolchain (`cargo`). Install Rust with `rustup`: the repo pins its Rust version in
-`core/rust/rust-toolchain.toml`, and `rustup` fetches that version on the first build. A `cargo` from another installer
-ignores the pin.
+Use this when the vars block names your machine, or when the download block ends with error 404. You need `git`, `python3`,
+a C compiler and Rust from `rustup`; on a Mac, `xcode-select --install` gives the C compiler. The repo pins its Rust version
+in `core/rust/rust-toolchain.toml`, and `rustup` fetches that version on the first build. Install Rust with this one line,
+so that the installer's question cannot swallow a second one:
 
 ```
-git clone https://github.com/<owner>/bridlework-harness.git
-cd bridlework-harness/core/rust
-cargo build --release --locked
-./target/release/harness
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && . "$HOME/.cargo/env"
 ```
 
-The build writes the binary to `core/rust/target/release/harness`. `--locked` uses the committed `Cargo.lock`. Running the
-binary with no arguments is the check. It prints a line that starts with `usage: harness --version` to stderr and exits 2.
+The block clones the default branch into `$PREFIX/src`, builds the engine, and puts the engine and the plugin where the
+download steps put them. `--locked` uses the committed `Cargo.lock`.
 
-This was checked once by hand on an Apple silicon Mac. It is **not covered by the guide test**. The download, checksum and
-install steps of this guide do not apply to a source build, because there is no release tarball. Point `HARNESS_BIN` at the
-binary you built. Where a later step names `$PREFIX/plugins/claude`, use `plugins/claude` in your clone, and where it names
-a path under `$PREFIX/src`, use the same path under the clone's top folder.
+<!-- step: source-build -->
+```sh
+SRC_GIT=https://github.com/ziyilam3999/bridlework-harness.git
+PREFIX=$HOME/bridlework
+git clone "$SRC_GIT" "$PREFIX/src" &&
+cd "$PREFIX/src/core/rust" &&
+cargo build --release --locked &&
+mkdir -p "$PREFIX/bin" "$PREFIX/plugins" &&
+cp target/release/harness "$PREFIX/bin/harness" &&
+cp -R "$PREFIX/src/plugins/claude" "$PREFIX/plugins/claude" &&
+"$PREFIX/bin/harness" --version
+```
+Expected: exit 0; the last output line starts with `harness `
 
-## Other platforms
-
-Only `x86_64-unknown-linux-gnu` is published. On any other system, build from source (`cargo build --release --locked` in
-`core/rust`, as in `docs/release.md`) and point `HARNESS_BIN` at the result. That path is **not covered by the guide test**.
+The last line names no version number, because the default branch moves on. Then go back to the overlay block and run the
+blocks from there to status; the download, verify and install blocks do not apply to a source build.
