@@ -962,6 +962,13 @@ def arm_failclosed():
     for label, p in (("empty-argument", ""), ("missing-path", os.path.join(TMP, "no-such-engine")), ("folder", tempfile.mkdtemp(dir=TMP)), ("broken-link", broken)):
         refused(label, "extra engine is not a file", [p])
     refused("unreadable", "extra engine is unreadable", [write_file(standin(far[0]), 0o000)])
+    built = os.path.join(repo, "core", "rust", "target", "release", "harness")
+    os.chmod(built, 0o111)  # it still counts as executable, but cannot be read
+    try:
+        rc, o, e, d = build_with(repo, [])
+    finally:
+        os.chmod(built, 0o755)
+    check("failclosed-engine-unreadable", rc == 1 and e == "release-build: engine is unreadable\n" and o == "" and not os.path.exists(d))
     refused("one-byte-over-64-mib", "extra engine is over the size bound", [write_file(standin(far[0], MAX_ENGINE + 1))])
     for label, args in (("0-argument", []), ("1-argument", ["refs/tags/" + TAG]), ("an-empty-ref", ["", "dist"]), ("an-empty-dist-folder", ["refs/tags/" + TAG, ""])):
         had = set(os.listdir(TMP))
