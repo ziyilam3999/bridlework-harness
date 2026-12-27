@@ -30,6 +30,7 @@ DEBUG_PROGRAM_CLASSES = {"session-link", "synthetic-test"}
 TOKEN = "zzfixturetoken"
 LIST = TOKEN + "\n# sentinel-release-smoke-q9\n"
 TAG = "v0.1.0"
+PUSH_ONLY = "github.event_name == 'push'"      # the one job condition the driver models
 LINUX = "x86_64-unknown-linux-gnu"
 MAC = "aarch64-apple-darwin"
 REPO = "example-owner/example-repo"
@@ -246,6 +247,7 @@ def make_template():
         os.makedirs(os.path.dirname(d), exist_ok=True)
         shutil.copy2(s, d)
     for a in (["init", "-q"], ["config", "user.email", "ci"], ["config", "user.name", "smoke"],
+              ["config", "maintenance.auto", "false"],   # git would repack in the background while scratch() copies the folder
               ["config", "core.hooksPath", os.devnull], ["add", "-A"], ["commit", "-q", "-m", "scratch"]):
         git(dst, *a)
     return dst
@@ -340,7 +342,7 @@ def run_text(s, cwd, env, secret):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
-def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_engine=False, mac=None, handed=None, cut=False):
+def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_engine=False, mac=None, handed=None, cut=False, event="push"):
     """Run the workflow's jobs in the order its own `needs:` allows. A job runs only if every job it needs exited 0.
     Returns {"rc": {job: rc}, "ran": [jobs], "out": {job: (stdout, stderr)}, "marker": path, "dist": path}.
     `hook(job, step name, ctx)` may change things just before a step runs. `mac` is what the Mac build makes (b"" = nothing),
@@ -360,7 +362,7 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
     ctx["marker"] = os.path.join(ctx["tmp"], "gh-marker")
     env = base_env({"PATH": stub_bin() + os.pathsep + os.environ.get("PATH", ""), "GH_MARKER": ctx["marker"],
                     "GITHUB_REF": ref, "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_REPOSITORY": REPO,
-                    "RUNNER_TEMP": ctx["tmp"]})
+                    "RUNNER_TEMP": ctx["tmp"], "GITHUB_EVENT_NAME": event})
     pending = list(jobs)
     guard = 0
     while pending:
@@ -375,6 +377,11 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
             progressed = True
             if any(ctx["rc"].get(x) != 0 for x in need[jid]):
                 continue                                   # a needed job failed: this job never starts
+            cond = jobs[jid]["props"].get("if")
+            if cond not in (None, PUSH_ONLY):
+                raise Setup("unmodelled job condition")
+            if cond and event != "push":
+                continue                                   # skipped, as GitHub does
             ctx["ran"].append(jid)
             jrc = 0
             outs, errs = "", ""
@@ -413,6 +420,7 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
                     if jid == "mac":
                         e = os.path.join(pub, "core", "rust", "target", "release")
                         os.makedirs(e)
+                        shutil.copytree(os.path.join(repo, "plugins"), os.path.join(pub, "plugins"), symlinks=True)   # the checkout
                         data = script_engine() if mac is None else mac
                         if data:
                             open(os.path.join(e, "harness"), "wb").write(data)
@@ -463,7 +471,8 @@ def step_in(repo, name, ref="refs/tags/" + TAG, secret=LIST, unset=False, dist=N
     hand_over(tmp, standin(other_target()))
     dist = dist or os.path.join(tmp, "dist")
     env = base_env({"PATH": stub_bin() + os.pathsep + os.environ.get("PATH", ""), "GH_MARKER": os.path.join(tmp, "gh-marker"),
-                    "GITHUB_REF": ref, "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_REPOSITORY": REPO, "RUNNER_TEMP": tmp})
+                    "GITHUB_REF": ref, "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_REPOSITORY": REPO, "RUNNER_TEMP": tmp,
+                    "GITHUB_EVENT_NAME": "push"})
     if unset:
         rc, o, e = run_text_unset(s, repo, env)
     else:
@@ -547,8 +556,8 @@ def arm_static():
         return
     text = wf["text"]
     on = wf["top"].get("_on", "")
-    check("static-triggers-push-tags-only-semver",
-          re.fullmatch(r"\s*push:\s*\n\s*tags:\s*\['v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'\]\s*\n", on) is not None)
+    check("static-triggers-push-tags-only-semver-and-a-bare-dispatch",
+          re.fullmatch(r"\s*push:\s*\n\s*tags:\s*\['v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'\]\s*\n  workflow_dispatch:\n", on) is not None)
     check("static-top-permissions-contents-read-only", wf["top"].get("_perm") == {"contents": "read"})
     jobs = wf["jobs"]
     check("static-job-ids-mac-scan-and-publish", sorted(jobs) == ["mac", "publish", "scan"])
@@ -563,11 +572,17 @@ def arm_static():
     used = [l.strip() for s in scan["steps"] for l in s["text"].split("\n") if "mac-engine" in l]
     check("static-scan-only-sums-and-packs-the-mac-engine", used == [
         "name: mac-engine", "path: ${{ runner.temp }}/mac-engine", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
-        'sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"'])
+        'sh ci/release-build.sh "$ref" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"'])
     # a run line can reach the file without its folder name (a glob), so the commands read from the job's steps are compared with a list
     check("static-scan-runs-these-lines-only", [l for s in scan["steps"] for l in (s["run"] or "").splitlines()] == [
         "cargo build --release --locked", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
-        'sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"',
+        "ref=$GITHUB_REF",
+        'if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then',
+        "  tag=v$(python3 -I -c 'import json; print(json.load(open(\"plugins/claude/.claude-plugin/plugin.json\"))[\"version\"])')",
+        '  git tag -f "$tag"',
+        "  ref=refs/tags/$tag",
+        "fi",
+        'sh ci/release-build.sh "$ref" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"',
         'sh ci/privacy-release-artifacts.sh "$RUNNER_TEMP/dist"'])
     check("static-scan-needs-mac", scan["props"].get("needs") == "mac")
     check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Download", "Build release", "Scan", "Upload"])
@@ -576,6 +591,8 @@ def arm_static():
     check("static-scan-environment-privacy-gate", scan["props"].get("environment") == "privacy-gate")
     check("static-scan-no-job-permissions", not scan["perm"] and "permissions" not in scan["props"])
     check("static-publish-needs-scan", pub["props"].get("needs") == "scan")
+    check("static-publish-on-a-push-only-and-no-other-job-condition",
+          [(jid, j["props"]["if"]) for jid, j in jobs.items() if "if" in j["props"]] == [("publish", PUSH_ONLY)])
     check("static-publish-one-grant-contents-write", pub["perm"] == {"contents": "write"})
     ptext = "\n".join(s["text"] for s in pub["steps"])
     check("static-publish-no-checkout-no-secret", "actions/checkout" not in ptext and "secrets." not in ptext)
@@ -665,7 +682,7 @@ def arm_lint_release_jobs(text):
     refused("job-id-twice", None, "  scan:\n", "release-job-id-twice")
     # a job key whose value goes on on the next line, for every job key in the file that has a value, also after a blank line
     keys = sorted(set(re.findall(r"^    [a-z-]+: .*\n", text[text.index("\njobs:\n"):], re.M)))
-    check("lint-job-keys-with-a-value-found", {k.split(":")[0].strip() for k in keys} >= {"runs-on", "timeout-minutes", "needs", "environment"})
+    check("lint-job-keys-with-a-value-found", {k.split(":")[0].strip() for k in keys} >= {"runs-on", "timeout-minutes", "needs", "environment", "if"})
     for k in keys:
         first = text[:text.index("\n" + k) + 1]
         for label, gap in (("", ""), ("-after-a-blank-line", "\n")):
@@ -675,6 +692,30 @@ def arm_lint_release_jobs(text):
     # the exceptions hold at their own place only: job key of publish, job scan, file release.yml
     refused("environment-release-below-the-job-keys", "          GH_TOKEN: ${{ github.token }}\n", "          environment: release\n", "release-publish-shape")
     refused("needs-mac-in-another-job", None, extra + "    needs: mac\n", "secret-workflow-job-key")
+    refused("publish-second-needs", "    environment: release\n", "    needs: mac\n", "release-publish-shape")
+    cond = "    if: %s\n" % PUSH_ONLY
+    refused("condition-in-mac", mac, cond, "job-level-if")
+    refused("condition-in-scan", "    needs: mac\n", cond, "job-level-if")
+    refused("condition-in-another-file", "  publish:\n    needs: scan\n" + cond, "", "job-level-if", fname="other.yml")
+    # job publish starts with these lines and no others: any other start is refused on the job's own line
+    head = "  publish:\n    needs: scan\n"
+    at = text[:text.index(head)].count("\n") + 1
+    for label, start in (("missing", head), ("after-another-key", head + "    timeout-minutes: 10\n" + cond), ("before-needs", "  publish:\n" + cond + "    needs: scan\n"),
+                         ("after-a-comment", head + "    # note\n" + cond), ("after-a-blank-line", head + "\n" + cond),
+                         ("after-a-trailing-comment", "  publish:\n    needs: scan # note\n" + cond), ("with-a-trailing-comment", head + cond[:-1] + " # note\n")):
+        rc, out = lint_on(mutate(text, head + cond, start))
+        check("lint-refused:publish-condition-%s" % label, rc == 1 and "release.yml:%d:release-publish-shape" % at in out.split("\n"))
+    # YAML joins a quoted value over lines, so here needs and if are a part of the step's name and the job has no condition
+    rc, out = lint_on(mutate(text, head + cond, "  publish:\n") + '\n        name: "Publish\n    needs: scan\n' + cond + '    timeout-minutes: 10"\n')
+    check("lint-refused:publish-condition-inside-a-quoted-value", rc == 1 and "release.yml:%d:release-publish-shape" % at in out.split("\n"))
+    for label, value in (("always", "always()"), ("or-always", PUSH_ONLY + " || always()"), ("dispatch", "github.event_name == 'workflow_dispatch'"),
+                         ("not-schedule", "github.event_name != 'schedule'"), ("another-event", "github.event_name == 'pushx'"), ("false", "false"),
+                         ("quoted", '"%s"' % PUSH_ONLY), ("folded", ">-\n      " + PUSH_ONLY)):
+        rc, out = lint_on(mutate(text, head + cond, head + "    if: %s\n" % value))
+        check("lint-refused:publish-condition-%s" % label, rc == 1 and {"release.yml:%d:release-publish-shape" % at, "release.yml:%d:job-level-if" % (at + 2)} <= set(out.split("\n")))
+    for label, key, rule in (("plain", "if", "job-level-if"), ("quoted", '"if"', "job-level-if"), ("escaped", '"i\\x66"', "secret-workflow-job-key"), ("explicit", "? if\n    ", "secret-workflow-job-key")):
+        rc, out = lint_on(mutate(text, head + cond, head + cond + "    %s: always()\n" % key))
+        check("lint-refused:publish-second-condition-%s" % label, rc == 1 and "release.yml:%d:%s" % (at + 3, rule) in out.split("\n"))
     refused("needs-mac-in-another-file", "  scan:\n    needs: mac\n", "", "secret-workflow-job-key", fname="other.yml")
 
 
@@ -772,6 +813,7 @@ def arm_planted():
               all(re.fullmatch(r"release\.artifact:[a-z0-9-]+", l) for l in so.split("\n") if l))
     arm_planted_programs()
     arm_planted_mac()
+    arm_rehearsal()
     # NR1: the graph is read from the file. A needs value that names no job must stop the driver, not publish.
     repo = scratch()
     text = open(WF, encoding="utf-8").read()
@@ -797,6 +839,9 @@ def arm_planted_mac():
                       ("nothing-built", {"mac": b""})):
         ctx = run_graph(WF, scratch(), **kw)
         check("planted-mac-%s-stops-before-scan" % label, ctx["ran"] == ["mac"] and ctx["rc"]["mac"] != 0 and not os.path.exists(ctx["marker"]))
+    # on a tag push the tag is the measure, not plugin.json
+    ctx = run_graph(WF, scratch(tag="v9.9.9"), ref="refs/tags/v9.9.9")
+    check("planted-mac-tag-differs-stops-before-scan", ctx["rc"] == {"mac": 1} and not os.path.exists(ctx["marker"]))
     for label, kw in (("cut-short", {"cut": True}), ("is-the-host-engine", {"handed": open(ENGINE, "rb").read()})):
         ctx = run_graph(WF, scratch(), **kw)
         check("planted-handed-file-%s-is-refused" % label, ctx["ran"] == ["mac", "scan"] and ctx["rc"]["scan"] == 1
@@ -806,6 +851,31 @@ def arm_planted_mac():
     so, se, rc = ctx["out"].get("scan", {}).get("Scan", ("", "", None))
     check("planted-mac-engine-marker-fails-the-scan", rc == 1 and "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"])
           and TOKEN not in so + se and "engine-0.1.0-%s" % other in se)
+
+
+def arm_rehearsal():
+    """Runs started by hand. The scratch repo has no tag, or it has the release tag when the run is started from that tag."""
+    def rehearse(ref="refs/heads/master", wf=WF, **kw):
+        return run_graph(wf, scratch(tag=TAG if ref.startswith("refs/tags/") else None), ref=ref, event="workflow_dispatch", **kw)
+    for label, ref in (("from-master", "refs/heads/master"), ("from-a-release-tag", "refs/tags/" + TAG)):
+        ctx = rehearse(ref)
+        check("planted-rehearsal-%s-scans-and-publishes-nothing" % label, ctx["rc"] == {"mac": 0, "scan": 0} and ctx["ran"] == ["mac", "scan"]
+              and not os.path.exists(ctx["marker"]))
+    ctx = rehearse(mac=script_engine("0.1.1"))
+    check("planted-rehearsal-wrong-mac-version-fails", ctx["rc"] == {"mac": 1})
+    # the skip is read from the file: without the condition the same run reaches the publish step
+    p = os.path.join(tempfile.mkdtemp(dir=TMP), "release.yml")
+    open(p, "w", encoding="utf-8").write(mutate(open(WF, encoding="utf-8").read(), "    if: %s\n" % PUSH_ONLY, ""))
+    ctx = rehearse("refs/tags/" + TAG, wf=p)
+    check("planted-rehearsal-skip-is-read-from-the-file", ctx["ran"] == ["mac", "scan", "publish"] and os.path.exists(ctx["marker"]))
+    open(p, "w", encoding="utf-8").write(mutate(open(WF, encoding="utf-8").read(), "    if: %s\n" % PUSH_ONLY, "    if: always()\n"))
+    try:
+        stopped = not rehearse(wf=p)
+    except Setup:
+        stopped = True
+    check("planted-another-job-condition-is-a-setup-error", stopped)
+    ctx = rehearse(handed=standin(other_target()) + b"\x00 " + TOKEN.encode() + b" \x00")
+    check("planted-rehearsal-mac-marker-fails-the-scan", ctx["rc"] == {"mac": 0, "scan": 1})
 
 
 def md_members(repo):
@@ -1008,7 +1078,7 @@ def arm_failclosed():
     os.makedirs(os.path.join(tmp, "dist"))
     open(os.path.join(tmp, "dist", "keep"), "w").write("x")
     w = read_wf(WF)
-    rc, o, e = run_text(step(w, "scan", "Build release"), repo, base_env({"RUNNER_TEMP": tmp, "GITHUB_REF": "refs/tags/" + TAG}), LIST)
+    rc, o, e = run_text(step(w, "scan", "Build release"), repo, base_env({"RUNNER_TEMP": tmp, "GITHUB_REF": "refs/tags/" + TAG, "GITHUB_EVENT_NAME": "push"}), LIST)
     check("failclosed-dist-not-empty-at-build", rc == 1)
     # the debug engine still holds the fixtures: its scan must show the fixture classes (not just a home-path exit 1), and the
     # release engine in the same slot must show none of them
