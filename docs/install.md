@@ -3,9 +3,9 @@
 This guide installs bridlework-harness on **Linux x86_64** and on an **Apple silicon Mac (arm64)**, then runs the example
 ticket to prove the install works. Run the blocks in order, in one terminal window, and stop at the first block that shows
 something else than its `Expected:` line. In the download block, error 404 means the release has no file for this machine,
-or does not exist: then go to "Build from source" at the end. Every step is one shell block. The line under each block
-starts with `Expected:` and says what you should see. `ci/install-guide-smoke.sh` runs these same blocks against a locally
-built fake release, so the guide cannot drift from the code.
+or does not exist: then go to "Build from source" at the end. Every step is one shell block with a line under it that starts
+with `Expected:` and says what you should see. The two blocks without such a line are not steps: run them only when the text
+beside them applies. `ci/install-guide-smoke.sh` runs the step blocks against a locally built fake release and a scratch clone.
 
 Conventions in the `Expected:` lines: `exit N` is the exit code of the block (0 when absent), a `code` token must appear in
 the output, a digits-only token must be a whole output line, and `×N` after a token means exactly N lines contain it.
@@ -16,13 +16,13 @@ example project are not in those assets; the guide takes them from the tag's sou
 ## Install
 
 Use these curl steps and not a web browser: macOS can block an engine that a browser downloaded, because it has no Apple
-signature. Check that the tools the guide uses are present.
+signature. Check that the tools the guide uses are present, and that `git` and `python3` run.
 
 <!-- step: prereqs -->
 ```sh
 case "$(uname -s)" in Darwin) SUM=shasum ;; *) SUM=sha256sum ;; esac
 MISSING=""
-for t in curl tar git python3 bash "$SUM"; do command -v "$t" >/dev/null || MISSING="$MISSING $t"; done
+for t in curl tar bash "$SUM"; do command -v "$t" >/dev/null || MISSING="$MISSING $t"; done
 for t in git python3; do "$t" --version >/dev/null 2>&1 || MISSING="$MISSING $t"; done
 [ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\n' "$MISSING"; exit 1 ) &&
 git --version && python3 --version
@@ -30,7 +30,8 @@ git --version && python3 --version
 Expected: exit 0; `git version` and `Python 3`
 
 Set the variables. Change `VERSION` to the release you want. The block picks `TRIPLE`, the engine build for this machine,
-and defines `sha256`, which runs `shasum -a 256` on a Mac and `sha256sum` on Linux.
+and defines `sha256`, which runs `shasum -a 256` on a Mac and `sha256sum` on Linux. On any other machine the block
+refuses: go to "Build from source".
 
 <!-- step: vars -->
 ```sh
@@ -247,8 +248,8 @@ Expected: exit 0; `last_gate=pass` and `gate_current=yes`
 
 ## Upgrade
 
-Use this section only when a newer version than the installed one exists. A new terminal window needs the vars and the
-plugin blocks first.
+Use this section only when a newer version than the installed one exists. A new terminal window needs two earlier blocks
+first: the vars block (it starts with `VERSION=0.1.0`) and the plugin block (it starts with `W=`).
 
 Install the new version next to the old one, then switch. Your work folder is untouched. Set `VERSION` to the newer tag.
 
@@ -278,15 +279,16 @@ Expected: exit 0; `: OK` ×2
 NEW="$PREFIX.new"
 cd "$DL" &&
 mkdir -p "$NEW/bin" "$NEW/plugins" "$NEW/src" &&
-tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=1 -C "$NEW/bin" "bridlework-harness-engine-$VERSION-$TRIPLE/harness" &&
 tar -xzf "bridlework-harness-claude-plugin-$VERSION.tar.gz" --strip-components=2 -C "$NEW/plugins" &&
 tar -xzf src.tar.gz --strip-components=1 -C "$NEW/src" &&
+tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=1 -C "$NEW/bin" "bridlework-harness-engine-$VERSION-$TRIPLE/harness" &&
 "$NEW/bin/harness" --version
 ```
 Expected: exit 0; `harness 0.1.1`
 
 Switch. `HARNESS_BIN` still points at `$PREFIX/bin/harness`, which is now the new engine. The block moves nothing when
-`$PREFIX.new/bin/harness` is missing, so a failed upgrade leaves the old install in place. To roll back, run the two `mv`
+`$PREFIX.new/bin/harness` is missing; the upgrade-install block unpacks the engine last, after the plugin and the source.
+To roll back, run the two `mv`
 commands in reverse (`mv "$PREFIX" "$PREFIX.new" && mv "$PREFIX.old" "$PREFIX"`).
 
 <!-- step: upgrade-switch -->
@@ -306,7 +308,7 @@ Expected: exit 0; `last_gate=pass`
 
 ## Build from source
 
-Use this when the vars block names your machine, or when the download block ends with error 404. You need `git`, `python3`,
+Use this when the vars block refuses your machine, or when the download block ends with error 404. You need `git`, `python3`,
 a C compiler and Rust from `rustup`; on a Mac, `xcode-select --install` gives the C compiler. The repo pins its Rust version
 in `core/rust/rust-toolchain.toml`, and `rustup` fetches that version on the first build. Install Rust with this one line,
 so that the installer's question cannot swallow a second one:
@@ -316,7 +318,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && . "$HOME/.carg
 ```
 
 The block clones the default branch into `$PREFIX/src`, builds the engine, and puts the engine and the plugin where the
-download steps put them. `--locked` uses the committed `Cargo.lock`.
+download steps put them. `--locked` uses the committed `Cargo.lock`. If `$PREFIX` already exists from an earlier try or
+install, move it away first.
 
 <!-- step: source-build -->
 ```sh
@@ -332,5 +335,6 @@ cp -R "$PREFIX/src/plugins/claude" "$PREFIX/plugins/claude" &&
 ```
 Expected: exit 0; the last output line starts with `harness `
 
-The last line names no version number, because the default branch moves on. Then go back to the overlay block and run the
-blocks from there to status; the download, verify and install blocks do not apply to a source build.
+The `Expected:` line names no version number, because the default branch moves on. Then go back to "Check that no private
+settings are present" and run the blocks from there up to the Upgrade section; the download, verify and install blocks do not
+apply to a source build.

@@ -1,15 +1,15 @@
 #!/bin/sh
 # Smoke for docs/install.md (ticket 3679). Usage: ci/install-guide-smoke.sh <arm>
 # Arms: static run planted all (all = static, run, planted)
-# static : the guide's shape (markers, ordered ids, Expected lines, first lines, the uname choice of the engine, no comment in a code block) and the README link.
+# static : the guide's shape (markers, ordered ids, Expected lines, first lines, the uname choice of the engine, no comment or placeholder in a code block) and the README link.
 # run    : builds a scratch repo from the worktree's tracked files, tags v0.1.0, builds the engine and runs ci/release-build.sh into
 #          dist-0.1.0, bumps the scratch copy to 0.1.1, tags, rebuilds and makes dist-0.1.1 (plus git archive sources). Then it runs
 #          the guide's own blocks in ONE `sh` (env -i, fresh empty HOME) and asserts each block's Expected: line. Only the right-hand
-#          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist and repo); the uname choice picks the engine.
+#          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist, source archive and repo); the uname choice picks the engine.
 #          Last it runs source-build and then overlay to status, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends.
-# Fixture git identity and every planted value are built at run time; a home path is never typed.
+# The fixture git identity and the planted HARNESS_ value are built at run time; a home path is never typed.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check holds, 1 otherwise, 2 on setup error.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 exec python3 -I - "$here/.." "$@" <<'PY'
@@ -109,7 +109,7 @@ def static_checks(text, readme):
     badc = [b[:60] for b in fences if re.search(r"(^|[\s;&|(])#|<[a-z][a-z-]*>", b, re.M)]
     res.append(("static-no-comment-or-placeholder-in-code-blocks", not badc, "in %r" % badc[:3]))
     up = text.split("\n## Upgrade\n", 1)[1].split("<!-- step:", 1)[0] if "\n## Upgrade\n" in text else ""
-    res.append(("static-upgrade-says-when-and-which-blocks", all(w in up for w in ("only when", "newer version", "new terminal window", "vars", "plugin")), "before Upgrade: %r" % up[:200]))
+    res.append(("static-upgrade-says-when-and-which-blocks", all(w in up for w in ("only when", "newer version", "new terminal window", "vars", "plugin")), "Upgrade before its first block: %r" % up[:200]))
     before = text.split("<!-- step: prereqs -->", 1)[0].rstrip().split("\n\n")[-1]
     res.append(("static-browser-line-before-prereqs", "curl" in before and "web browser" in before, "before prereqs: %r" % before[:200]))
     res.append(("static-guide-has-unix-line-ends", "\r" not in text, "the guide holds a carriage return"))
@@ -396,7 +396,7 @@ def arm_planted():
         n < 3 and os.remove(os.path.join(d, fn))
         res = dict((i, c) for i, c, _ in run_guide(guide, only=("prereqs", "vars", "download"), dists=(d, os.path.join(d, fn) if n == 3 else SRC0, D1, SRC1)))
         check("planted-e%d-download-without-%s-is-red" % (n, fn), res.get("download") is False and lt("download")[0] != 0, "results %s" % res)
-    # (f) a git or python3 that exits 1, and each tool absent from PATH: prereqs must go red and name the fix
+    # (f) a git or python3 that exits 1, and curl, tar, bash or the checksum tool absent from PATH: prereqs must go red and name the fix
     for n, t in enumerate(("git", "python3")):
         r = run_guide(guide, only=("prereqs",), extra_env={"PATH": first(stub(os.path.join(S, "bad%d" % n), t, "exit 1"))})
         check("planted-f%d-%s-exiting-1-fails-prereqs" % (n, t), red(r, "prereqs", "xcode-select --install"), "results %s" % r)
@@ -428,13 +428,15 @@ def arm_planted():
     r = run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "upgrade-download", "upgrade-verify"),
                   extra_env={"PATH": first(stub(os.path.join(S, "oth"), "sha256sum" if sums == "shasum" else "shasum", "exit 1"))})
     check("planted-h-verify-uses-this-systems-tool", len(r) == 7 and all(c for _, c, _ in r), "results %s" % r)
-    # (i) a failed upgrade: the old engine stays
-    run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "plugin"))
-    res = dict((i, c) for i, c, _ in run_guide(guide, only=("vars", "plugin", "upgrade-download", "upgrade-verify", "upgrade-switch"), resume=True,
-                                            mutate=lambda s, b: b.replace("VERSION=" + NEW, "VERSION=9.9.9", 1) if s == "upgrade-download" else b))
-    r = run_guide(guide + OLD_ENGINE, only=("old-engine",), resume=True)
-    check("planted-i-failed-upgrade-keeps-old-install", all(res.get(i) is False for i in ("upgrade-download", "upgrade-verify", "upgrade-switch")) and r[0][1] is True,
-          "results %s, %s" % (res, r))
+    # (i) a failed upgrade download, or a missing source archive alone: the old engine stays
+    up, got = ("vars", "plugin", "upgrade-download", "upgrade-verify", "upgrade-install", "upgrade-switch"), []
+    for src1, ver, red_ids in ((SRC1, "9.9.9", up[2:]), (SRC1 + ".none", NEW, ("upgrade-download", "upgrade-install", "upgrade-switch"))):
+        run_guide(guide, only=("prereqs", "vars", "download", "verify", "install", "plugin"))
+        res = dict((i, c) for i, c, _ in run_guide(guide, only=up, dists=(D0, SRC0, D1, src1), resume=True,
+                                                mutate=lambda s, b: b.replace("VERSION=" + NEW, "VERSION=" + ver, 1) if s == "upgrade-download" else b))
+        r = run_guide(guide + OLD_ENGINE, only=("old-engine",), resume=True)
+        got.append((all(res.get(i) is False for i in red_ids) and r[0][1] is True, res, r))
+    check("planted-i-failed-upgrade-keeps-old-install", all(g[0] for g in got), "results %s" % got)
     # (j) Windows line ends: static must go red
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
