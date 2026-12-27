@@ -40,6 +40,7 @@ Install the new version next to the old one and switch; rollback is the reverse 
 - `providers/anthropic/`, `providers/zai/`, `providers/openai/` : model provider adapters (placeholders).
 - `providers/jev/send.sh` : the Jev send program of `harness friction suggest` (`docs/friction-inbox.md` holds the eight arguments of the engine; the head comment of the program lists its flags, with the two privacy flags, and its exit codes).
 - `plugins/claude/` : the Claude Code plugin (hooks that call the engine).
+- `plugins/claude/setup-check.py` : measures the setups of one list against their limits; see `docs/setup-check.md` and start from `plugins/claude/setups.example.tsv`.
 - `plugins/openai/` : the OpenAI host plugin (placeholder).
 - `mcp/` : the read-only MCP server (`mcp/server/`) and its tool list (`mcp/tools.json`); see `docs/mcp.md`.
 - `evals/` : evaluations (placeholder).

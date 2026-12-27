@@ -5,19 +5,21 @@ Usage: python3 plugins/claude/setup-check.py [<list>]
 The list is ~/.bridlework/setups.tsv (the user's own file, not in the repo) unless one is named. A line holds
 7 cells split by one tab: id, probe, arg, max or min, limit, tell (now or log), why. Lines of blanks only and
 lines that start with # are skipped. Probes: getconf_exit, sysctl, swap_used_mb, proc_rss_mb, proc_open_files,
-dir_entries, file_age_min, disk_free_gb, launchd_unlisted; none means listed but not measured (cells 3 to 6
-are -). A path may start with ~ or a variable and must then be a full path. max is over at one above the limit
-and quiet at the limit; min is over at one below and quiet at the limit. The program only reads: it writes no
-file, starts no command that stands in the list and sets no value. It shows signs of a setup that grew to a
-limit of the machine; it does not prevent a fault.
+dir_entries, file_age_min, disk_free_gb, launchd_unlisted, systemd_unlisted; none means listed but not measured
+(cells 3 to 6 are -). A path may start with ~ or a variable (not for swap_used_mb) and must then be a
+full path. max is over at one above the limit and quiet at the limit; min is over at one below and quiet at
+the limit. The program only reads: it writes no file, starts no command that stands in the list and sets no value.
+It shows signs of a setup that grew to a limit of the machine; it does not prevent a fault.
 Outside commands, found on PATH: getconf, sysctl, ps, lsof. Exit codes: 0 no finding, 1 an OVER or an UNKNOWN
-line, 2 a refused list or call.
+line, 2 a refused list or call. docs/setup-check.md says how to write a list; plugins/claude/setups.example.tsv
+is one to start from.
 """
 import errno, hashlib, os, plistlib, re, stat, subprocess, sys, time
 
 CUT = 30  # seconds one of the four commands may run
 ENV = dict(os.environ, LC_ALL="C")  # the four commands run with LC_ALL=C
-IDS = set()  # the ids of the list: a job Label that is one of them is listed
+IDS = set()  # the ids of the list: a job Label or a unit file name that is one of them is listed
+NAMED = ("launchd_unlisted", "systemd_unlisted")  # the probes that return a number and the names behind it
 
 
 class Refused(Exception):
@@ -74,7 +76,7 @@ def parse(lines):
         need(len(cells) == 7, "%d cells where 7 are needed" % len(cells), n)
         need(all(c and c == c.strip(" ") for c in cells), "an empty cell or a blank at its edge", n)
         rid, probe, arg, side, limit, tell, why = cells
-        need(re.fullmatch(r"[A-Za-z0-9._-]+", rid), "the id has a character outside A-Z a-z 0-9 . _ -", n)
+        need(re.fullmatch(r"[A-Za-z0-9._@-]+", rid), "the id has a character outside A-Z a-z 0-9 . _ @ -", n)
         need(rid not in ids, "id %s twice" % rid, n)
         ids.add(rid)
         need(probe in MEASURES or probe == "none", "unknown probe", n)
@@ -108,13 +110,34 @@ def command(argv, code=False):
 
 
 def sysctl(arg, swap=False):
-    """What `sysctl -n arg` prints: the whole number, or the used number cut at the dot when swap is set."""
-    out = command(["sysctl", "-n", arg])
+    """What `sysctl -n arg` prints: the first whole number of its one line (fs.file-nr prints three), or the used
+    number cut at the dot when swap is set. Without swap, more than one line or other text is UNKNOWN."""
+    out = command(["sysctl", "-n", arg]).strip()
     if swap:
         out = " ".join(re.findall(r"used = (\S+)", out)).split(".")[0]
-    if not re.fullmatch(r"-?[0-9]+", out.strip()):
+    if not re.fullmatch(r"-?[0-9]+" + ("" if swap else r"([ \t]+-?[0-9]+)*"), out):
         raise Unknown("sysctl printed no %s number" % ("used" if swap else "whole"))
-    return int(out)
+    return int(out.split()[0])
+
+
+def swap_used_mb(arg):
+    """SwapTotal less SwapFree of a file in the form of /proc/meminfo, in MB cut; its other lines are not judged."""
+    path = path_of(arg)
+    if os.path.isdir(path):
+        raise Unknown("%s is a folder" % path)
+    if not stat.S_ISREG(os.stat(path).st_mode):  # a missing path or a dead link raises; a pipe would block the open
+        raise Unknown("%s is no file" % path)
+    with open(path, "rb") as handle:
+        lines = handle.read().decode("utf-8", "replace").split("\n")
+    used = []
+    for key in ("SwapTotal", "SwapFree"):
+        found = [m.group(1) for m in (re.fullmatch(key + ":[ \t]+([0-9]+) kB", line) for line in lines) if m]
+        if len(found) != 1:
+            raise Unknown("%s holds %d %s lines in kB where 1 is needed" % (path, len(found), key))
+        used.append(int(found[0]))
+    if used[0] < used[1]:
+        raise Unknown("%s holds more SwapFree than SwapTotal" % path)
+    return (used[0] - used[1]) // 1024
 
 
 def processes(name):
@@ -132,12 +155,15 @@ def processes(name):
 
 
 def proc_open_files(arg):
-    """The open files of the processes with the name, without the head line lsof prints for each."""
+    """The open files of the processes with the name, without the head line lsof prints for each; NOFD in the
+    fourth column of a line means that lsof may not read that process."""
     total = 0
     for pid, _ in processes(arg):
         lines = command(["lsof", "-nP", "-p", pid]).splitlines()
         if not lines:
             raise Unknown("lsof printed nothing")
+        if any(line.split()[3:4] == ["NOFD"] for line in lines):
+            raise Unknown("lsof may not read process %s" % pid)
         total += len(lines) - 1
     return total
 
@@ -180,6 +206,12 @@ def launchd_unlisted(arg):
     return len(names), names
 
 
+def systemd_unlisted(arg):
+    """The number and names of the .service and .timer entries whose file name is no id of the list, in the order of the names."""
+    names = sorted(n for n in os.listdir(path_of(arg)) if n.endswith((".service", ".timer")) and n not in IDS)
+    return len(names), names
+
+
 def why_not(e):
     """Why a measure is UNKNOWN: the word of an OSError of a path, else the text of the error."""
     if isinstance(e, OSError):
@@ -188,10 +220,11 @@ def why_not(e):
 
 
 MEASURES = {"getconf_exit": lambda a: command(["getconf", a], True), "sysctl": sysctl,
-            "swap_used_mb": lambda a: sysctl(a, True), "proc_rss_mb": lambda a: sum(kb for _, kb in processes(a)) // 1024,
-            "proc_open_files": proc_open_files, "dir_entries": lambda a: len(os.listdir(path_of(a))),
-            "file_age_min": file_age_min, "disk_free_gb": lambda a: os.statvfs(path_of(a)).f_bavail * os.statvfs(path_of(a)).f_frsize // 2 ** 30,
-            "launchd_unlisted": launchd_unlisted}
+            "swap_used_mb": lambda a: swap_used_mb(a) if a.startswith("/") else sysctl(a, True),  # a slash: a file
+            "proc_rss_mb": lambda a: sum(kb for _, kb in processes(a)) // 1024, "proc_open_files": proc_open_files,
+            "dir_entries": lambda a: len(os.listdir(path_of(a))), "file_age_min": file_age_min,
+            "disk_free_gb": lambda a: os.statvfs(path_of(a)).f_bavail * os.statvfs(path_of(a)).f_frsize // 2 ** 30,
+            "launchd_unlisted": launchd_unlisted, "systemd_unlisted": systemd_unlisted}
 
 
 def main(argv):
@@ -206,7 +239,7 @@ def main(argv):
             continue
         try:
             got = MEASURES[probe](arg)
-            value, names = got if probe == "launchd_unlisted" else (got, [])
+            value, names = got if probe in NAMED else (got, [])
         except (Unknown, OSError) as e:
             unknown += 1
             put(sys.stdout, "UNKNOWN %s: %s; tell=%s" % (rid, why_not(e), tell))
