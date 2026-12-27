@@ -175,19 +175,24 @@ def git_out(args):
     return gp.stdout
 
 
+def git_lines(args):
+    # Lines as the gate counts them: a last line with no line end counts too.
+    got = git_out(args).split(b"\n")
+    return got[:-1] if got[-1] == b"" else got
+
+
 def check_tree():
     # Clean means what the gate means: the three questions of clean_tree in ticket_gate.rs, in its order.
-    keys = git_out(["config", "--list", "--show-scope", "--name-only"]).decode("utf-8", "replace")
-    for line in keys.split("\n")[:-1]:
-        parts = line.split(None, 1)
+    for line in git_lines(["config", "--list", "--show-scope", "--name-only"]):
+        parts = line.decode("utf-8", "replace").split(None, 1)
         if len(parts) != 2:  # G:config_shape
             refuse("refused: the repo's git config keys could not be listed")
         if parts[0] in ("local", "worktree") and parts[1].startswith(("hook.", "filter.", "includeif.")):  # G:config_program
             refuse("refused: the repo's git config sets a hook, a filter or a conditional include")
-    for line in git_out(["ls-files", "--stage", "-v"]).split(b"\n")[:-1]:
+    for line in git_lines(["ls-files", "--stage", "-v"]):
         if line[:1] not in (b"H", b"M") or line.split(b" ")[1] == b"160000":  # G:hidden_file
             refuse("refused: the repo holds a submodule or a file git is told not to look at")
-    # G:untracked_all  G:no_ignored
+    # G:untracked_all (--untracked-files=all)  G:no_ignored (no --ignored)
     if git_out(["status", "--porcelain=v1", "-z", "--untracked-files=all"]) != b"":  # G:clean_tree
         refuse("refused: the repo has uncommitted or untracked changes")
 

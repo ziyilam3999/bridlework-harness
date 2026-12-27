@@ -327,8 +327,18 @@ refuse_hidden_files() {
     git -C "$R" config extensions.worktreeConfig true; git -C "$R" config --worktree "$k" /dev/null
     same_as_gate "worktree $k" "git config sets"
   done
-  dirty_world; HOME="$W/home" git config --global filter.x.clean cat; git -C "$R" config afilter.x.clean cat
-  ok_done "a filter in the user's own git config"
+  dirty_world; printf '[filter "\377"]\n\tclean = cat\n' >> "$R/.git/config"; same_as_gate "filter name outside utf-8" "git config sets"
+  dirty_world; git -C "$R" config "filter.a b.clean" cat; same_as_gate "filter name with a space" "git config sets"
+  dirty_world; git -C "$R" config filter.x.clean cat; git -C "$R" update-index --assume-unchanged docs/x.txt; : > "$R/u.txt"
+  same_as_gate "config is asked first" "git config sets"
+  git -C "$R" config --unset filter.x.clean; same_as_gate "ls-files is asked before status" "told not to look at"
+  dirty_world; printf '100644 %s 1\tdocs/u\n' "$(git -C "$R" hash-object -w docs/x.txt)" | git -C "$R" update-index --index-info
+  same_as_gate "an unmerged entry" uncommitted
+  dirty_world; ln -s x.txt "$R/docs/l"; git_q "$R" add docs/l; git_q "$R" commit -q -m l
+  pass_json "$(git -C "$R" rev-parse HEAD)" > "$RES/T-1.json"; HOME="$W/home" git config --global filter.x.clean cat
+  for k in afilter.x.clean filterx.y hooks.x include.path "branch.a b.remote"; do git -C "$R" config "$k" none; done
+  git -C "$R" config alias.z "$(printf 'a\nb')"
+  ok_done "a tracked link, the user's own filter, and local keys outside the rule"
   # a staged change, and a replace ref that gives the head commit the staged tree: plain git status is empty
   dirty_world; echo more >> "$R/docs/x.txt"; git_q "$R" add docs/x.txt
   k=$(git -C "$R" -c user.name=t -c "user.email=t${AT}scratch" commit-tree -m z "$(git -C "$R" write-tree)")
@@ -338,13 +348,16 @@ refuse_hidden_files() {
   dirty_world
   # a git whose `config` or `ls-files` fails, or whose `config` prints a line without a key
   mkdir -p "$W/stubbin"; HPATH=$W/stubbin:$PATH
-  for k in "config|exit 1|git config failed" "ls-files|exit 1|git ls-files failed" "config|echo local; exit 0|could not be listed"; do
+  for k in "config|exit 1|git config failed" "ls-files|exit 128|git ls-files failed" "config|echo local; exit 0|could not be listed" \
+    "config|printf 'local filter.x.clean'; exit 0|git config sets" "ls-files|printf 'h x y'; exit 0|told not to look at"; do
     printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = %s ] && { %s; }; done\nexec %s "$@"\n' "${k%%|*}" "$(printf '%s' "$k" | cut -d'|' -f2)" "$REALGIT" > "$W/stubbin/git"
     chmod +x "$W/stubbin/git"
     no_done "git stand-in: $k" "${k##*|}"
   done
   printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = ls-files ] && [ "$GIT_NO_LAZY_FETCH" != 1 ] && exit 1; done\nexec %s "$@"\n' "$REALGIT" > "$W/stubbin/git"
-  ok_done "git may not fetch"
+  ok_done "GIT_NO_LAZY_FETCH=1 reaches git ls-files"
+  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = config ] && { printf "system filter.x.clean\\ncommand hook.x.command\\n"; exit 0; }; done\nexec %s "$@"\n' "$REALGIT" > "$W/stubbin/git"
+  ok_done "system and command scope keys"
 }
 
 # ---------------------------------------------------------------- AC 9
@@ -522,9 +535,12 @@ git_hang_is_exit_2() {
   new_world; gate
   ok_done twin-real-git
   mkdir -p "$W/stubbin"
-  printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = status ] && { sleep 25; exit 0; }; done\nexec %s "$@"\n' "$REALGIT" > "$W/stubbin/git"; chmod +x "$W/stubbin/git"
   HPATH=$W/stubbin:$PATH
-  no_done git-status-hang "in time"
+  local a
+  for a in config ls-files status; do
+    printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = %s ] && { sleep 25; exit 0; }; done\nexec %s "$@"\n' "$a" "$REALGIT" > "$W/stubbin/git"; chmod +x "$W/stubbin/git"
+    no_done "git-$a-hang" "git $a could not run in time"
+  done
 }
 
 # ---------------------------------------------------------------- AC 17
