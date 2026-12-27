@@ -498,14 +498,10 @@ def arm_real():
     res = run_guide(guide, only=REAL, raw=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
     for i, passed, why in res:
         check(i, passed, why)
-    wrote = []
-    for n, (i, block, _) in enumerate(parse(guide)[0]):
-        if i in REAL:
-            try:
-                wrote.append(open(os.path.join(S, "run%d" % COUNTER[0], "step%d.sh" % n), encoding="utf-8").read() == block)
-            except OSError:
-                wrote.append(False)
-    check("real-blocks-run-as-written", bool(wrote) and all(wrote), "a step file differs from its block, or was not read back")
+    files = glob.glob(os.path.join(S, "run%d" % COUNTER[0], "step*.sh"))
+    ran = [open(f, encoding="utf-8").read() for f in sorted(files, key=lambda f: int(re.sub(r"\D", "", os.path.basename(f))))]
+    blocks = dict((s[0], s[1]) for s in parse(guide)[0])
+    check("real-blocks-run-as-written", bool(ran) and ran == [blocks[i] for i in REAL if i in blocks], "the step files differ from the guide's blocks in number, order or text")
     check("real-all-blocks-ran", [r[0] for r in res] == REAL, "ran %s" % [r[0] for r in res])
 
 
