@@ -1,0 +1,18 @@
+name: public-guide
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-guide:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install guide against the public release
+        run: sh ci/install-guide-smoke.sh real
