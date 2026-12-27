@@ -3,7 +3,7 @@
 #![cfg(unix)]
 use harness::{lane::free_bytes, scratch::{alarm, AlarmArgs, Run, GB}};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -121,22 +121,32 @@ fn sa_free() {
 fn sa_order() {
     let a = arm();
     for n in ["é", "f", "b", "e", "z", "a"] { job(&a.jobs, n, BLOCK + 1); }
-    is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=b alarm_job_tmp_gb=1", "alarm job-tmp job=e alarm_job_tmp_gb=1", "alarm job-tmp job=f alarm_job_tmp_gb=1", "alarm job-tmp job=z alarm_job_tmp_gb=1", "alarm job-tmp job=hex:c3a9 alarm_job_tmp_gb=1"], 1, "");
+    // the bytes on disk (blocks times 512) of the file of each job, by name: read before the run, and read again in a failure text
+    let disk = |jobs: &Path| ["a", "b", "e", "f", "z", "é"].map(|n| (n, fs::symlink_metadata(jobs.join(n).join("tmp/f")).ok().map(|m| m.blocks() * 512)));
+    let before = disk(&a.jobs);
+    let run = call(&a.cfg, Some(u64::MAX));
+    let want = ["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=b alarm_job_tmp_gb=1", "alarm job-tmp job=e alarm_job_tmp_gb=1", "alarm job-tmp job=f alarm_job_tmp_gb=1", "alarm job-tmp job=z alarm_job_tmp_gb=1", "alarm job-tmp job=hex:c3a9 alarm_job_tmp_gb=1"];
+    // the lines, the code and the stderr of the run beside the expected ones; the limit is 4096 bytes
+    let got = (run.lines, run.code, run.stderr);
+    assert_eq!(got, (want.map(String::from).to_vec(), 1, None), "run (lines, code, stderr) {got:?}; expected (lines, code, stderr) ({want:?}, 1, none); bytes on disk of each job file (name, bytes) before the run {before:?}, read again {:?}", disk(&a.jobs));
 }
 
-/// The files of a sub folder of a tmp count, and of one deeper still: a is over the limit through a sub folder, b through one two levels below, and c through its own file and a sub folder together.
+/// The files of a sub folder of a tmp count, and of one deeper still: a is over the limit through a sub folder, b through one two levels below, c through its own file and a sub folder together, and g through two files of one byte in one sub folder.
 #[test]
 fn sa_sub_folders() {
     let a = arm();
-    for d in ["a/tmp/d", "b/tmp/d/e", "c/tmp/d"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
+    for d in ["a/tmp/d", "b/tmp/d/e", "c/tmp/d", "g/tmp/d"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
     file(&a.jobs.join("a/tmp/d/f"), BLOCK + 1);
     file(&a.jobs.join("b/tmp/d/e/f"), BLOCK + 1);
     job(&a.jobs, "c", BLOCK);
     file(&a.jobs.join("c/tmp/d/g"), 1);
-    is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=b alarm_job_tmp_gb=1", "alarm job-tmp job=c alarm_job_tmp_gb=1"], 1, "");
+    // two files of one byte: two blocks, over the limit only together
+    file(&a.jobs.join("g/tmp/d/f"), 1);
+    file(&a.jobs.join("g/tmp/d/g"), 1);
+    is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=b alarm_job_tmp_gb=1", "alarm job-tmp job=c alarm_job_tmp_gb=1", "alarm job-tmp job=g alarm_job_tmp_gb=1"], 1, "");
 }
 
-/// A linked job, a linked tmp and a link inside a tmp are not followed; a second name of one file counts once.
+/// A linked job, a linked tmp and a link inside a tmp are not followed; a second name of one file counts once, in two sub folders too.
 #[test]
 fn sa_links() {
     let a = arm();
@@ -145,6 +155,11 @@ fn sa_links() {
     // the second name would put this tmp over the limit if the file counted twice
     let twice = job(&a.jobs, "d", BLOCK);
     fs::hard_link(twice.join("f"), twice.join("g")).unwrap();
+    // one file of one block under two names in two sub folders of k, none in the tmp: a seen set for each sub folder counts it twice, in any listing order
+    let k = a.jobs.join("k/tmp");
+    for d in ["x", "y"] { fs::create_dir_all(k.join(d)).unwrap(); }
+    file(&k.join("x/f"), BLOCK);
+    fs::hard_link(k.join("x/f"), k.join("y/g")).unwrap();
     // a job with no tmp (e), a file named tmp (f), and the parent of the linked tmp (b)
     for d in ["b", "e", "f"] { fs::create_dir_all(a.jobs.join(d)).unwrap(); }
     fs::write(a.jobs.join("f/tmp"), b"x").unwrap();
@@ -166,6 +181,8 @@ fn sa_unreadable() {
     for d in ["m", "o", "n/tmp/x", "q/tmp/a", "p/tmp/a", "p/tmp/z"] { mode(&mut a, d, 0o000); }
     // m comes first of the unreadable jobs in name order
     is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=p alarm_job_tmp_gb=1"], 2, "scratch: the job tmp of m cannot be read");
+    // with no free disk the low-disk line comes first, and the exit and stderr are the same
+    is(&call(&a.cfg, Some(0)), &["alarm low-disk free_gb=0 alarm_free_gb=1", "alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=p alarm_job_tmp_gb=1"], 2, "scratch: the job tmp of m cannot be read");
     // with m readable, the deep folder of n comes before the job folder o and the deep folder of q
     mode(&mut a, "m", 0o755);
     is(&call(&a.cfg, Some(u64::MAX)), &["alarm job-tmp job=a alarm_job_tmp_gb=1", "alarm job-tmp job=p alarm_job_tmp_gb=1"], 2, "scratch: the job tmp of n cannot be read");
