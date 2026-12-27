@@ -4,7 +4,9 @@
 # The driver builds scratch git repos in a temp folder and RUNS THE WORKFLOW FILE'S OWN `run:` TEXT, extracted by step name with
 # the step's own `env:` values. The job graph (which job waits for which) is READ FROM .github/workflows/release.yml; the driver
 # never hard-codes "publish after scan". Checkout, Build engine, Upload and Download are stood in for (scratch repo, a copy of the
-# built engine, the dist folder copied across). `gh` is a stub on PATH that records its argv to a marker file.
+# built engine, the artifacts copied across). `gh` is a stub on PATH that records its argv to a marker file.
+# Job `mac` is stood in for too: its check runs on a script engine under a `codesign` stub, and it hands on header bytes of the
+# engine the host does not build. The smoke therefore runs on Linux x86_64 or an Apple chip Mac.
 # The extra-engine checks call ci/release-build.sh directly, with stand-in engines.
 # The deny list is the dummy sentinel list, never the real secret; a home path is assembled at run time from pieces.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check of the arm holds, 1 otherwise,
@@ -28,6 +30,8 @@ DEBUG_PROGRAM_CLASSES = {"session-link", "synthetic-test"}
 TOKEN = "zzfixturetoken"
 LIST = TOKEN + "\n# sentinel-release-smoke-q9\n"
 TAG = "v0.1.0"
+LINUX = "x86_64-unknown-linux-gnu"
+MAC = "aarch64-apple-darwin"
 REPO = "example-owner/example-repo"
 MAX_COPY = 5000                      # bound on files copied into a scratch repo (fail closed past it)
 
@@ -272,6 +276,26 @@ def commit(repo, msg="change"):
     git(repo, "commit", "-q", "-m", msg)
 
 
+def other_target():
+    """The published engine that the host does not build."""
+    host = engine_triple(ENGINE)
+    if host not in (LINUX, MAC):
+        setup_die("the host builds neither published engine")
+    return LINUX if host == MAC else MAC
+
+
+def script_engine(version="0.1.0", rc=0, signed=True):
+    return ("#!/bin/sh\n%secho harness %s\nexit %d\n" % ("" if signed else "# unsigned\n", version, rc)).encode()
+
+
+def hand_over(tmp, data, cut=False):
+    """Stand in for the Download step of the scan job: the Mac engine (no run flag) and its sum; `cut` drops the last byte."""
+    d = os.path.join(tmp, "mac-engine")
+    os.makedirs(d)
+    open(os.path.join(d, "harness"), "wb").write(data[:-1] if cut else data)
+    open(os.path.join(d, "SHA256SUMS"), "w").write(hashlib.sha256(data).hexdigest() + "  harness\n")
+
+
 def stub_bin():
     d = os.path.join(TMP, "stub")
     if not os.path.isdir(d):
@@ -280,6 +304,10 @@ def stub_bin():
         with open(p, "w") as fh:
             fh.write('#!/bin/sh\necho "$*" >> "$GH_MARKER"\nexit 0\n')
         os.chmod(p, 0o755)
+        c = os.path.join(d, "codesign")
+        with open(c, "w") as fh:
+            fh.write('#!/bin/sh\nfor f; do :; done\n! grep -q "^# unsigned" "$f"\n')
+        os.chmod(c, 0o755)
     return d
 
 
@@ -310,10 +338,11 @@ def run_text(s, cwd, env, secret):
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
 
 
-def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_engine=False):
+def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_engine=False, mac=None, handed=None, cut=False):
     """Run the workflow's jobs in the order its own `needs:` allows. A job runs only if every job it needs exited 0.
     Returns {"rc": {job: rc}, "ran": [jobs], "out": {job: (stdout, stderr)}, "marker": path, "dist": path}.
-    `hook(job, step name, ctx)` may change things just before a step runs."""
+    `hook(job, step name, ctx)` may change things just before a step runs. `mac` is what the Mac build makes (b"" = nothing),
+    `handed` the bytes job `mac` hands on, `cut` drops their last byte on the way."""
     wf = read_wf(wfpath)
     jobs = wf["jobs"]
     need = {}
@@ -357,7 +386,7 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
                     if u.startswith("actions/checkout@"):
                         continue
                     if u.startswith("actions/upload-artifact@"):
-                        p = s["with"]["path"].replace("${{ runner.temp }}", ctx["tmp"])
+                        p = os.path.join(pub if jid == "mac" else repo, s["with"]["path"].replace("${{ runner.temp }}", ctx["tmp"]))
                         ctx["artifacts"][s["with"]["name"]] = p
                         if not os.path.isdir(p):
                             jrc = 1
@@ -368,7 +397,10 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
                         if not src:
                             jrc = 1
                             break
-                        shutil.copytree(src, os.path.join(pub, s["with"]["path"]), symlinks=True)
+                        if s["with"]["name"] == "mac-engine":
+                            hand_over(ctx["tmp"], handed if handed is not None else standin(other_target()), cut)
+                        else:
+                            shutil.copytree(src, os.path.join(pub, s["with"]["path"]), symlinks=True)
                         continue
                     raise Setup("unmodelled action")
                 if s["run"] is None:
@@ -376,6 +408,14 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
                 if s["name"] == "Build engine":
                     if s["run"].strip() != "cargo build --release --locked" or s["wd"] != "core/rust":
                         raise Setup("Build engine step changed")
+                    if jid == "mac":
+                        e = os.path.join(pub, "core", "rust", "target", "release")
+                        os.makedirs(e)
+                        data = script_engine() if mac is None else mac
+                        if data:
+                            open(os.path.join(e, "harness"), "wb").write(data)
+                            os.chmod(os.path.join(e, "harness"), 0o755)
+                        continue
                     if no_engine:
                         shutil.rmtree(os.path.join(repo, "core", "rust", "target"), ignore_errors=True)
                     continue                               # stand-in: the engine was copied into the scratch repo
@@ -418,6 +458,7 @@ def step_in(repo, name, ref="refs/tags/" + TAG, secret=LIST, unset=False, dist=N
     w = read_wf(wf or WF)
     s = step(w, "scan", name)
     tmp = tempfile.mkdtemp(dir=TMP)
+    hand_over(tmp, standin(other_target()))
     dist = dist or os.path.join(tmp, "dist")
     env = base_env({"PATH": stub_bin() + os.pathsep + os.environ.get("PATH", ""), "GH_MARKER": os.path.join(tmp, "gh-marker"),
                     "GITHUB_REF": ref, "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1], "GITHUB_REPOSITORY": REPO, "RUNNER_TEMP": tmp})
@@ -508,11 +549,21 @@ def arm_static():
           re.fullmatch(r"\s*push:\s*\n\s*tags:\s*\['v\[0-9\]\+\.\[0-9\]\+\.\[0-9\]\+'\]\s*\n", on) is not None)
     check("static-top-permissions-contents-read-only", wf["top"].get("_perm") == {"contents": "read"})
     jobs = wf["jobs"]
-    check("static-job-ids-scan-and-publish", sorted(jobs) == ["publish", "scan"])
-    scan, pub = jobs.get("scan"), jobs.get("publish")
-    if not scan or not pub:
+    check("static-job-ids-mac-scan-and-publish", sorted(jobs) == ["mac", "publish", "scan"])
+    scan, pub, mac = jobs.get("scan"), jobs.get("publish"), jobs.get("mac")
+    if not scan or not pub or not mac:
         return
-    check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Build release", "Scan", "Upload"])
+    check("static-mac-runs-on-macos-15-with-no-need-grant-or-environment",
+          mac["props"].get("runs-on") == "macos-15" and not mac["perm"] and not {"needs", "permissions", "environment"} & set(mac["props"]))
+    check("static-mac-step-order", [s["name"] for s in mac["steps"]] == ["Checkout", "Build engine", "Check engine", "Upload"])
+    up = step(wf, "mac", "Upload")["with"]
+    check("static-mac-artifact-is-its-own-folder-kept-one-day", up.get("path") == "mac-engine" and up.get("retention-days") == "1")
+    used = [l.strip() for s in scan["steps"] for l in s["text"].split("\n") if "mac-engine" in l]
+    check("static-scan-only-sums-and-packs-the-mac-engine", used == [
+        "name: mac-engine", "path: ${{ runner.temp }}/mac-engine", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
+        'sh ci/release-build.sh "$GITHUB_REF" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"'])
+    check("static-scan-needs-mac", scan["props"].get("needs") == "mac")
+    check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Download", "Build release", "Scan", "Upload"])
     allsec = [(jid, s["name"]) for jid, j in jobs.items() for s in j["steps"] if "secrets." in s["text"]]
     check("static-only-scan-step-holds-secret", allsec == [("scan", "Scan")])
     check("static-scan-environment-privacy-gate", scan["props"].get("environment") == "privacy-gate")
@@ -520,13 +571,14 @@ def arm_static():
     check("static-publish-needs-scan", pub["props"].get("needs") == "scan")
     check("static-publish-one-grant-contents-write", pub["perm"] == {"contents": "write"})
     ptext = "\n".join(s["text"] for s in pub["steps"])
-    check("static-publish-no-checkout-no-secret-no-environment",
-          "actions/checkout" not in ptext and "secrets." not in ptext and "environment" not in pub["props"])
+    check("static-publish-no-checkout-no-secret", "actions/checkout" not in ptext and "secrets." not in ptext)
+    check("static-publish-waits-in-environment-release", pub["props"].get("environment") == "release")
     dl = [(jid, s["name"]) for jid, j in jobs.items() for s in j["steps"] if s["uses"] and "download-artifact" in s["uses"]]
-    check("static-download-artifact-only-in-publish", dl and all(j == "publish" for j, _ in dl))
+    check("static-download-artifact-only-in-scan-and-publish", dl == [("scan", "Download"), ("publish", "Download")])
     check("static-no-expression-in-run", all(s["run"] is None or "${{" not in s["run"] for j in jobs.values() for s in j["steps"]))
-    body = [l for l in text.split("\n") if not l.lstrip().startswith("#")]
-    check("static-release-yml-never-names-the-engine-binary", not any("target/release" in l for l in body))
+    body = [l.strip() for l in text.split("\n") if not l.lstrip().startswith("#")]
+    check("static-release-yml-names-the-engine-binary-once-in-the-mac-check", [l for l in body if "target/release" in l]
+          == ["eng=core/rust/target/release/harness"] and "eng=core/" in step(wf, "mac", "Check engine")["text"])
     sh = open(os.path.join(ROOT, "ci", "release-build.sh"), encoding="utf-8").read().split("\n")
     reads = [l for l in sh if "target/release/harness" in l and not l.lstrip().startswith("#")]
     check("static-release-build-packs-the-engine-once", len(reads) == 1 and reads[0].startswith("eng=")
@@ -562,7 +614,11 @@ def arm_lint():
         ("renamed-copy", text, "other.yml", "permission-write"),
         ("third-job-with-write", text + "  extra:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write\n    steps:\n      - run: echo hi\n", "release.yml", None),
         ("needs-build", mutate(text, "    needs: scan\n", "    needs: build\n"), "release.yml", "release-publish-shape"),
-        ("environment-in-publish", mutate(text, "    needs: scan\n", "    needs: scan\n    environment: privacy-gate\n"), "release.yml", "release-publish-shape"),
+        ("environment-in-publish", mutate(text, "    environment: release\n", "    environment: privacy-gate\n"), "release.yml", "release-publish-shape"),
+        ("secret-in-mac", mutate(text, "      - name: Check engine\n", "      - name: Check engine\n        env:\n          X: ${{ secrets['PRIVACY_LIST'] }}\n"), "release.yml", "release-mac-shape"),
+        ("environment-in-mac", mutate(text, "    runs-on: macos-15\n", "    runs-on: macos-15\n    environment: privacy-gate\n"), "release.yml", "release-mac-shape"),
+        ("environment-continued", mutate(text, "    environment: release\n", "    environment: release\n      two\n"), "release.yml", "release-job-key-continued"),
+        ("scan-needs-other", mutate(text, "    needs: mac\n", "    needs: other\n"), "release.yml", "secret-workflow-job-key"),
         ("issues-write-in-publish", mutate(text, "      contents: write\n", "      contents: write\n      issues: write\n"), "release.yml", None),
     ]
     for name, t, fname, rule in muts:
@@ -663,6 +719,7 @@ def arm_planted():
         check("planted-%s-stdout-is-class-lines-only" % kind,
               all(re.fullmatch(r"release\.artifact:[a-z0-9-]+", l) for l in so.split("\n") if l))
     arm_planted_programs()
+    arm_planted_mac()
     # NR1: the graph is read from the file. A needs value that names no job must stop the driver, not publish.
     repo = scratch()
     text = open(WF, encoding="utf-8").read()
@@ -682,6 +739,23 @@ def arm_planted():
     check("planted-nr1-graph-is-read-from-the-file", "publish" in c2["ran"])
 
 
+def arm_planted_mac():
+    for label, kw in (("wrong-version", {"mac": script_engine("0.1.1")}), ("version-longer", {"mac": script_engine("0.1.0-dev")}),
+                      ("does-not-run", {"mac": script_engine(rc=137)}), ("bad-signature", {"mac": script_engine(signed=False)}),
+                      ("nothing-built", {"mac": b""})):
+        ctx = run_graph(WF, scratch(), **kw)
+        check("planted-mac-%s-stops-before-scan" % label, ctx["ran"] == ["mac"] and ctx["rc"]["mac"] != 0 and not os.path.exists(ctx["marker"]))
+    for label, kw in (("cut-short", {"cut": True}), ("is-the-host-engine", {"handed": open(ENGINE, "rb").read()})):
+        ctx = run_graph(WF, scratch(), **kw)
+        check("planted-handed-file-%s-is-refused" % label, ctx["ran"] == ["mac", "scan"] and ctx["rc"]["scan"] == 1
+              and "Scan" not in ctx["out"]["scan"] and not os.path.exists(ctx["marker"]))
+    other = other_target()
+    ctx = run_graph(WF, scratch(), handed=standin(other) + b"\x00 " + TOKEN.encode() + b" \x00")
+    so, se, rc = ctx["out"].get("scan", {}).get("Scan", ("", "", None))
+    check("planted-mac-engine-marker-fails-the-scan", rc == 1 and "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"])
+          and TOKEN not in so + se and "engine-0.1.0-%s" % other in se)
+
+
 def md_members(repo):
     out = git(repo, "ls-tree", "-r", "--name-only", "HEAD", "plugins/claude")
     return sorted("bridlework-harness/" + x for x in out.split("\n") if x)
@@ -694,13 +768,17 @@ def arm_clean():
     so, se, src = scan["Scan"]
     n = len(md_members(repo))
     check("clean-scan-exit-0", src == 0)
-    check("clean-scan-counts", "artifacts_scanned=4" in se and ("members_scanned=%d" % (n + 2)) in se)
-    check("clean-publish-ran-after-scan", ctx["ran"] == ["scan", "publish"] and ctx["rc"].get("publish") == 0)
+    check("clean-scan-counts", "artifacts_scanned=5" in se and ("members_scanned=%d" % (n + 4)) in se)
+    check("clean-publish-ran-after-scan", ctx["ran"] == ["mac", "scan", "publish"] and ctx["rc"].get("publish") == 0)
+    made = {f: open(os.path.join(ctx["artifacts"]["mac-engine"], f), "rb").read() for f in os.listdir(ctx["artifacts"]["mac-engine"])}
+    check("clean-mac-hands-on-the-checked-engine-and-its-sum", made == {
+        "harness": script_engine(), "SHA256SUMS": (hashlib.sha256(script_engine()).hexdigest() + "  harness\n").encode()})
     mk = open(ctx["marker"]).read().split("\n") if os.path.exists(ctx["marker"]) else []
     mk = [x for x in mk if x]
     ename = engine_tar_name()
-    want = "release create %s --repo %s --verify-tag --title %s --notes-file release-notes.md bridlework-harness-claude-plugin-0.1.0.tar.gz %s SHA256SUMS" % (TAG, REPO, TAG, ename)
-    check("clean-exactly-one-gh-call-with-three-assets", mk == [want])
+    both = [tar_name(LINUX), tar_name(MAC)]
+    want = "release create %s --repo %s --verify-tag --title %s --notes-file release-notes.md bridlework-harness-claude-plugin-0.1.0.tar.gz %s %s SHA256SUMS" % (TAG, REPO, TAG, both[0], both[1])
+    check("clean-exactly-one-gh-call-with-four-assets", mk == [want])
     if sys.platform.startswith("linux") and os.uname().machine == "x86_64":
         check("clean-engine-asset-is-linux-x86_64-on-ci", ename == "bridlework-harness-engine-0.1.0-x86_64-unknown-linux-gnu.tar.gz")
     else:
@@ -709,8 +787,8 @@ def arm_clean():
     lines = [l for l in open(os.path.join(db, "SHA256SUMS")).read().split("\n") if l] if rcb == 0 else []
     got = dict(reversed(l.split("  ", 1)) for l in lines)
     plug = "bridlework-harness-claude-plugin-0.1.0.tar.gz"
-    check("clean-sha256sums-three-lines-naming-the-engine",
-          rcb == 0 and len(lines) == 3 and set(got) == {plug, ename, "release-notes.md"}
+    check("clean-sha256sums-four-lines-naming-both-engines",
+          rcb == 0 and len(lines) == 4 and set(got) == {plug, tar_name(LINUX), tar_name(MAC), "release-notes.md"}
           and got.get(ename) == hashlib.sha256(open(os.path.join(db, ename), "rb").read()).hexdigest())
     # the real release engine inside the dist scans clean and publish starts
     def put_engine(job, name, ctx):
@@ -770,7 +848,7 @@ def arm_realbundle():
     rc2, o2, e2 = run_text(s, repo, env, LIST)
     check("realbundle-scan-exit-0-on-the-on-disk-files", rc2 == 0)
     after = {f: hashlib.sha256(open(os.path.join(dist, f), "rb").read()).hexdigest() for f in os.listdir(dist)} if rc == 0 else {}
-    check("realbundle-scan-did-not-touch-the-files", before == after and len(before) == 4)
+    check("realbundle-scan-did-not-touch-the-files", before == after and len(before) == 5)
     name = "bridlework-harness-claude-plugin-0.1.0.tar.gz"
     sums = dict(reversed(l.split("  ", 1)) for l in open(os.path.join(dist, "SHA256SUMS")).read().split("\n") if l) if rc == 0 else {}
     check("realbundle-tarball-sha256-matches-SHA256SUMS", sums.get(name) == before.get(name) and name in sums)
@@ -932,14 +1010,20 @@ def arm_failclosed():
     os.remove(os.path.join(d4, "release-notes.md"))
     rc, marker, _ = publish_in(d4)
     check("failclosed-publish-listed-file-missing", rc != 0 and not marker)
-    d5 = os.path.join(tempfile.mkdtemp(dir=TMP), "dist")
-    shutil.copytree(dist, d5)
-    second = "bridlework-harness-engine-0.1.0-second.tar.gz"
-    shutil.copy2(os.path.join(d5, ename), os.path.join(d5, second))
-    with open(os.path.join(d5, "SHA256SUMS"), "a") as fh:
-        fh.write("%s  %s\n" % (hashlib.sha256(open(os.path.join(d5, second), "rb").read()).hexdigest(), second))
-    rc, marker, _ = publish_in(d5)
-    check("failclosed-publish-two-engine-tarballs", rc != 0 and not marker)
+    # engine sets the sum file agrees with, so only the engine rule can refuse them
+    plug = "bridlework-harness-claude-plugin-0.1.0.tar.gz"
+    intel = "x86_64-apple-darwin"
+    for label, targets in (("three-engine-tarballs", [LINUX, MAC, intel]), ("linux-engine-only", [LINUX]), ("mac-engine-only", [MAC]),
+                           ("intel-mac-for-apple-chip", [LINUX, intel]), ("second-mac-for-linux", [MAC, intel])):
+        d5 = tempfile.mkdtemp(dir=TMP)
+        files = [plug, "release-notes.md"] + [tar_name(t) for t in targets]
+        for f in files:
+            src = os.path.join(dist, f)
+            open(os.path.join(d5, f), "wb").write(open(src, "rb").read() if os.path.exists(src) else b"x")
+        with open(os.path.join(d5, "SHA256SUMS"), "w") as fh:
+            fh.write("".join("%s  %s\n" % (hashlib.sha256(open(os.path.join(d5, f), "rb").read()).hexdigest(), f) for f in sorted(files)))
+        rc, marker, _ = publish_in(d5)
+        check("failclosed-publish-%s" % label, rc == 1 and not marker)
 
     # extra engines: each bad kind alone and after a good one
     repo = scratch()

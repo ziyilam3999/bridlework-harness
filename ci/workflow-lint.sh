@@ -32,11 +32,14 @@ SECRET_STEP_KEYS = {"name", "run", "env", "uses", "with", "id", "working-directo
 SECRET_JOB_KEYS = {"runs-on", "timeout-minutes", "environment", "steps"}
 SECRET_TOP_KEYS = {"name", "on", "permissions", "jobs"}
 # The ONE named exception to the write ban (ticket 3676): release.yml, job `publish`, the exact grant `contents: write`, and the
-# job keys `needs` and `permissions`. It holds only while that job has no secrets., no actions/checkout, no environment: and
-# `needs: scan`; each line that breaks that is refused as release-publish-shape. Every other file and job keeps today's rules.
+# job keys `needs` and `permissions`. It holds only while that job has no secrets., no actions/checkout, no environment: but
+# `release` (the approval stop) and `needs: scan`; each line that breaks that is refused as release-publish-shape. In the same
+# file job `scan` may hold `needs: mac`, job `mac` may hold neither `secrets` nor `environment:` (release-mac-shape), and a job
+# key with a value on its line may not go on on the next one (release-job-key-continued). Every other file and job keeps today's rules.
 RELEASE_WORKFLOW = "release.yml"
 RELEASE_PUBLISH_JOB = "publish"
 RELEASE_NEEDS = "scan"
+RELEASE_ENVIRONMENT = "release"
 SECRET_WD = "core/rust"        # the engine build dir: allowed as a working-directory only, and never on a step that holds the secret
 FILTERS = {"paths", "paths-ignore", "branches", "branches-ignore", "types"}
 # A YAML mapping key, with optional quotes and optional space before the colon: `if: x`, `"if": x`, `'if' : x`.
@@ -336,7 +339,7 @@ def release_publish(path, cl):
             bad.append((n, "release-publish-shape"))
         if re.search(r"actions/checkout", c):
             bad.append((n, "release-publish-shape"))
-        if k and k[1] == "environment":
+        if k and k[1] == "environment" and (ind != 4 or k[3] != RELEASE_ENVIRONMENT):
             bad.append((n, "release-publish-shape"))
         if ind == 4 and k and k[1] == "needs":
             needs = n
@@ -350,6 +353,33 @@ def release_publish(path, cl):
         prev = i if ind <= 6 else prev
     if needs is None:
         bad.append((start + 1, "release-publish-shape"))
+    return allowed, bad
+
+
+def release_build_jobs(path, cl):
+    """(allowed, bad) for release.yml only: the `needs: mac` line of job `scan`, what job `mac` must not hold, and a job key
+    whose value goes on on a deeper line (YAML joins the lines, so the value read here would not be the whole one)."""
+    allowed, bad = set(), []
+    valued = False
+    sec = section(cl, "jobs")
+    if os.path.basename(path) != RELEASE_WORKFLOW or not sec:
+        return allowed, bad
+    job = None
+    for i in range(sec[0] + 1, sec[1]):
+        c = cl[i]
+        if not c.strip():
+            continue
+        k = kv(c)
+        ind = len(c) - len(c.lstrip())
+        if ind == 2 and k:
+            job = k[1]
+        if valued and ind > 4:
+            bad.append((i + 1, "release-job-key-continued"))
+        valued = ind == 4 and bool(k and k[3])
+        if job == "scan" and ind == 4 and k and k[1] == "needs" and k[3] == "mac":
+            allowed.add(i)
+        if job == "mac" and (re.search(r"\bsecrets\b", c) or (k and k[1] == "environment")):
+            bad.append((i + 1, "release-mac-shape"))
     return allowed, bad
 
 
@@ -413,6 +443,8 @@ def lint(path, lines):
     has_perm = False
     rel_ok, rel_bad = release_publish(path, cl)
     bad.extend(rel_bad)
+    build_ok, build_bad = release_build_jobs(path, cl)
+    bad.extend(build_bad)
     for i, c in enumerate(cl):
         if not c.strip():
             continue
@@ -492,7 +524,7 @@ def lint(path, lines):
     bad.extend(lint_14c(path, cl, lines))
     # by name, or by content (a renamed or copied workflow that reads the list secret is held to the same rule)
     if os.path.basename(path) in SECRET_WORKFLOWS or "PRIVACY_LIST" in "\n".join(lines):
-        bad.extend(secret_keys_bad(cl, rel_ok))
+        bad.extend(secret_keys_bad(cl, rel_ok | build_ok))
     if os.path.basename(path) == "final-gate.yml":
         bad.extend(skeleton_bad(path))
     return bad
