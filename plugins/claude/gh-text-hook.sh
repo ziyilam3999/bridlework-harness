@@ -33,6 +33,9 @@ read -r -d '' PROG <<'PYEOF'
 import json, os, re, signal, stat, subprocess, sys, time
 
 START = time.monotonic()
+CALL_BUDGET = 20
+signal.signal(signal.SIGALRM, signal.SIG_DFL)  # G:slow_call  (an ignored alarm is inherited)
+signal.alarm(CALL_BUDGET)  # G:slow_call  (the default action ends the process, and the shell part below refuses)
 STDIN_CAP = 1024 * 1024
 FIELD_CAP = 8
 ENGINE_TIMEOUT = 3.0
@@ -67,6 +70,10 @@ class W(object):
         self.quoted = False   # a quote or backslash inside the word
 
 
+# The redirects a gh call may hold outside a substitution: a blank or a line start, at most one digit, then >& and one digit, or > >> < and a target; or a blank or a line start, then &> and a target. A target starts on the line of its sign, not with ! or -; no digit stands right after a <.
+REDIRECT = re.compile(r"(?:(?<![^ \t\n])(?:&(?=>[^>&]))?|(?<=[0-9])(?<![^ \t\n][0-9]))(?:>&[0-9](?![^ \t\n;&|])|(?:>>?|<(?![0-9]))[ \t]*(?!\\\n)[^ \t\n<>&|;!-])")
+
+
 class Parsed(object):
     def __init__(self):
         self.cmds = []
@@ -74,6 +81,9 @@ class Parsed(object):
         self.paren = False
         self.subs = []        # (kind, text): "cmd" = the inside of $(..), backticks, <(..); "nest" = a group whose commands are not run
         self.pats = set()     # indexes into cmds of case-pattern words (the words before an unmatched ")")
+        self.runs = []        # (words, redirect target words, up to 2 characters from the operator that ends it); a bare redirect too
+        self.odd = False      # outside a substitution: a redirect not of the form REDIRECT, or a backslash at a line end in a word, in double quotes, or with no blank or line start before it
+        self.background = False   # a lone & (or zsh &! and &|) outside a substitution
 
 
 def heredoc_start(s, i):
@@ -196,6 +206,7 @@ def note_paren(st, s, p, k):
 def tokenize(s):
     st = Parsed()
     cur = []
+    redirs = []
     chain = []
     w = None
     wstart = 0
@@ -211,19 +222,25 @@ def tokenize(s):
             w.raw = s[wstart:end]
             if redir:
                 redir = False
+                redirs.append(w)
             elif w.raw.isdigit() and end < n and s[end] in "<>":
                 pass  # a file descriptor prefix such as the 2 of 2>&1
             else:
                 cur.append(w)
             w = None
 
-    def endcmd():
-        nonlocal cur, redir
+    def endcmd(op=""):
+        nonlocal cur, redir, redirs
         redir = False
         added = bool(cur)
+        if op[:1] == "&" and op != "&&":
+            st.background = True
+        if cur or redirs:
+            st.runs.append((cur, redirs, op))
         if cur:
             st.cmds.append(cur)
         cur = []
+        redirs = []
         return added
 
     def begin(pos):
@@ -241,7 +258,7 @@ def tokenize(s):
             continue
         if c == "\n":  # G:chain_split
             endword(i)
-            endcmd()
+            endcmd("\n")
             chain.clear()
             i += 1
             if pending:  # G:heredoc_skip  (a here-document body is data, not commands)
@@ -250,6 +267,7 @@ def tokenize(s):
                 pending = []
             continue
         if c == "\\" and i + 1 < n and s[i + 1] == "\n":
+            st.odd = st.odd or w is not None or s[i - 1:i] not in ("", " ", "\t", "\n")  # G:line_break
             i += 2
             continue
         if c == "#" and w is None:
@@ -259,7 +277,7 @@ def tokenize(s):
         if c in ";|":  # G:chain_split
             endword(i)
             single_pipe = c == "|" and s[i + 1:i + 2] not in ("|", "&")
-            added = endcmd()
+            added = endcmd(s[i:i + 2])
             if single_pipe and added:
                 chain.append(len(st.cmds) - 1)   # a case pattern list is a | b | c)
             else:
@@ -270,6 +288,7 @@ def tokenize(s):
             continue
         if c == "&":
             if i + 1 < n and s[i + 1] == ">":
+                st.odd = st.odd or not REDIRECT.match(s, i)  # G:redirect_form
                 endword(i)
                 redir = True
                 i += 2
@@ -278,7 +297,7 @@ def tokenize(s):
                 continue
             if True:  # G:chain_split
                 endword(i)
-                endcmd()
+                endcmd(s[i:i + 2])
                 chain.clear()
                 i += 1
                 while i < n and s[i] in ";|&":
@@ -299,6 +318,7 @@ def tokenize(s):
                     hs = heredoc_start(s, i)
                     if hs is not None:
                         pending.append((hs[0], hs[1]))
+            st.odd = st.odd or not REDIRECT.match(s, i)  # G:redirect_form
             redir = True
             i += 1
             while i < n and s[i] in "<>&|-":
@@ -357,6 +377,7 @@ def tokenize(s):
                         refuse("refused: gh text: unparseable command (quote)")
                     e = s[i + 1]
                     if e == "\n":
+                        st.odd = True  # G:line_break
                         i += 2
                         continue
                     if e in '$\\"`':
@@ -381,7 +402,7 @@ def tokenize(s):
                         note_paren(st, s, i + 1, k)
                         i = k
                         continue
-                    if nx and (nx.isalnum() or nx in "_@*#?!$-{["):
+                    if nx and (nx.isalnum() or nx in "_@*#?!$-{[~=^+"):
                         x.dyn = True
                     x.text += d
                     i += 1
@@ -423,7 +444,7 @@ def tokenize(s):
                 x.text += s[i:j + 1]
                 i = j + 1
                 continue
-            if nx and (nx.isalnum() or nx in "_@*#?!$-{[\"'"):
+            if nx and (nx.isalnum() or nx in "_@*#?!$-{[~=^+\"'"):
                 x.dyn = True
             x.text += c
             i += 1
@@ -832,7 +853,30 @@ def parse_gh_call(ws):
 
 
 # ------------------------------------------------------------------ body files
-def read_body_file(path, surface, chain_has_cd):
+READER = re.compile(r"(head|tail)( -n ?[0-9]+| -[0-9]+)?")   # reads the pipe only, and writes no file
+PLAIN = re.compile(r"""(?!=)([\w./+@%,:!\]-]|(?<![=:])=|\$\Z|'[^']*'|\\.|"([^"\\$`]|\\.|\$(?=[\s"'%&),./:;<>|\\]))*")+""", re.S)   # a word that zsh and bash both take as written
+
+
+def lone_amp(st):  # in the call, or inside its substitutions
+    return st.background or any(lone_amp(tokenize(text)) for _, text in st.subs)
+
+
+def runs_alone(st, ws):  # the hook reads the file before the call runs, so gh comes first, with only head or tail piped after it; returns its redirect targets
+    words, redirs, op = st.runs[0]
+    if words is not ws:  # G:bodyfile_first
+        refuse("refused: gh text: body file, or a word that looks like its flag, with a command before the gh command; send the gh command in a call of its own")
+    if not all(PLAIN.fullmatch(w.raw) for w in ws + redirs):  # G:bodyfile_dyn
+        refuse("refused: gh text: body file, or a word that looks like its flag, with an expansion, a glob or a bare special character in the gh command; write the value out in single quotes")
+    if op[:1] == "|" and len(st.runs) > 1:  # G:bodyfile_reader
+        words, targets, after = st.runs[1]
+        if not targets and READER.fullmatch(" ".join(w.raw for w in words)):
+            op = after
+    if lone_amp(st) or not (op[:1] in ("", "\n", ";") or op in ("&&", "||")):  # G:bodyfile_beside
+        refuse("refused: gh text: body file, or a word that looks like its flag, with a pipe or a single & in the call; send the gh command alone, or add only | tail or | head")
+    return redirs
+
+
+def read_body_file(path, surface, chain_has_cd, redirs):
     if has_control(path) or path == "-" or path == "":
         refuse("refused: gh text: body file is not readable")
     if not path.startswith("/"):  # G:bodyfile_abs
@@ -847,6 +891,9 @@ def read_body_file(path, surface, chain_has_cd):
         refuse("refused: gh text: body file is missing")
     if not stat.S_ISREG(st1.st_mode):  # G:bodyfile_kind
         refuse("refused: gh text: body file is not a plain file")
+    for w in redirs:
+        if os.path.exists(w.text) and os.path.samefile(w.text, path):  # G:bodyfile_redirect
+            refuse("refused: gh text: a redirect target is the body file; use another file")
     if st1.st_mode & 0o022:  # G:bodyfile_kind
         refuse("refused: gh text: body file is group or world writable")
     if st1.st_size > FILE_CAP:  # G:bodyfile_kind
@@ -1031,6 +1078,8 @@ def main():
         refuse("refused: gh text: heredoc in a gh command")
     if st.paren:  # G:wrapper
         refuse("refused: gh text: grouping in a gh command")
+    if st.odd:  # G:redirect_form
+        refuse("refused: gh text: a redirect or a backslash at a line end in a form that is not read here; use > file, 2> file, 2>&1, &> file or a backslash outside quotes, each with a blank before it")
 
     calls = []
     analysed = 0
@@ -1052,6 +1101,7 @@ def main():
             c = parse_gh_call(ws[i + 1:])
             if c is not None:
                 c.prog = p
+                c.ws, c.named = ws, any(re.match("-+([acdefmprsw]*F|(body|notes)-file)", w.text) for w in ws)  # G:bodyfile_named  (the flag of a body file, or a word that looks like it, such as -cFix)
                 calls.append(c)
             # the words of this call are mention-tested below like every other word
             for w in ws[i + 1:]:
@@ -1069,7 +1119,7 @@ def main():
     pub = public_repo()
     gh_env = re.search(r"(?<![A-Za-z0-9_])GH_[A-Za-z0-9_]*", cmd, re.I) is not None
     for c in calls:
-        has_text = bool(c.fields or c.files)
+        has_text = bool(c.fields or c.named)
         if not has_text:
             continue
         if pub is None:  # G:public_repo_env
@@ -1103,8 +1153,11 @@ def main():
     for c in scan:
         fields.extend(c.fields)
     for c in scan:
+        redirs = runs_alone(st, c.ws) if c.named else []
+        for w in redirs:  # a relative target is resolved from the cwd of the call, or of the hook if the call names none
+            w.text = os.path.join(str(call.get("cwd") or ""), w.text)  # G:bodyfile_cwd
         for surface, path in c.files:
-            txt = read_body_file(path, surface, chain_has_cd)
+            txt = read_body_file(path, surface, chain_has_cd, redirs)
             fields.append((surface, txt))  # G:bodyfile_scan
     scan_fields(fields)
 
