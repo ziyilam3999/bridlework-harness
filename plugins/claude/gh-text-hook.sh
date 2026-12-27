@@ -78,6 +78,7 @@ class Parsed(object):
         self.subs = []        # (kind, text): "cmd" = the inside of $(..), backticks, <(..); "nest" = a group whose commands are not run
         self.pats = set()     # indexes into cmds of case-pattern words (the words before an unmatched ")")
         self.runs = []        # (words, redirect target words, up to 2 characters from the operator that ends it); a bare redirect too
+        self.odd = False      # a redirect outside a substitution that zsh and bash may read in different ways
         self.background = False   # a lone & (or zsh &! and &|) outside a substitution
 
 
@@ -218,8 +219,9 @@ def tokenize(s):
             if redir:
                 redir = False
                 redirs.append(w)
-            elif w.raw.isdigit() and end < n and s[end] in "<>":
-                pass  # a file descriptor prefix such as the 2 of 2>&1
+                st.odd = st.odd or re.match("-.", w.raw) is not None  # G:dash_target  (bash reads >&-x as >&- and the word x; > -x is taken as odd too)
+            elif w.raw.isdigit() and end < n and s[end] in "<>":  # a file descriptor prefix such as the 2 of 2>&1
+                st.odd = st.odd or re.fullmatch("[0-9]", w.raw) is None  # G:fd_number  (12> : zsh reads a word, bash a file number)
             else:
                 cur.append(w)
             w = None
@@ -311,14 +313,14 @@ def tokenize(s):
                     hs = heredoc_start(s, i)
                     if hs is not None:
                         pending.append((hs[0], hs[1]))
-            redir = True
+            redir, start = True, i
             i += 1
             while i < n and s[i] in "<>&|-":
                 if s[i] == "-" and not (i > 0 and s[i - 1] == "<"):
                     break
-                if s[i] in "&|" and s[i - 1] == "-":  # G:redirect_dash  (in <-& the & ends the command)
-                    break
                 i += 1
+            plain = re.fullmatch(r"<[&>]?|>>?&?\|?", s[start:i]) and not re.match("<[0-9]", s[start:i + 1])
+            st.odd = st.odd or not plain  # G:odd_redirect  (such as <-&, the zsh globs b.md<1-9> and b.md<->, or a < that touches a digit)
             continue
         if c == "(" and w is not None and s[i + 1:i + 2] != ")":  # G:glued_paren
             # a "(" touching a word is part of that word: a zsh glob group (g(h|x), /abs/(g)h) or an array value (a=(b c))
@@ -847,25 +849,25 @@ def parse_gh_call(ws):
 
 # ------------------------------------------------------------------ body files
 READER = re.compile(r"(head|tail)( -n ?[0-9]+| -[0-9]+)?")   # reads the pipe only, and writes no file
+PLAIN = re.compile(r"""(?![=!])([A-Za-z0-9_./+@%,:!-]|(?<![=:])=|'[^']*'|\\.|"([^"\\$`]|\\.|\$(?=[\s"'%&),./:;<>|]|\\[^\n]))*")+""", re.S)   # a word that zsh and bash both take as written
 
 
 def lone_amp(st):  # in the call, or inside its substitutions
     return st.background or any(lone_amp(tokenize(text)) for _, text in st.subs)
 
 
-def runs_alone(st, ws):
-    """The hook reads the file before the call runs, so gh comes first, with only head or tail piped after it. Returns its redirect targets."""
+def runs_alone(st, ws):  # the hook reads the file before the call runs, so gh comes first, with only head or tail piped after it; returns its redirect targets
     words, redirs, op = st.runs[0]
     if words is not ws:  # G:bodyfile_first
-        refuse("refused: gh text: body file with a command before the gh command; send the gh command in a call of its own")
-    if any(w.dyn or (is_assign(w) and re.search("[=:]~", w.raw)) for w in ws + redirs):  # G:bodyfile_dyn
-        refuse("refused: gh text: body file with an expansion, a glob or a ~ in the gh command; write the value out")
+        refuse("refused: gh text: body file, or a word that looks like its flag, with a command before the gh command; send the gh command in a call of its own")
+    if not all(PLAIN.fullmatch(w.raw) for w in ws + redirs):  # G:bodyfile_dyn
+        refuse("refused: gh text: body file, or a word that looks like its flag, with an expansion, a glob or a bare special character in the gh command; write the value out in single quotes")
     if op[:1] == "|" and len(st.runs) > 1:  # G:bodyfile_reader
         words, targets, after = st.runs[1]
         if not targets and READER.fullmatch(" ".join(w.raw for w in words)):
             op = after
     if lone_amp(st) or not (op[:1] in ("", "\n", ";") or op in ("&&", "||")):  # G:bodyfile_beside
-        refuse("refused: gh text: body file with a pipe or a single & in the call; send the gh command alone, or add only | tail or | head")
+        refuse("refused: gh text: body file, or a word that looks like its flag, with a pipe or a single & in the call; send the gh command alone, or add only | tail or | head")
     return redirs
 
 
@@ -885,9 +887,8 @@ def read_body_file(path, surface, chain_has_cd, redirs):
     if not stat.S_ISREG(st1.st_mode):  # G:bodyfile_kind
         refuse("refused: gh text: body file is not a plain file")
     for w in redirs:
-        # zsh reads >! as one operator, so a target that starts with ! is refused
-        if w.raw[:1] == "!" or (os.path.exists(w.text) and os.path.samefile(w.text, path)):  # G:bodyfile_redirect
-            refuse("refused: gh text: a redirect target is the body file or starts with !; use another file")
+        if os.path.exists(w.text) and os.path.samefile(w.text, path):  # G:bodyfile_redirect
+            refuse("refused: gh text: a redirect target is the body file; use another file")
     if st1.st_mode & 0o022:  # G:bodyfile_kind
         refuse("refused: gh text: body file is group or world writable")
     if st1.st_size > FILE_CAP:  # G:bodyfile_kind
@@ -1072,6 +1073,8 @@ def main():
         refuse("refused: gh text: heredoc in a gh command")
     if st.paren:  # G:wrapper
         refuse("refused: gh text: grouping in a gh command")
+    if st.odd:  # G:odd_redirect
+        refuse("refused: gh text: a redirect that zsh and bash may read in different ways; use a plain one such as > /tmp/log or 2>&1")
 
     calls = []
     analysed = 0
@@ -1093,7 +1096,7 @@ def main():
             c = parse_gh_call(ws[i + 1:])
             if c is not None:
                 c.prog = p
-                c.ws = ws
+                c.ws, c.named = ws, any(re.match("-+([acdefmprsw]*F|(body|notes)-file)", w.text) for w in ws)  # G:bodyfile_named  (the flag of a body file, or a word that looks like it, such as -cFix)
                 calls.append(c)
             # the words of this call are mention-tested below like every other word
             for w in ws[i + 1:]:
@@ -1111,7 +1114,7 @@ def main():
     pub = public_repo()
     gh_env = re.search(r"(?<![A-Za-z0-9_])GH_[A-Za-z0-9_]*", cmd, re.I) is not None
     for c in calls:
-        has_text = bool(c.fields or c.files)
+        has_text = bool(c.fields or c.named)
         if not has_text:
             continue
         if pub is None:  # G:public_repo_env
@@ -1145,7 +1148,7 @@ def main():
     for c in scan:
         fields.extend(c.fields)
     for c in scan:
-        redirs = runs_alone(st, c.ws) if c.files else []
+        redirs = runs_alone(st, c.ws) if c.named else []
         for w in redirs:  # a relative target is resolved from the cwd of the call, or of the hook if the call names none
             w.text = os.path.join(str(call.get("cwd") or ""), w.text)  # G:bodyfile_cwd
         for surface, path in c.files:
