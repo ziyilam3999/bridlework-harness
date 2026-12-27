@@ -446,7 +446,7 @@ def build_dist(repo):
     return rc, dist
 
 
-# Stand-in engines for the extra-engine checks: the header bytes of a target, then zero padding; write_file gives them mode 0644.
+# Stand-in engines for the extra-engine checks: the header bytes of a target, then zero padding; write_file's default mode is 0644.
 MAX_ENGINE = 64 * 1024 * 1024
 
 
@@ -466,7 +466,7 @@ def write_file(data, mode=0o644):
 
 
 def build_args(repo, *args):
-    """(rc, stdout, stderr)."""
+    """Run ci/release-build.sh in a scratch repo with these arguments; (rc, stdout, stderr)."""
     p = subprocess.run(["sh", "ci/release-build.sh"] + list(args), cwd=repo, env=base_env({"GITHUB_REF": "refs/tags/" + TAG}),
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
