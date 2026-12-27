@@ -20,7 +20,13 @@ The release notes are a fixed template. The tarballs are reproducible: the same 
        git tag -a vX.Y.Z -m vX.Y.Z
        git push origin vX.Y.Z
 
-Only strict `vX.Y.Z` tags start the job (no pre-release suffix).
+Only strict `vX.Y.Z` tags publish (no pre-release suffix).
+
+## Rehearsal
+
+Before tagging, run the `release` workflow by hand on `master` (Actions, `release`, Run workflow). It runs `mac` and `scan` with
+the real list, takes the version from `plugin.json`, and skips `publish`: no tag, no release, no draft. The packed files stay on
+the run page after a clean scan, as in a release run, and a signed-in GitHub user can download them there.
 
 ## What the job checks
 
