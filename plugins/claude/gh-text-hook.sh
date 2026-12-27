@@ -855,7 +855,7 @@ def runs_alone(st, ws):
     if words is not ws:  # G:bodyfile_first
         refuse("refused: gh text: body file with a command before the gh command; send the gh command in a call of its own")
     if any(w.dyn or (is_assign(w) and re.search("[=:]~", w.raw)) for w in ws + redirs):  # G:bodyfile_dyn
-        refuse("refused: gh text: body file with an expansion or a glob in the gh command; write the value out")
+        refuse("refused: gh text: body file with an expansion, a glob or a ~ in the gh command; write the value out")
     if op[:1] == "|" and len(st.runs) > 1:  # G:bodyfile_reader
         words, targets, after = st.runs[1]
         if not targets and READER.fullmatch(" ".join(w.raw for w in words)):
@@ -1142,7 +1142,7 @@ def main():
         fields.extend(c.fields)
     for c in scan:
         redirs = runs_alone(st, c.ws) if c.files else []
-        for w in redirs:  # a relative target is read from the folder of the call
+        for w in redirs:  # a relative target is resolved from the cwd of the call, or of the hook if the call names none
             w.text = os.path.join(str(call.get("cwd") or ""), w.text)  # G:bodyfile_cwd
         for surface, path in c.files:
             txt = read_body_file(path, surface, chain_has_cd, redirs)
