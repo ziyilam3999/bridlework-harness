@@ -343,7 +343,7 @@ ac07_body_file() {
   fi
 }
 
-# ---------------------------------------------------------------- a body file goes with a gh command that nothing runs before or beside
+# ---------------------------------------------------------------- AC 7, what stands before or beside a gh command with a body file
 ac07_body_file_alone() {
   new_world; mkfiles
   local b=$IN/clean.txt g w r
@@ -361,6 +361,8 @@ echo sent
   ok twin-pipe-tail-n "$g | tail -n 3; echo \$?"
   ok twin-pipe-bare "$g |& tail"
   ok twin-pipe-head "$g | head -20 && $w"
+  ok twin-pipe-tail-forty "$g | tail -n 40"
+  ok twin-then-own-pipe "$g; tail -1 | cat"
   ok twin-comment-before "# note
 $g"
   ok twin-assign "X=1 $g"
@@ -379,7 +381,7 @@ $g" "$r"
   no before-bare-redirect "< '$IN/marker.txt' > '$b'; $g" "$r"
   no before-other-gh "gh pr view 1 > '$b'; $g" "$r"
   no before-notes-file "$w; gh release create v1 --title T --notes-file '$b'" "$r"
-  r="command beside"
+  r="a pipe or a single &"
   no beside-pipe "$g | $w" "$r"
   no beside-pipe-both "$g |& $w" "$r"
   no beside-pipe-nothing "$g |" "$r"
@@ -388,6 +390,9 @@ $g" "$r"
   no beside-tail-pipe "$g | tail -1 | $w" "$r"
   no beside-tail-amp "$g | tail -1 & $w" "$r"
   no beside-tail-file "$g | tail -1 '$b'" "$r"
+  no beside-pipe-count-word "$g | tail -n x" "$r"
+  no beside-pipe-count-plus "$g | tail -n +2" "$r"
+  no beside-pipe-follow "$g | tail -f" "$r"
   no beside-pipe-redirect "$g | > '$b'" "$r"
   no beside-dash-amp "$g <-& sync" "$r"
   no beside-dash-pipe "$g <-| sync" "$r"
@@ -400,6 +405,8 @@ $g" "$r"
   no expansion-redirect "$g > \$($w; echo /dev/null)" "$r"
   no expansion-procsub "$g 2> >($w)" "$r"
   no expansion-redirect-variable "$g > \$LOG" "$r"
+  no expansion-redirect-glob "$g > '$IN'/clean.*" "$r"
+  no expansion-assign-tilde "X=~ $g" "$r"
   r="redirect target"
   no redirect-onto-body "$g > '$b'" "$r"
   no redirect-append "$g 2>> '$b'" "$r"
@@ -407,10 +414,12 @@ $g" "$r"
   no redirect-zsh-clobber "gh pr comment -F '$b' >! '$b'" "$r"
   no redirect-zsh-clobber-glued "$g >!'$b'" "$r"
   ln "$b" "$IN/hard.txt"; no redirect-hard-link "$g > '$IN/hard.txt'" "$r"
+  printf '{"tool_name":"Bash","cwd":"%s","tool_input":{"command":"%s"}}' "$IN" "$(json_str "$g > clean.txt")" > "$W/in.json"
+  SINKN=0; run_hook_file "$W/in.json"; expect_refuse redirect-relative "$r"
   no stdin-attached "gh pr comment 1 --body-file=-" stdin
 }
 
-# ---------------------------------------------------------------- a call that takes too long to read
+# ---------------------------------------------------------------- AC 20, a long call, and a call over the time budget
 ac20_slow_call() {
   new_world
   local n; n=$(command grep -E '^CALL_BUDGET = [0-9]+$' "$HOOK_SRC" | sed 's/.*= //')
@@ -419,6 +428,7 @@ ac20_slow_call() {
   SINKN=0; run_hook_file "$W/long"; expect_allow long-call
   sed 's/^CALL_BUDGET = .*/CALL_BUDGET = 1/' "$HOOK_SRC" > "$EXT/hook.sh"
   run_hook_file "$W/long"; expect_refuse long-call-over-the-budget "internal error"
+  trap '' ALRM; run_hook_file "$W/long"; trap - ALRM; expect_refuse long-call-alarm-ignored "internal error"
 }
 
 # ---------------------------------------------------------------- AC 8

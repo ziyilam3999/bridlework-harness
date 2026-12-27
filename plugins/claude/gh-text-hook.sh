@@ -34,6 +34,7 @@ import json, os, re, signal, stat, subprocess, sys, time
 
 START = time.monotonic()
 CALL_BUDGET = 20
+signal.signal(signal.SIGALRM, signal.SIG_DFL)  # G:slow_call  (an ignored alarm is inherited)
 signal.alarm(CALL_BUDGET)  # G:slow_call  (the default action ends the process, and the shell part below refuses)
 STDIN_CAP = 1024 * 1024
 FIELD_CAP = 8
@@ -76,8 +77,8 @@ class Parsed(object):
         self.paren = False
         self.subs = []        # (kind, text): "cmd" = the inside of $(..), backticks, <(..); "nest" = a group whose commands are not run
         self.pats = set()     # indexes into cmds of case-pattern words (the words before an unmatched ")")
-        self.runs = []        # (words, redirect target words, the operator that ends it) of each command, a bare redirect too
-        self.background = False   # a lone & (or zsh &! and &|) anywhere
+        self.runs = []        # (words, redirect target words, up to 2 characters from the operator that ends it); a bare redirect too
+        self.background = False   # a lone & (or zsh &! and &|) outside a substitution
 
 
 def heredoc_start(s, i):
@@ -849,18 +850,18 @@ READER = re.compile(r"(head|tail)( -n ?[0-9]+| -[0-9]+)?")   # reads the pipe on
 
 
 def runs_alone(st, ws):
-    """The file is read here, before the call runs: nothing in the call may change it before gh reads it."""
+    """The hook reads the file before the call runs, so gh comes first, with only head or tail piped after it. Returns its redirect targets."""
     words, redirs, op = st.runs[0]
     if words is not ws:  # G:bodyfile_first
         refuse("refused: gh text: body file with a command before the gh command; send the gh command in a call of its own")
-    if any(w.dyn for w in ws + redirs):  # G:bodyfile_dyn
-        refuse("refused: gh text: body file with an expansion in the gh command; write the value out")
+    if any(w.dyn or (is_assign(w) and re.search("[=:]~", w.raw)) for w in ws + redirs):  # G:bodyfile_dyn
+        refuse("refused: gh text: body file with an expansion or a glob in the gh command; write the value out")
     if op[:1] == "|" and len(st.runs) > 1:  # G:bodyfile_reader
         words, targets, after = st.runs[1]
         if not targets and READER.fullmatch(" ".join(w.raw for w in words)):
             op = after
     if st.background or not (op[:1] in ("", "\n", ";") or op in ("&&", "||")):  # G:bodyfile_beside
-        refuse("refused: gh text: body file with a command beside the gh command; send it alone, or with | tail or | head")
+        refuse("refused: gh text: body file with a pipe or a single & in the call; send the gh command alone, or add only | tail or | head")
     return redirs
 
 
@@ -880,9 +881,9 @@ def read_body_file(path, surface, chain_has_cd, redirs):
     if not stat.S_ISREG(st1.st_mode):  # G:bodyfile_kind
         refuse("refused: gh text: body file is not a plain file")
     for w in redirs:
-        # zsh reads >! as one operator, so a target that starts with ! is not judged
+        # zsh reads >! as one operator, so a target that starts with ! is refused
         if w.raw[:1] == "!" or (os.path.exists(w.text) and os.path.samefile(w.text, path)):  # G:bodyfile_redirect
-            refuse("refused: gh text: body file is a redirect target; send the output to another file")
+            refuse("refused: gh text: a redirect target is the body file or starts with !; use another file")
     if st1.st_mode & 0o022:  # G:bodyfile_kind
         refuse("refused: gh text: body file is group or world writable")
     if st1.st_size > FILE_CAP:  # G:bodyfile_kind
@@ -1141,6 +1142,8 @@ def main():
         fields.extend(c.fields)
     for c in scan:
         redirs = runs_alone(st, c.ws) if c.files else []
+        for w in redirs:  # a relative target is read from the folder of the call
+            w.text = os.path.join(str(call.get("cwd") or ""), w.text)  # G:bodyfile_cwd
         for surface, path in c.files:
             txt = read_body_file(path, surface, chain_has_cd, redirs)
             fields.append((surface, txt))  # G:bodyfile_scan
