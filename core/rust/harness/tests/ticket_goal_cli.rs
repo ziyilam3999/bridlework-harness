@@ -920,7 +920,8 @@ fn intake_cmd(fx: &Fx, store: &Path, ticket: &Path, before: Option<&Path>) -> St
 /// Each intake exits 0 with the ok line or 1 with exactly `goal: closed`, none exits 2, and an intake after the close exits 1.
 ///
 /// The test holds the exclusive lock of the store itself while the children start, as the reword race does: an intake that reads the
-/// store without the shared lock is done while that lock is held, which is red here.
+/// store without the shared lock is done while that lock is held, which is red here. The store is copied before the children start,
+/// so bytes that a child wrote before it queued for the lock differ from the copy, which is red here too.
 #[test]
 fn race() {
     // used only off Linux, where the test cannot see who waits for the lock
@@ -941,9 +942,9 @@ fn race() {
         // another process holds the exclusive lock of the store: this one
         let holder = fs::OpenOptions::new().read(true).append(true).open(&store).unwrap();
         holder.lock().unwrap();
+        let copy = fs::read(&store).unwrap();
         let mut kids = spawn_together(&flag, &scripts);
         lock_queue::wait_until_queued(&mut kids, &store, HOLD, &format!("round {round}"));
-        let copy = fs::read(&store).unwrap();
         assert_eq!(fs::read(&store).unwrap(), copy, "round {round}: a child wrote while another process held the exclusive lock of the store");
         holder.unlock().unwrap();
         drop(holder);
