@@ -123,7 +123,7 @@ Expected: exit 0; `6`
 
 To load the plugin in Claude Code, start it with `claude --plugin-dir "$PREFIX/plugins/claude"` (there is no marketplace
 manifest yet). That line is **not run by the guide test**, because Claude Code is interactive. The
-next steps run the hook the way `hooks.json` registers it, so you see what Claude Code would see.
+next steps run the path hook and the completion hook the way `hooks.json` registers them, so you see what Claude Code would see.
 
 ## Load the guard hooks for one session
 
@@ -147,6 +147,7 @@ The hooks read these variables. Each is an absolute path, except `HARNESS_REPO_M
 - `HARNESS_SCOPE_FILE`: the list of paths the ticket may edit. The path hook reads it. The file lies outside the repository.
   Its first line is `ticket=` and the ticket's id; each further line is one path from the top of the repository, and a path
   that ends in `/` is a whole folder. A wildcard such as `*` does not work: with one in the list, each edit is refused.
+  A blank line or a line that starts with `#` is skipped.
 - `HARNESS_RESULT_DIR`: the result folder. The completion hook reads it.
 - `HARNESS_CAPS_DIR`: the caps folder. The completion hook reads it.
 - `HARNESS_PRIVACY_LIST`: the deny list for text sent to GitHub. The `gh` text hook reads it.
@@ -195,7 +196,7 @@ Take the ticket in.
 Expected: exit 0
 
 Ask the path hook about an edit of the listed file, then of another file. This is the command `hooks.json` registers for the
-edit tools. It allows the first and refuses the second.
+edit tools, with the plugin root filled in. It allows the first and refuses the second.
 
 <!-- step: hook-edit-listed -->
 ```sh
