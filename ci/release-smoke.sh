@@ -35,6 +35,10 @@ LINUX = "x86_64-unknown-linux-gnu"
 MAC = "aarch64-apple-darwin"
 REPO = "example-owner/example-repo"
 MAX_COPY = 5000                      # bound on files copied into a scratch repo (fail closed past it)
+# The scan job's build line: an older Linux image, only core/rust mounted, no network.
+OLD_LINUX_BUILD = ('docker run --rm --network none -e RUSTUP_TOOLCHAIN=1.99.1 -v "$GITHUB_WORKSPACE/core/rust:/src" -w /src '
+                   'rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd'
+                   ' cargo build --release --locked --offline')
 
 fails = 0
 oks = 0
@@ -415,7 +419,8 @@ def run_graph(wfpath, repo, secret=LIST, ref="refs/tags/" + TAG, hook=None, no_e
                 if s["run"] is None:
                     raise Setup("step without run or uses")
                 if s["name"] == "Build engine":
-                    if s["run"].strip() != "cargo build --release --locked" or s["wd"] != "core/rust":
+                    want = ("cargo build --release --locked", "core/rust") if jid == "mac" else (OLD_LINUX_BUILD, None)
+                    if (s["run"].strip(), s["wd"]) != want:
                         raise Setup("Build engine step changed")
                     if jid == "mac":
                         e = os.path.join(pub, "core", "rust", "target", "release")
@@ -575,7 +580,7 @@ def arm_static():
         'sh ci/release-build.sh "$ref" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"'])
     # a run line can reach the file without its folder name (a glob), so the commands read from the job's steps are compared with a list
     check("static-scan-runs-these-lines-only", [l for s in scan["steps"] for l in (s["run"] or "").splitlines()] == [
-        "cargo build --release --locked", '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
+        OLD_LINUX_BUILD, '(cd "$RUNNER_TEMP/mac-engine" && sha256sum -c SHA256SUMS)',
         "ref=$GITHUB_REF",
         'if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then',
         "  tag=v$(python3 -I -c 'import json; print(json.load(open(\"plugins/claude/.claude-plugin/plugin.json\"))[\"version\"])')",
@@ -584,6 +589,11 @@ def arm_static():
         "fi",
         'sh ci/release-build.sh "$ref" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/mac-engine/harness"',
         'sh ci/privacy-release-artifacts.sh "$RUNNER_TEMP/dist"'])
+    build = step(wf, "scan", "Build engine")["run"] or ""
+    pin = open(os.path.join(ROOT, "core", "rust", "rust-toolchain.toml"), encoding="utf-8").read()
+    nums = [re.findall(r" rust:([0-9.]+)-", build), re.findall(r" RUSTUP_TOOLCHAIN=(\S+)", build),
+            re.findall(r'^channel = "([^"]+)"$', pin, re.M)]
+    check("static-scan-image-toolchain-and-pin-name-one-rust", len(nums[0]) == 1 and nums[0] == nums[1] == nums[2])
     check("static-scan-needs-mac", scan["props"].get("needs") == "mac")
     check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Download", "Build release", "Scan", "Upload"])
     allsec = [(jid, s["name"]) for jid, j in jobs.items() for s in j["steps"] if "secrets." in s["text"]]
