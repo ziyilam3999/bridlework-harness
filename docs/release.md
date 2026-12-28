@@ -39,6 +39,8 @@ The `scan` job refuses (and nothing is published) when any of these holds:
 - the tag is not strict semver, or differs from the Cargo package version or the `plugin.json` version;
 - `harness plugin check` fails;
 - the Mac engine does not match its checksum, or its file header names the same target as the Linux engine or an unknown one;
+- a Linux engine needs a newer glibc than the one `docs/install.md` names (a weak version need is not counted), its needs are
+  missing, unreadable or over 1000, or the guide does not name one such number;
 - the privacy scan (`ci/privacy-release-artifacts.sh`) finds anything in a file name or in the content of any dist file or
   tarball member, or the list secret is missing or blank.
 
