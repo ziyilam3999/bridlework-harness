@@ -10,9 +10,9 @@
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
 #          and nine runs of the arm real behind a stand-in curl.
-# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block);
-#          it ends at the first step that fails its Expected: line,
-#          in a new HOME under a scratch folder, against the public addresses the guide names. It builds nothing and runs the downloaded
+# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
+#          in a new HOME under a scratch folder, against the public addresses the guide names. No block runs after the first one that
+#          fails its Expected: line or ends the shell. It builds nothing and runs the downloaded
 #          release; with no release, on a machine the guide supports and with the tools of prereqs present, the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
 # The fixture git identity and the planted HARNESS_ value are built at run time; a home path is never typed.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check holds, 1 otherwise, 2 on setup error.
@@ -336,7 +336,6 @@ def feed(args, d, drv, sel):
     return sent
 
 
-
 def expect(exp, rc, text):
     m = re.search(r"\bexit (\d+)", exp)
     want = int(m.group(1)) if m else 0
@@ -476,7 +475,7 @@ def arm_planted():
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
     check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
-    # (k) the arm real through main, with curl replaced: a stand-in curl first in PATH serves the public addresses from a dist and logs each one it is asked
+    # (k) the arm real through main, with stand-ins for curl and tar first in PATH: curl serves the public addresses from a dist and logs each one it is asked; tar logs each call and runs the real tar
     rel = "https://github.com/ziyilam3999/bridlework-harness/releases/download/v" + OLD + "/"
     addrs = [rel + "bridlework-harness-claude-plugin-%s.tar.gz" % OLD, rel + "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE),
              rel + "SHA256SUMS", "https://github.com/ziyilam3999/bridlework-harness/archive/refs/tags/v" + OLD + ".tar.gz"]
@@ -487,7 +486,7 @@ def arm_planted():
     b = bytearray(open(p, "rb").read())
     b[len(b) // 2] ^= 0xFF
     open(p, "wb").write(bytes(b))
-    short = os.path.join(S, "kshort")   # SHA256SUMS without the plugin's line: sha256 -c still exits 0, with one OK
+    short = os.path.join(S, "kshort")   # SHA256SUMS without the plugin's line: sha256 -c --ignore-missing exits 0, with one OK
     shutil.copytree(D0, short)
     with open(os.path.join(D0, "SHA256SUMS"), encoding="utf-8") as fh:
         kept = [l for l in fh if "claude-plugin" not in l]
@@ -547,7 +546,7 @@ def arm_planted():
 
 # ------------------------------------------------------------------ real
 def arm_real():
-    """The guide's step blocks from prereqs to status, as docs/install.md holds them. The scratch folder holds the step files and the new HOME the blocks run with."""
+    """The guide's step blocks from prereqs to status, as docs/install.md holds them, up to the first one that fails. The scratch folder holds the step files and the new HOME the blocks run with."""
     global S, TRIPLE
     S = tempfile.mkdtemp(prefix="install-guide-real-")
     u = os.uname()
