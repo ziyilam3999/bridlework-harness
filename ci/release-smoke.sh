@@ -649,6 +649,72 @@ def arm_lint():
         rc, out = lint_on(t, fname)
         check("lint-refused:%s" % name, rc == 1 and (rule is None or (":" + rule) in out))
     arm_lint_release_jobs(text)
+    arm_lint_top_and_reading(text)
+
+
+def arm_lint_top_and_reading(text):
+    """The first lines of release.yml, its quote signs, the characters a workflow may hold, and a workflow file that cannot be read."""
+    on, tags = "  workflow_dispatch:\n", "    tags: ['v[0-9]+.[0-9]+.[0-9]+']\n"
+    top = text[:text.index("\njobs:\n")]
+    # (label, text, a line refused as release-top; "" stands for the last line)
+    for label, t, at in (("branch-push", mutate(text, tags, tags + "    branches: [master]\n"), "    branches: [master]"),
+                         ("another-event", mutate(text, on, on + "  workflow_call:\n"), "  workflow_call:"),
+                         ("wider-tags", mutate(text, tags, "    tags: ['v*']\n"), "    tags: ['v*']"),
+                         ("wrong-indent", mutate(text, on, "   workflow_dispatch:\n"), "   workflow_dispatch:"),
+                         ("second-on-at-the-end", text + "on: push\n", "on: push"),
+                         ("second-key-true-at-the-end", text + "true: push\n", "true: push"),
+                         ("tab-at-the-left-edge", text + "\ton: push\n", "\ton: push"),
+                         ("inside-a-quoted-name", mutate(text, "name: release\n", 'name: "x\n').replace(on, on + '  # "\ntrue: push\n'), 'name: "x'),
+                         ("cut-short", top + "\n", ""),
+                         ("swapped", mutate(text, "  push:\n" + tags, tags + "  push:\n"), tags[:-1])):
+        rc, out = lint_on(t)
+        check("lint-refused:top-%s" % label, rc == 1 and "release.yml:%d:release-top" % (t.split("\n").index(at) + 1 if at else len(t.split("\n"))) in out.split("\n"))
+    rc, out = lint_on(mutate(text, on, "  push:\n"))
+    check("lint-refused:top-repeated", rc == 1 and "release.yml:%d:release-top" % (text.split("\n").index(on[:-1]) + 1) in out.split("\n"))
+    rc, out = lint_on(text + "on: push\ntrue: push\n")
+    check("lint-refused:top-two-lines", {"release.yml:%d:release-top" % (len(text.split("\n")) + i) for i in (0, 1)} <= set(out.split("\n")))
+    rc, out = lint_on(mutate(text, "  push:\n", "\n  # note\n  push: # note\n"))
+    check("lint-top-with-comments-and-blank-lines-clean", rc == 0)
+    env, up = "    environment: release\n", "          name: release-dist\n          path: ${{ runner.temp }}/dist\n"
+    key, sha = "          HARNESS_PRIVACY_LIST_SECRET: ${{ secrets.PRIVACY_LIST }}\n", "          shasum -a 256 harness > SHA256SUMS\n"
+    for label, a, b, at in (("open-in-a-step-value", up, up + '          x: "\n', '          x: "'), ("single", env, "    environment: 'release'\n", "    environment: 'release'"),
+                            ("after-a-run-block", "      - name: Scan\n", "      - name: 'Scan          x\n", "      - name: 'Scan          x"),
+                            ("in-a-one-line-run", "        run: sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh \"$RUNNER_TEMP/dist\""),
+                            ("in-another-block", up, up + '          x: |\n            \"\n', '            "'),
+                            ("key-after-a-run-block", sha, sha + "        shell: 'bash'\n", "        shell: 'bash'"),
+                            ("in-a-deeper-run", key, key + "          run: a 'b'\n", "          run: a 'b'"),
+                            ("in-a-deeper-block", up, up + '          run: |\n          x: "\n', '          x: "'),
+                            ("after-a-longer-run-line", up, up + '        run: |-\n          x: "\n', '          x: "')):
+        t = mutate(text, a, b)
+        rc, out = lint_on(t)
+        check("lint-refused:quote-%s" % label, rc == 1 and "release.yml:%d:release-quote" % (t.split("\n").index(at) + 1) in out.split("\n"))
+    rc, out = lint_on(mutate(text, "          cd release-dist\n", "\n          echo \"x\"\n          cd release-dist\n"))
+    check("lint-quote-after-a-blank-line-in-a-run-block-clean", rc == 0)
+    rc, out = lint_on(mutate(text, env, env[:-1] + " # it's\n"))
+    check("lint-quote-in-a-comment-clean", rc == 0)
+    other = "name: x\npermissions:\n  contents: read\n"
+    for ch in "\x00\x0b\x1f\x7f\x85\xa0\u00e9\u2028\u2029\u3000\ufeff":
+        for fname, t in (("release.yml", mutate(text, "    environment: release\n", "    environment: release" + ch + "# x\n")), ("other.yml", other + "# a" + ch + "b\n")):
+            at = t[:t.index(ch)].count("\n") + 1
+            rc, out = lint_on(t, fname)
+            check("lint-refused:odd-character-%04x-%s" % (ord(ch), fname), rc == 1 and "%s:%d:odd-character" % (fname, at) in out.split("\n"))
+    rc, out = lint_on("\ufeff" + (other + "# a\tb ~\n").replace("\n", "\r\n"), "other.yml")
+    check("lint-tab-crlf-and-a-leading-mark-clean", rc == 0)
+    rc, out = lint_on(other.replace("\n", "\r"), "other.yml")
+    check("lint-lone-cr-clean", rc == 0)
+    p = os.path.join(tempfile.mkdtemp(dir=TMP), "other.yml")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(other)
+    os.chmod(p, 0)
+    for label, args in (("", [p]), ("-print-skeleton", ["--print-skeleton", p])):
+        r = subprocess.run(["sh", LINT] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base_env())
+        # root can read the file all the same, so for root this check passes without testing anything
+        check("lint-unreadable-file-exit-2" + label, os.geteuid() == 0 or (r.returncode == 2 and r.stderr == b"workflow-lint: unreadable file\n"))
+    p = os.path.join(tempfile.mkdtemp(dir=TMP), "other.yml")
+    os.mkdir(p)
+    for label, args in (("", [p]), ("-print-skeleton", ["--print-skeleton", p])):
+        r = subprocess.run(["sh", LINT] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base_env())
+        check("lint-folder-exit-2" + label, r.returncode == 2 and r.stderr == b"workflow-lint: unreadable file\n")
 
 
 def arm_lint_release_jobs(text):
