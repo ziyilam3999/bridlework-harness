@@ -24,7 +24,7 @@ ARM = sys.argv[2] if len(sys.argv) > 2 else ""
 ARMS = ("static", "run", "planted", "real", "all")
 MAX_COPY = 5000
 MAX_GUIDE = 200000
-IDS = ("prereqs vars download verify install overlay plugin setup intake workspace-create hook-before gate-wrong hook-wrong "
+IDS = ("prereqs vars download verify install overlay plugin setup intake hook-edit-listed hook-edit-other workspace-create hook-before gate-wrong hook-wrong "
        "gate-right hook-right status upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status source-build").split()
 MAIN = IDS[:-1]
 REAL = IDS[:IDS.index("status") + 1]
@@ -96,8 +96,8 @@ def static_checks(text, readme):
     res.append(("static-vars-has-literal-triple", all("TRIPLE=" + t in vb for t in TRIPLES.values()), "vars block lacks a literal TRIPLE= value"))
     others = [i for i, b in blocks.items() if i != "vars" and any(t in b for t in TRIPLES.values())]
     res.append(("static-triple-only-in-vars", not others, "also in %s" % others))
-    res.append(("static-plugin-exports-five", all(("export " + v + "=") in blocks.get("plugin", "") for v in
-               ("HARNESS_BIN", "HARNESS_TICKET_FILE", "HARNESS_REPO_MAP", "HARNESS_RESULT_DIR", "HARNESS_CAPS_DIR"))))
+    res.append(("static-plugin-exports-six", all(("export " + v + "=") in blocks.get("plugin", "") for v in
+               ("HARNESS_BIN", "HARNESS_TICKET_FILE", "HARNESS_SCOPE_FILE", "HARNESS_REPO_MAP", "HARNESS_RESULT_DIR", "HARNESS_CAPS_DIR"))))
     res.append(("static-expected-nonempty", all(s[2].strip() for s in steps)))
     badnet = []
     for i, b, _ in steps:
