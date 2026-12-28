@@ -5,7 +5,7 @@
 # the step's own `env:` values. The job graph (which job waits for which) is READ FROM .github/workflows/release.yml; the driver
 # never hard-codes "publish after scan". Checkout, Build engine, Upload and Download are stood in for (scratch repo, a copy of the
 # built engine, the artifacts copied across). `gh` is a stub on PATH that records its argv to a marker file.
-# Job `mac` is stood in for too: its check runs on a script engine under a `codesign` stub, and it hands on header bytes of the
+# Job `mac` is stood in for too: its check runs on a script engine under a `codesign` stub, and it hands on a stand-in for the
 # engine the host does not build. The smoke therefore runs on Linux x86_64 or an Apple chip Mac.
 # The extra-engine checks call ci/release-build.sh directly, with stand-in engines.
 # The deny list is the dummy sentinel list, never the real secret; a home path is assembled at run time from pieces.
@@ -146,6 +146,7 @@ def parse_step(block):
                 mm = re.match(r"^\s+([A-Za-z0-9_-]+):\s*(.*)$", norm[i])
                 if mm:
                     st[key][mm.group(1)] = mm.group(2).strip()
+                else: raise Setup("unreadable step line")
                 i += 1
             continue
         if key == "run" and re.fullmatch(r"[|>][-+0-9]*", val):
@@ -502,7 +503,6 @@ def build_dist(repo):
     return rc, dist
 
 
-# Stand-in engines for the extra-engine checks: the header bytes of a target, then zero padding; write_file's default mode is 0644.
 MAX_ENGINE = 64 * 1024 * 1024
 
 
@@ -511,7 +511,6 @@ NEEDS = [[("GCC_4.2.0", 0)], [("GLIBC_2.4", 0), ("GLIBC_2.34", 0)]]
 
 
 def version_table(code, needs):
-    """An ELF64 header, three section headers (none, strings, version needs), the strings and the needs."""
     le = lambda v, n: v.to_bytes(n, "little")
     strs, tab = b"\x00", b""
     for i, group in enumerate(needs):
@@ -526,7 +525,7 @@ def version_table(code, needs):
 
 
 def standin(triple, size=None, needs=NEEDS):
-    """The bytes of a stand-in engine: the target's header, then zero padding up to `size` bytes (default: 64 bytes of padding)."""
+    """The bytes of a stand-in engine: the target's header, for Linux also `needs`, then zero padding up to `size` bytes (default: 64 bytes of padding)."""
     head, code = TARGETS[triple]
     h = version_table(code, needs) if head == ELF_HEAD else head + code.to_bytes(4, "little")
     return h + b"\x00" * ((size or len(h) + 64) - len(h))
@@ -577,11 +576,12 @@ def arm_static():
     except (Setup, OSError) as ex:
         bad("static-readable:%s" % ex)
         return
-    try:
-        stopped = not parse_step(["      - run: a", "          b"])
-    except Setup:
-        stopped = True
-    check("static-step-value-on-two-lines-is-a-setup-error", stopped)
+    for name, odd in (("value", ["      - run: a", "          b"]), ("with-value", ["      - with:", "          a: x", "            b"])):
+        try:
+            stopped = not parse_step(odd)
+        except Setup:
+            stopped = True
+        check("static-step-%s-on-two-lines-is-a-setup-error" % name, stopped)
     text = wf["text"]
     on = wf["top"].get("_on", "")
     check("static-triggers-push-tags-only-semver-and-a-bare-dispatch",
@@ -617,7 +617,6 @@ def arm_static():
     nums = [re.findall(r" rust:([0-9.]+)-", build), re.findall(r" RUSTUP_TOOLCHAIN=(\S+)", build),
             re.findall(r'^channel = "([^"]+)"$', pin, re.M)]
     check("static-scan-image-toolchain-and-pin-name-one-rust", len(nums[0]) == 1 and nums[0] == nums[1] == nums[2])
-    # the whole step, line by line; an env on a job or on the workflow is the lint arm's to refuse
     for jid, lines in (("mac", ["run: cargo build --release --locked", "working-directory: core/rust"]), ("scan", ["run: " + OLD_LINUX_BUILD])):
         check("static-%s-build-step-holds-its-known-lines-only" % jid,
               step(wf, jid, "Build engine")["text"].split("\n") == ["      - name: Build engine"] + ["        " + l for l in lines])
@@ -1312,12 +1311,12 @@ def arm_failclosed():
 
 
 def arm_glibc():
-    """A Linux engine is held to the glibc version docs/install.md names, on any host."""
+    """The glibc check of ci/release-build.sh: stand-in Linux engines and guide texts it refuses, and engines it takes."""
     far, built_t = "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"   # `far` is no host of this smoke
     newer = "release-build: the Linux engine needs glibc 2.35, newer than the 2.34 in docs/install.md\n"
     unread = "release-build: the Linux engine's version table is "
     odd_name = "release-build: the Linux engine has a glibc need that is not a version number\n"
-    none = "release-build: no glibc version need found in the Linux engine\n"
+    none = "release-build: the Linux engine has no glibc version need that counts (a weak one does not)\n"
     repo = scratch()
 
     def run(data, at=repo):
@@ -1342,8 +1341,8 @@ def arm_glibc():
     check("glibc-1000-needs-are-taken", run(standin(far, needs=[[("GLIBC_2.4", 0)] * 500] * 2)) == (0, "", True))
     said = "needs glibc 2.34 or newer"
     for label, new, want in (("lower-number", "needs glibc 2.33 or newer", "release-build: the Linux engine needs glibc 2.34, newer than the 2.33 in docs/install.md\n"),
-                             ("no-number", "needs a new glibc", "release-build: docs/install.md does not name one glibc version\n"),
-                             ("two-numbers", said + ", and needs glibc 2.35 or newer", "release-build: docs/install.md does not name one glibc version\n")):
+                             ("no-number", "needs a new glibc", "release-build: docs/install.md does not say 'needs glibc X.Y or newer' exactly once\n"),
+                             ("two-numbers", said + ", and needs glibc 2.35 or newer", "release-build: docs/install.md does not say 'needs glibc X.Y or newer' exactly once\n")):
         at = scratch(tag=None)
         p = os.path.join(at, "docs", "install.md")
         t = mutate(open(p, encoding="utf-8").read(), said, new)
@@ -1351,7 +1350,6 @@ def arm_glibc():
         commit(at)
         git(at, "tag", TAG)
         check("glibc-guide-%s-is-refused" % label, run(standin(far), at) == (1, want, False))
-    # the built engine is held too: a stand-in in its place, in a copy whose build script skips the plugin check
     at = scratch()
     p = os.path.join(at, "ci", "release-build.sh")
     t = mutate(open(p, encoding="utf-8").read(), 'if subprocess.run([eng, "plugin", "check"', 'if False and subprocess.run([eng, "plugin", "check"')

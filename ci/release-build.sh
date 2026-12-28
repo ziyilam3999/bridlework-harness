@@ -112,7 +112,7 @@ def glibc_need(data):
             aux = off + num(data, off + 8, 4)
             while True:
                 seen += 1
-                if seen > 1000:  # a bound on the walk; a built engine has a few dozen
+                if seen > 1000:  # a bound on the walk
                     die("the Linux engine names over 1000 version needs")
                 start = strs + num(data, aux + 8, 4)
                 end = data.find(b"\0", start)
@@ -129,7 +129,7 @@ def glibc_need(data):
                 break
             off += num(data, off + 12, 4)
     if not found:
-        die("no glibc version need found in the Linux engine")
+        die("the Linux engine has no glibc version need that counts (a weak one does not)")
     return max(found)
 
 
@@ -150,12 +150,11 @@ for path in sys.argv[5:]:
         die("two engines for %s" % et)
     packed.append((et, xdata))
 packed.sort()
-# The guide names the oldest glibc the download starts on; a Linux engine that needs a newer one is not packed.
 for t, data in packed:
     if t.endswith("-linux-gnu"):
         said = re.findall(r"needs glibc ([0-9])\.([0-9]+) or newer", git("cat-file", "blob", "HEAD:docs/install.md"))
         if len(said) != 1:
-            die("docs/install.md does not name one glibc version")
+            die("docs/install.md does not say 'needs glibc X.Y or newer' exactly once")
         need, limit = glibc_need(data), tuple(int(x) for x in said[0])
         if need > limit:
             die("the Linux engine needs glibc %s, newer than the %s in docs/install.md" % (".".join(map(str, need)), ".".join(map(str, limit))))
