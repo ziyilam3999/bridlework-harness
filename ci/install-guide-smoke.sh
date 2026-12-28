@@ -9,8 +9,9 @@
 #          Last it runs source-build and then overlay to status, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
-#          and five runs of the arm real behind a stand-in curl.
-# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
+#          and nine runs of the arm real behind a stand-in curl.
+# real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block);
+#          it ends at the first step that fails its Expected: line,
 #          in a new HOME under a scratch folder, against the public addresses the guide names. It builds nothing and runs the downloaded
 #          release; with no release, on a machine the guide supports and with the tools of prereqs present, the first FAIL is download. SMOKE_REAL_PATH names a folder put first in PATH (the planted k rows).
 # The fixture git identity and the planted HARNESS_ value are built at run time; a home path is never typed.
@@ -255,8 +256,8 @@ def override(step, block, dist, srcarc, triple, mutate):
     return mutate(step, b) if mutate else b
 
 
-def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False, raw=False):
-    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes; raw: each block as the guide holds it (dists and mutate unused, RUSTUP_HOME not passed on)."""
+def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=False, rust=False, raw=False, stop=False):
+    """Run the guide's blocks (in the order `only` lists them, else in guide order) in ONE sh. Returns [(id, passed, why)]. resume: the folder and HOME of the last call; rust: the real cargo homes; raw: each block as the guide holds it (dists and mutate unused, RUSTUP_HOME not passed on); stop: no block runs after the first one that fails its Expected: line, and the list ends there."""
     if not resume:
         COUNTER[0] += 1
     d = os.path.join(S, "run%d" % COUNTER[0])
@@ -282,7 +283,7 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
             blk = override(i, block, d0, s0, TRIPLE, mutate)
         with open(os.path.join(d, "step%d.sh" % n), "w", encoding="utf-8") as fh:
             fh.write(blk)
-        drv.append('. "%s/step%d.sh" > "%s/out%d" 2>&1\necho $? > "%s/rc%d"' % (d, n, d, n, d, n))
+        drv.append('. "%s/step%d.sh" > "%s/out%d" 2>&1%s\necho $? > "%s/rc%d"' % (d, n, d, n, " </dev/null" if stop else "", d, n))
         sel.append((n, i, exp))
     with open(os.path.join(d, "driver.sh"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(drv) + "\n")
@@ -295,14 +296,16 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
         env["RUSTUP_HOME"] = os.environ.get("RUSTUP_HOME") or os.path.join(real, ".rustup")
     if extra_env:
         env.update(extra_env)
-    args = ["env", "-i"] + ["%s=%s" % kv for kv in env.items()] + ["sh", os.path.join(d, "driver.sh")]
-    run(args, cwd=d)
+    args = ["env", "-i"] + ["%s=%s" % kv for kv in env.items()] + ["sh"]
+    if stop:
+        sel = feed(args, d, drv, sel)
+    else:
+        run(args + [os.path.join(d, "driver.sh")], cwd=d)
     res = []
     for n, i, exp in sel:
         LAST.pop(i, None)
         try:
-            rc = int(open(os.path.join(d, "rc%d" % n)).read().strip())
-            text = open(os.path.join(d, "out%d" % n), encoding="utf-8", errors="replace").read()
+            rc, text = step_result(d, n)
         except OSError:
             res.append((i, False, "step did not finish (the shell ended early)"))
             continue
@@ -310,6 +313,28 @@ def run_guide(guide, only=None, extra_env=None, dists=None, mutate=None, resume=
         okk, why = expect(exp, rc, text)
         res.append((i, okk, why + "\n" + text[-600:] if not okk else ""))
     return res
+
+
+def step_result(d, n):
+    rc = int(open(os.path.join(d, "rc%d" % n)).read().strip())
+    return rc, open(os.path.join(d, "out%d" % n), encoding="utf-8", errors="replace").read()
+
+
+def feed(args, d, drv, sel):
+    """One sh that reads the driver a block at a time; the next block is sent only when this one met its Expected: line. Returns the blocks sent."""
+    p = subprocess.Popen(args, cwd=d, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    sent = []
+    for line, (n, i, exp) in zip(drv, sel):
+        sent.append((n, i, exp))
+        p.stdin.write((line + "\necho next\n").encode("utf-8"))
+        p.stdin.flush()
+        # no line comes back when the block ended the shell
+        if p.stdout.readline() != b"next\n" or not expect(exp, *step_result(d, n))[0]:
+            break
+    p.stdin.close()
+    p.wait()
+    return sent
+
 
 
 def expect(exp, rc, text):
@@ -462,6 +487,12 @@ def arm_planted():
     b = bytearray(open(p, "rb").read())
     b[len(b) // 2] ^= 0xFF
     open(p, "wb").write(bytes(b))
+    short = os.path.join(S, "kshort")   # SHA256SUMS without the plugin's line: sha256 -c still exits 0, with one OK
+    shutil.copytree(D0, short)
+    with open(os.path.join(D0, "SHA256SUMS"), encoding="utf-8") as fh:
+        kept = [l for l in fh if "claude-plugin" not in l]
+    with open(os.path.join(short, "SHA256SUMS"), "w", encoding="utf-8") as fh:
+        fh.write("".join(kept))
     for part in ("ci", "docs"):
         os.makedirs(os.path.join(root, part))
     shutil.copy2(os.path.join(ROOT, "ci/install-guide-smoke.sh"), os.path.join(root, "ci"))
@@ -471,21 +502,34 @@ def arm_planted():
     shutil.copytree(root, changed)
     with open(os.path.join(changed, "docs/install.md"), "w", encoding="utf-8") as fh:
         fh.write(guide)
+    # guides whose vars block first reads a line of input, ends the shell with exit 0, or prints what is wanted and exits 3
+    vb, odd = dict((x[0], x[1]) for x in parse(guide)[0])["vars"], {}
+    for tag, blk in (("reads", "read -r x || :\n" + vb), ("quits", "exit 0\n" + vb), ("code", vb + "(exit 3)\n")):
+        odd[tag] = os.path.join(S, "k" + tag)
+        shutil.copytree(changed, odd[tag])
+        with open(os.path.join(odd[tag], "docs/install.md"), "w", encoding="utf-8") as fh:
+            fh.write(guide.replace(vb, blk, 1))
     sc = os.path.join(changed, "ci/install-guide-smoke.sh")
     text = open(sc, encoding="utf-8").read().replace("            blk = block\n", '            blk = block + "\\n#"\n', 1)
     open(sc, "w", encoding="utf-8").write(text)
     # (tag, dist served, exit code, first FAIL, addresses asked in order, the root the script runs from)
     rows = (("release-is-green", D0, 0, [], addrs, ROOT), ("no-release-is-red-at-download", empty, 1, ["download"], addrs[:1], ROOT),
-            ("tampered-release-is-red-at-verify", tam, 1, ["verify"], addrs, ROOT), ("guide-without-status-is-red", D0, 1, ["real-all-blocks-ran"], addrs, root),
-            ("changed-block-is-red", D0, 1, ["real-blocks-run-as-written"], addrs, changed))
+            ("tampered-release-is-red-at-verify", tam, 1, ["verify"], addrs, ROOT), ("short-checksum-list-is-red-at-verify", short, 1, ["verify"], addrs, ROOT),
+            ("guide-without-status-is-red", D0, 1, ["real-all-blocks-ran"], addrs, root),
+            ("changed-block-is-red", D0, 1, ["real-blocks-run-as-written"], addrs, changed),
+            ("block-that-reads-input-is-green", D0, 0, [], addrs, odd["reads"]), ("block-that-ends-the-shell-is-red-there", D0, 1, ["vars"], [], odd["quits"]),
+            ("wanted-output-with-a-wrong-exit-code-is-red-there", D0, 1, ["vars"], [], odd["code"]))
     for n, (tag, dist, code, first_fail, asked, at) in enumerate(rows):
         sd = os.path.join(S, "k%d" % n)
         os.makedirs(sd)
         for f in os.listdir(dist):
             shutil.copy2(os.path.join(dist, f), sd)
         shutil.copy2(SRC0, os.path.join(sd, "v" + OLD + ".tar.gz"))
-        log = os.path.join(sd, "calls")
+        log, tars = os.path.join(sd, "calls"), os.path.join(sd, "tar-calls")
         open(log, "w").close()
+        open(tars, "w").close()
+        # the install block unpacks with tar: a call in this log says a block after verify ran
+        stub(sd, "tar", 'echo call >> "%s"\nexec "%s" "$@"' % (tars, shutil.which("tar")))
         # -O keeps the last path part, -o names the file; an address with no file behind it is a 404
         stub(sd, "curl", 'u=""; o=""\nwhile [ $# -gt 0 ]; do case "$1" in -o) o="$2" ;; http*) u="$1" ;; esac; shift; done\necho "$u" >> "%s"\n'
              'f="${u##*/}"\n[ -f "%s/$f" ] && cp "%s/$f" "${o:-$f}" || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }\n' % (log, sd, sd))
@@ -493,7 +537,12 @@ def arm_planted():
         fails_ = [l[5:] for l in out(r).split("\n") if l.startswith("FAIL ")]
         got = (r.returncode, fails_[:1], [l for l in open(log, encoding="utf-8").read().split("\n") if l])
         under = out(r).split("FAIL download\n")[-1].split("FAIL ")[0]   # the output shown under a failed download
-        check("planted-k-real-" + tag, got == (code, first_fail, asked) and (first_fail != ["download"] or "error: 404" in under), "exit %d, first FAIL %s, asked %s" % got)
+        listed = [l[5:] for l in out(r).split("\n") if l.startswith(("ok   ", "FAIL ")) and l[5:] in REAL]
+        early = first_fail in (["vars"], ["download"], ["verify"])
+        ends = not early or (listed == REAL[:REAL.index(first_fail[0]) + 1] and not os.path.getsize(tars))
+        whole = (listed == REAL) == ("real-all-blocks-ran" not in fails_)
+        check("planted-k-real-" + tag, got == (code, first_fail, asked) and whole and (first_fail != ["download"] or "error: 404" in under) and ends
+              and (early or os.path.getsize(tars) > 0), "exit %d, first FAIL %s, asked %s" % got + ", listed %s" % listed)
 
 
 # ------------------------------------------------------------------ real
@@ -505,7 +554,7 @@ def arm_real():
     TRIPLE = TRIPLES.get(u.sysname + ":" + u.machine, "")
     guide = rd("docs/install.md")
     seam = os.environ.get("SMOKE_REAL_PATH")
-    res = run_guide(guide, only=REAL, raw=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
+    res = run_guide(guide, only=REAL, raw=True, stop=True, dists=(None,) * 4, extra_env={"PATH": first(seam)} if seam else None)
     for i, passed, why in res:
         check(i, passed, why)
     files = glob.glob(os.path.join(S, "run%d" % COUNTER[0], "step*.sh"))
