@@ -90,6 +90,49 @@ def read_extra(path):
     return engine_of(data, "extra engine"), data
 
 
+def num(data, off, n):
+    if off + n > len(data):
+        die("the Linux engine's version table is cut short")
+    return int.from_bytes(data[off:off + n], "little")
+
+
+def glibc_need(data):
+    """The highest GLIBC_ version in the ELF version needs, weak ones left out: a missing weak one does not stop the start."""
+    shoff, shent = num(data, 0x28, 8), num(data, 0x3A, 2)
+    secs = [shoff + i * shent for i in range(num(data, 0x3C, 2))]
+    found, seen = [], 0
+    for s in secs:
+        if num(data, s + 4, 4) != 0x6FFFFFFE:  # SHT_GNU_verneed
+            continue
+        link = num(data, s + 0x28, 4)
+        if link >= len(secs):
+            die("the Linux engine's version table is not readable")
+        strs, off = num(data, secs[link] + 0x18, 8), num(data, s + 0x18, 8)
+        while True:  # one entry for each library; a next offset of 0 ends a list
+            aux = off + num(data, off + 8, 4)
+            while True:
+                seen += 1
+                if seen > 1000:  # a bound on the walk; a built engine has a few dozen
+                    die("the Linux engine names over 1000 version needs")
+                start = strs + num(data, aux + 8, 4)
+                end = data.find(b"\0", start)
+                name = data[start:end] if end >= 0 else die("the Linux engine's version table is not readable")
+                if name.startswith(b"GLIBC_") and not num(data, aux + 4, 2) & 2:
+                    v = re.fullmatch(rb"GLIBC_([0-9](?:\.[0-9]{1,4})+)", name)
+                    if not v:
+                        die("the Linux engine has a glibc need that is not a version number")
+                    found.append(tuple(int(x) for x in v.group(1).split(b".")))
+                if not num(data, aux + 12, 4):
+                    break
+                aux += num(data, aux + 12, 4)
+            if not num(data, off + 12, 4):
+                break
+            off += num(data, off + 12, 4)
+    if not found:
+        die("no glibc version need found in the Linux engine")
+    return max(found)
+
+
 try:
     edata = open(eng, "rb").read(MAX_ENGINE + 1)
 except OSError:
@@ -107,6 +150,15 @@ for path in sys.argv[5:]:
         die("two engines for %s" % et)
     packed.append((et, xdata))
 packed.sort()
+# The guide names the oldest glibc the download starts on; a Linux engine that needs a newer one is not packed.
+for t, data in packed:
+    if t.endswith("-linux-gnu"):
+        said = re.findall(r"needs glibc ([0-9])\.([0-9]+) or newer", git("cat-file", "blob", "HEAD:docs/install.md"))
+        if len(said) != 1:
+            die("docs/install.md does not name one glibc version")
+        need, limit = glibc_need(data), tuple(int(x) for x in said[0])
+        if need > limit:
+            die("the Linux engine needs glibc %s, newer than the %s in docs/install.md" % (".".join(map(str, need)), ".".join(map(str, limit))))
 ctime = int(git("show", "-s", "--format=%ct", "HEAD").strip())
 
 entries = []

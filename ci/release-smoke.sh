@@ -1,6 +1,6 @@
 #!/bin/sh
 # Smoke for the release job (tickets 3676, 3695). Usage: ci/release-smoke.sh <arm>
-# Arms: static lint planted clean failclosed realbundle all
+# Arms: static lint planted clean failclosed realbundle glibc all
 # The driver builds scratch git repos in a temp folder and RUNS THE WORKFLOW FILE'S OWN `run:` TEXT, extracted by step name with
 # the step's own `env:` values. The job graph (which job waits for which) is READ FROM .github/workflows/release.yml; the driver
 # never hard-codes "publish after scan". Checkout, Build engine, Upload and Download are stood in for (scratch repo, a copy of the
@@ -138,8 +138,7 @@ def parse_step(block):
         l = norm[i]
         m = re.match(r"^        ([A-Za-z0-9_-]+):\s*(.*)$", l)
         if not m:
-            i += 1
-            continue
+            raise Setup("unreadable step line")
         key, val = m.group(1), m.group(2).strip()
         if key in ("env", "with") and not val:
             i += 1
@@ -507,10 +506,29 @@ def build_dist(repo):
 MAX_ENGINE = 64 * 1024 * 1024
 
 
-def standin(triple, size=None):
+# The version needs of a Linux stand-in: one group for each library, each need a name and its flag (2 = weak).
+NEEDS = [[("GCC_4.2.0", 0)], [("GLIBC_2.4", 0), ("GLIBC_2.34", 0)]]
+
+
+def version_table(code, needs):
+    """An ELF64 header, three section headers (none, strings, version needs), the strings and the needs."""
+    le = lambda v, n: v.to_bytes(n, "little")
+    strs, tab = b"\x00", b""
+    for i, group in enumerate(needs):
+        auxs = b""
+        for j, (name, flag) in enumerate(group):
+            auxs += le(0, 4) + le(flag, 2) + le(0, 2) + le(len(strs), 4) + le(16 if j + 1 < len(group) else 0, 4)
+            strs += name.encode() + b"\x00"
+        tab += le(1, 2) + le(len(group), 2) + le(0, 4) + le(16, 4) + le(16 + len(auxs) if i + 1 < len(needs) else 0, 4) + auxs
+    head = ELF_HEAD + b"\x02\x01" + bytes(12) + le(code, 2) + bytes(20) + le(64, 8) + bytes(10) + le(64, 2) + le(3, 2) + bytes(2)
+    sec = lambda typ, off, size, link, info: le(0, 4) + le(typ, 4) + bytes(16) + le(off, 8) + le(size, 8) + le(link, 4) + le(info, 4) + bytes(16)
+    return head + bytes(64) + sec(3, 256, len(strs), 0, 0) + sec(0x6FFFFFFE, 256 + len(strs), len(tab), 1, len(needs)) + strs + tab
+
+
+def standin(triple, size=None, needs=NEEDS):
     """The bytes of a stand-in engine: the target's header, then zero padding up to `size` bytes (default: 64 bytes of padding)."""
     head, code = TARGETS[triple]
-    h = head + (b"\x02\x01" + b"\x00" * 12 + code.to_bytes(2, "little") if head == ELF_HEAD else code.to_bytes(4, "little"))
+    h = version_table(code, needs) if head == ELF_HEAD else head + code.to_bytes(4, "little")
     return h + b"\x00" * ((size or len(h) + 64) - len(h))
 
 
@@ -559,6 +577,11 @@ def arm_static():
     except (Setup, OSError) as ex:
         bad("static-readable:%s" % ex)
         return
+    try:
+        stopped = not parse_step(["      - run: a", "          b"])
+    except Setup:
+        stopped = True
+    check("static-step-value-on-two-lines-is-a-setup-error", stopped)
     text = wf["text"]
     on = wf["top"].get("_on", "")
     check("static-triggers-push-tags-only-semver-and-a-bare-dispatch",
@@ -594,6 +617,10 @@ def arm_static():
     nums = [re.findall(r" rust:([0-9.]+)-", build), re.findall(r" RUSTUP_TOOLCHAIN=(\S+)", build),
             re.findall(r'^channel = "([^"]+)"$', pin, re.M)]
     check("static-scan-image-toolchain-and-pin-name-one-rust", len(nums[0]) == 1 and nums[0] == nums[1] == nums[2])
+    # the whole step, line by line; an env on a job or on the workflow is the lint arm's to refuse
+    for jid, lines in (("mac", ["run: cargo build --release --locked", "working-directory: core/rust"]), ("scan", ["run: " + OLD_LINUX_BUILD])):
+        check("static-%s-build-step-holds-its-known-lines-only" % jid,
+              step(wf, jid, "Build engine")["text"].split("\n") == ["      - name: Build engine"] + ["        " + l for l in lines])
     check("static-scan-needs-mac", scan["props"].get("needs") == "mac")
     check("static-scan-step-order", [s["name"] for s in scan["steps"]] == ["Checkout", "Build engine", "Download", "Build release", "Scan", "Upload"])
     allsec = [(jid, s["name"]) for jid, j in jobs.items() for s in j["steps"] if "secrets." in s["text"]]
@@ -1284,11 +1311,61 @@ def arm_failclosed():
               and e == "release-build: usage: ci/release-build.sh <github-ref> <dist-dir> [<extra-engine>...]\n")
 
 
+def arm_glibc():
+    """A Linux engine is held to the glibc version docs/install.md names, on any host."""
+    far, built_t = "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"   # `far` is no host of this smoke
+    newer = "release-build: the Linux engine needs glibc 2.35, newer than the 2.34 in docs/install.md\n"
+    unread = "release-build: the Linux engine's version table is "
+    odd_name = "release-build: the Linux engine has a glibc need that is not a version number\n"
+    none = "release-build: no glibc version need found in the Linux engine\n"
+    repo = scratch()
+
+    def run(data, at=repo):
+        rc, o, e, d = build_with(at, [write_file(data)] if data else [])
+        return rc, e, os.path.exists(d)
+
+    one = lambda *group: standin(far, needs=[NEEDS[0], list(group)])
+    for label, data, want in (
+            ("newer-need-first", one(("GLIBC_2.35", 0), ("GLIBC_2.2.5", 0)), newer),
+            ("newer-need-last", one(("GLIBC_2.2.5", 0), ("GLIBC_2.35", 0)), newer),
+            ("name-that-is-no-number", one(("GLIBC_2.34", 0), ("GLIBC_ABI_DT_RELR", 0)), odd_name),
+            ("part-of-four-digits", one(("GLIBC_2.9999", 0)), newer.replace("2.35", "2.9999")),
+            ("part-of-five-digits", one(("GLIBC_2.10000", 0)), odd_name),
+            ("1001-needs", standin(far, needs=[[("GLIBC_2.4", 0)] * 500, [("GLIBC_2.4", 0)] * 501]), "release-build: the Linux engine names over 1000 version needs\n"),
+            ("no-glibc-need", standin(far, needs=[NEEDS[0]]), none),
+            ("no-section-table", ELF_HEAD + b"\x02\x01" + bytes(12) + b"\xb7\x00" + bytes(80), none),
+            ("table-cut-short", standin(far)[:100], unread + "cut short\n"),
+            ("name-out-of-range", standin(far)[:315] + b"\xff" + standin(far)[316:], unread + "not readable\n"),
+            ("string-link-out-of-range", standin(far)[:232] + b"\x09" + standin(far)[233:], unread + "not readable\n")):
+        check("glibc-refused-%s" % label, run(data) == (1, want, False))
+    check("glibc-weak-newer-need-is-taken", run(one(("GLIBC_2.34", 0), ("GLIBC_2.35", 2))) == (0, "", True))
+    check("glibc-1000-needs-are-taken", run(standin(far, needs=[[("GLIBC_2.4", 0)] * 500] * 2)) == (0, "", True))
+    said = "needs glibc 2.34 or newer"
+    for label, new, want in (("lower-number", "needs glibc 2.33 or newer", "release-build: the Linux engine needs glibc 2.34, newer than the 2.33 in docs/install.md\n"),
+                             ("no-number", "needs a new glibc", "release-build: docs/install.md does not name one glibc version\n"),
+                             ("two-numbers", said + ", and needs glibc 2.35 or newer", "release-build: docs/install.md does not name one glibc version\n")):
+        at = scratch(tag=None)
+        p = os.path.join(at, "docs", "install.md")
+        t = mutate(open(p, encoding="utf-8").read(), said, new)
+        open(p, "w", encoding="utf-8").write(t)
+        commit(at)
+        git(at, "tag", TAG)
+        check("glibc-guide-%s-is-refused" % label, run(standin(far), at) == (1, want, False))
+    # the built engine is held too: a stand-in in its place, in a copy whose build script skips the plugin check
+    at = scratch()
+    p = os.path.join(at, "ci", "release-build.sh")
+    t = mutate(open(p, encoding="utf-8").read(), 'if subprocess.run([eng, "plugin", "check"', 'if False and subprocess.run([eng, "plugin", "check"')
+    open(p, "w", encoding="utf-8").write(t)
+    with open(os.path.join(at, "core", "rust", "target", "release", "harness"), "wb") as fh:
+        fh.write(standin(built_t, needs=[[("GLIBC_2.35", 0)]]))
+    check("glibc-built-engine-is-held", run(None, at) == (1, newer, False))
+
+
 ARMS = {"static": [arm_static], "lint": [arm_lint], "planted": [arm_planted], "clean": [arm_clean],
-        "failclosed": [arm_failclosed], "realbundle": [arm_realbundle]}
-ARMS["all"] = [f for k in ["static", "lint", "planted", "clean", "failclosed", "realbundle"] for f in ARMS[k]]
+        "failclosed": [arm_failclosed], "realbundle": [arm_realbundle], "glibc": [arm_glibc]}
+ARMS["all"] = [f for k in ["static", "lint", "planted", "clean", "failclosed", "realbundle", "glibc"] for f in ARMS[k]]
 if ARM not in ARMS:
-    sys.stderr.write("usage: release-smoke.sh static|lint|planted|clean|failclosed|realbundle|all\n")
+    sys.stderr.write("usage: release-smoke.sh static|lint|planted|clean|failclosed|realbundle|glibc|all\n")
     sys.exit(2)
 try:
     for fn in ARMS[ARM]:
