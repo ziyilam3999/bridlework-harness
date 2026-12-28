@@ -3,6 +3,8 @@
 //! `close` and `reword` verbs, then runs the real binary. The privacy list is injected on the child only; no test reads a list variable
 //! or path. Refusals are pinned as one exact stderr line and an empty stdout, and no line ever names the store, the before-list or a folder.
 #![cfg(unix)]
+mod lock_queue;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -921,6 +923,7 @@ fn intake_cmd(fx: &Fx, store: &Path, ticket: &Path, before: Option<&Path>) -> St
 /// store without the shared lock is done while that lock is held, which is red here.
 #[test]
 fn race() {
+    // used only off Linux, where the test cannot see who waits for the lock
     const HOLD: std::time::Duration = std::time::Duration::from_millis(1500);
     const CLOSED: &str = "harness: ticket refused: goal: closed\n";
     let fx = Fx::new();
@@ -939,12 +942,8 @@ fn race() {
         let holder = fs::OpenOptions::new().read(true).append(true).open(&store).unwrap();
         holder.lock().unwrap();
         let mut kids = spawn_together(&flag, &scripts);
-        std::thread::sleep(HOLD);
+        lock_queue::wait_until_queued(&mut kids, &store, HOLD, &format!("round {round}"));
         let copy = fs::read(&store).unwrap();
-        for (i, k) in kids.iter_mut().enumerate() {
-            let done = k.try_wait().unwrap();
-            assert!(done.is_none(), "round {round}: child {i} exited with {done:?} while another process held the exclusive lock of the store");
-        }
         assert_eq!(fs::read(&store).unwrap(), copy, "round {round}: a child wrote while another process held the exclusive lock of the store");
         holder.unlock().unwrap();
         drop(holder);
