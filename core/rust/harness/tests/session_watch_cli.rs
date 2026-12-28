@@ -1814,18 +1814,15 @@ fn t22b_a_child_older_than_the_transcript_time_and_the_slack_does_not_count() {
 
 #[test]
 fn t22c_a_fresh_helper_at_depth_1_does_not_count() {
-    // the entry shell (the spawned pid) runs a 3 s helper, then starts a two-minute sleep in the background and waits: the only
-    // fresh process under it is at depth 1, with no child
+    // the entry shell (the spawned pid) starts a two-minute sleep in the background and waits: the only process under it is at
+    // depth 1, with no child. The transcript is 700 s old, so that sleep is fresh however late it started
     let fx = Fx::new();
-    let p = tree("sleep 3; sleep 120 & wait");
-    fx.list(&[fx.entry(SHORT, SID, "working", Some("busy"), &fx.cwd(), Some(p.0.id().to_string()))]);
-    fx.age_tree(800);
-    fx.mk_file(&fx.tpath(&fx.cwd(), SID), 0);
-    std::thread::sleep(Duration::from_millis(3500));
-    // the two-minute sleep alone at depth 1, the 3 s helper gone: nothing at depth 2
+    let p = tree("sleep 120 & wait");
+    // the sleep alone at depth 1: nothing at depth 2 (`shaped` gives up after 5 s)
     shaped(p.0.id(), &[1]);
-    let r = fx.run_extra_slack(720, 1, 1);
-    is(&r, 11, &["verdict=stalled"]);
+    past(&fx, p.0.id());
+    let r = fx.run_extra_slack(720, 600, 1);
+    is(&r, 11, &["verdict=stalled", "ps_skip=0"]);
     assert!(!r.out.contains("why="), "{}", r.out);
 }
 
