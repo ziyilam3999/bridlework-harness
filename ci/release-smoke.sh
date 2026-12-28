@@ -948,8 +948,28 @@ def arm_clean():
     rc0, o0, e0, d0 = build_with(repo, [])
     check("clean-no-extra-engine-prints-dist-files-4-and-the-four-names",
           rc0 == 0 and o0.split("\n") == ["dist_files=4"] + sorted([plug, ename, "SHA256SUMS", "release-notes.md"]) + [""])
-    check("clean-no-extra-engine-notes-stay-as-they-were", (open(os.path.join(d0, "release-notes.md")).read() if rc0 == 0 else "")
-          == "# bridlework-harness v0.1.0\n\nAssets: %s (the plugins/claude bundle at this tag) and %s (the harness engine, built from this tag).\n\nSee docs/release.md.\n" % (plug, ename))
+    said = ("# bridlework-harness v0.1.0\n\n"
+            "bridlework-harness is a plugin for Claude Code and the engine it calls. With the plugin loaded, the edit tools are refused outside "
+            "the files listed for the job. The file list does not limit shell commands.\n\n"
+            "Start with the install guide: https://github.com/ziyilam3999/bridlework-harness/blob/v0.1.0/docs/install.md\n\n"
+            "You paste its blocks into a terminal. They download the plugin, the engine for your machine and the source archive of this tag, "
+            "check the plugin and the engine against SHA256SUMS, and run a sample job; no Claude account is needed for that. "
+            "The downloads are for Linux x86_64 and Macs with Apple silicon. "
+            "Do not download the files with a web browser: on a Mac the engine may then be blocked.\n\n"
+            "Assets: %s (the plugins/claude bundle at this tag) and %s (the harness engine, built from this tag).\n" % (plug, ename))
+    check("clean-no-extra-engine-notes-stay-as-they-were", (open(os.path.join(d0, "release-notes.md")).read() if rc0 == 0 else "") == said)
+    # The notes of 0.1.1: a scratch copy with both versions bumped; its build script skips the plugin check, as the engine is 0.1.0.
+    repo1 = scratch(tag=None)
+    for f, a, b in (("core/rust/harness/Cargo.toml", 'version = "0.1.0"', 'version = "0.1.1"'),
+                    ("plugins/claude/.claude-plugin/plugin.json", '"version": "0.1.0"', '"version": "0.1.1"'),
+                    ("ci/release-build.sh", 'if subprocess.run([eng, "plugin", "check"', 'if False and subprocess.run([eng, "plugin", "check"')):
+        t = mutate(open(os.path.join(repo1, f), encoding="utf-8").read(), a, b)
+        open(os.path.join(repo1, f), "w", encoding="utf-8").write(t)
+    commit(repo1)
+    git(repo1, "tag", "v0.1.1")
+    d1 = os.path.join(tempfile.mkdtemp(dir=TMP), "dist")
+    rc1 = build_args(repo1, "refs/tags/v0.1.1", d1)[0]
+    check("clean-notes-name-their-own-version", rc1 == 0 and open(os.path.join(d1, "release-notes.md")).read() == said.replace("0.1.0", "0.1.1"))
     big = [t for t in TARGETS if t != host][0]
     rcb, ob, eb, db = build_with(repo, [write_file(standin(big, MAX_ENGINE))])
     check("clean-extra-engine-of-64-mib-is-taken", rcb == 0
