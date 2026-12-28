@@ -653,10 +653,10 @@ def arm_lint():
 
 
 def arm_lint_top_and_reading(text):
-    """The first lines of release.yml, the characters a workflow may hold, and a workflow file that cannot be read."""
+    """The first lines of release.yml, its quote signs, the characters a workflow may hold, and a workflow file that cannot be read."""
     on, tags = "  workflow_dispatch:\n", "    tags: ['v[0-9]+.[0-9]+.[0-9]+']\n"
     top = text[:text.index("\njobs:\n")]
-    # (label, text, the line refused)
+    # (label, text, a line refused as release-top; "" stands for the last line)
     for label, t, at in (("branch-push", mutate(text, tags, tags + "    branches: [master]\n"), "    branches: [master]"),
                          ("another-event", mutate(text, on, on + "  workflow_call:\n"), "  workflow_call:"),
                          ("wider-tags", mutate(text, tags, "    tags: ['v*']\n"), "    tags: ['v*']"),
@@ -671,13 +671,18 @@ def arm_lint_top_and_reading(text):
     rc, out = lint_on(mutate(text, "  push:\n", "\n  # note\n  push: # note\n"))
     check("lint-top-with-comments-and-blank-lines-clean", rc == 0)
     env, up = "    environment: release\n", "          name: release-dist\n          path: ${{ runner.temp }}/dist\n"
+    key, sha = "          HARNESS_PRIVACY_LIST_SECRET: ${{ secrets.PRIVACY_LIST }}\n", "          shasum -a 256 harness > SHA256SUMS\n"
     for label, a, b, at in (("open-in-a-step-value", up, up + '          x: "\n', '          x: "'), ("single", env, "    environment: 'release'\n", "    environment: 'release'"),
                             ("after-a-run-block", "      - name: Scan\n", "      - name: 'Scan          x\n", "      - name: 'Scan          x"),
                             ("in-a-one-line-run", "        run: sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh \"$RUNNER_TEMP/dist\""),
-                            ("in-another-block", up, up + '          x: |\n            \"\n', '            "')):
+                            ("in-another-block", up, up + '          x: |\n            \"\n', '            "'),
+                            ("key-after-a-run-block", sha, sha + "        shell: 'bash'\n", "        shell: 'bash'"),
+                            ("in-a-deeper-run", key, key + "          run: a 'b'\n", "          run: a 'b'")):
         t = mutate(text, a, b)
         rc, out = lint_on(t)
         check("lint-refused:quote-%s" % label, rc == 1 and "release.yml:%d:release-quote" % (t.split("\n").index(at) + 1) in out.split("\n"))
+    rc, out = lint_on(mutate(text, "          cd release-dist\n", "\n          echo \"x\"\n          cd release-dist\n"))
+    check("lint-quote-after-a-blank-line-in-a-run-block-clean", rc == 0)
     rc, out = lint_on(mutate(text, env, env[:-1] + " # it's\n"))
     check("lint-quote-in-a-comment-clean", rc == 0)
     other = "name: x\npermissions:\n  contents: read\n"
@@ -688,14 +693,21 @@ def arm_lint_top_and_reading(text):
             check("lint-refused:odd-character-%04x-%s" % (ord(ch), fname), rc == 1 and "%s:%d:odd-character" % (fname, at) in out.split("\n"))
     rc, out = lint_on("\ufeff" + (other + "# a\tb ~\n").replace("\n", "\r\n"), "other.yml")
     check("lint-tab-crlf-and-a-leading-mark-clean", rc == 0)
+    rc, out = lint_on(other.replace("\n", "\r"), "other.yml")
+    check("lint-lone-cr-clean", rc == 0)
     p = os.path.join(tempfile.mkdtemp(dir=TMP), "other.yml")
     with open(p, "w", encoding="utf-8") as fh:
         fh.write(other)
     os.chmod(p, 0)
     for label, args in (("", [p]), ("-print-skeleton", ["--print-skeleton", p])):
         r = subprocess.run(["sh", LINT] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base_env())
-        # root reads the file all the same, so there the row holds nothing
+        # root can read the file all the same, so for root this check passes without testing anything
         check("lint-unreadable-file-exit-2" + label, os.geteuid() == 0 or (r.returncode == 2 and r.stderr == b"workflow-lint: unreadable file\n"))
+    p = os.path.join(tempfile.mkdtemp(dir=TMP), "other.yml")
+    os.mkdir(p)
+    for label, args in (("", [p]), ("-print-skeleton", ["--print-skeleton", p])):
+        r = subprocess.run(["sh", LINT] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base_env())
+        check("lint-folder-exit-2" + label, r.returncode == 2 and r.stderr == b"workflow-lint: unreadable file\n")
 
 
 def arm_lint_release_jobs(text):

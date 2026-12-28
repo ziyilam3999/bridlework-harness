@@ -2,8 +2,8 @@
 # Workflow lint. Usage: ci/workflow-lint.sh [workflow file ...]   (default: every workflow in .github/workflows)
 # Layout assumed: jobs at 2 spaces, job keys at 4, steps ("- ") at 6.
 # Exit 0 clean, 1 at least one refusal (file:line:rule printed, never content), 2 usage or unreadable file.
-# A character outside tab and printable ASCII is refused as odd-character, in comments too: some end a line for a YAML reader and
-# some are blank for this lint only. A leading byte order mark, CR and CRLF are read as before.
+# A character outside tab and printable ASCII is refused as odd-character, in comments too. A leading byte order mark, CR and CRLF
+# are read as before.
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
 # and the files named after it are still linted. A YAML merge key is refused as merge-key in the files this lint reads, in
 # these shapes (see merge_key()): `<<` (plain or with a closing quote), spaces or tabs, `:`; `? <<` (plain or quoted); a
@@ -48,8 +48,8 @@ RELEASE_ENVIRONMENT = "release"
 # Compared with the raw lines, with nothing between them: a condition further down can stand inside a quoted value that began
 # on a line above it, where YAML reads it as text.
 RELEASE_HEAD = ["  publish:", "    needs: scan", "    if: github.event_name == 'push'"]
-# The first lines of release.yml, blank lines and comments aside. After them no line may start at the left edge, where a second
-# top-level key would stand. Anything else is refused as release-top.
+# With blank lines and comments left out, release.yml starts with these lines, and each line after them starts with a space.
+# Anything else is refused as release-top.
 RELEASE_TOP = ["name: release", "on:", "  push:", "    tags: ['v[0-9]+.[0-9]+.[0-9]+']", "  workflow_dispatch:",
                "permissions:", "  contents: read", "jobs:"]
 # What release-mac-shape refuses on a line, comments included (`#` is plain text inside a block scalar): the word `secrets` in any
@@ -320,7 +320,7 @@ def skeleton_bad(path):
 
 
 def release_top(path, cl):
-    """release.yml only: each line that differs from RELEASE_TOP, or that starts at the left edge after it."""
+    """release.yml only: lines unlike RELEASE_TOP, later lines not starting with a space, the last line of a file that is too short."""
     if os.path.basename(path) != RELEASE_WORKFLOW:
         return []
     got = [(i + 1, c) for i, c in enumerate(cl) if c.strip()]
@@ -332,8 +332,8 @@ def release_top(path, cl):
 
 
 def release_quote(path, cl):
-    """release.yml only: a quote sign outside the `run: |` blocks, the one-line `run:` commands that start with a letter (the quote is
-    plain text there) and the fixed lines. A quoted value can go on over the lines after it."""
+    """release.yml only: a quote sign outside comments, the lines of RELEASE_TOP and RELEASE_HEAD, a `run: |` block at 8 spaces, and a
+    one-line `run:` at 8 spaces whose command starts with a lowercase letter (the quote is plain text there)."""
     bad, in_run = [], False
     if os.path.basename(path) != RELEASE_WORKFLOW:
         return bad
