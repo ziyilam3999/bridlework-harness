@@ -160,7 +160,6 @@ for t, edata in packed:
             gz.write(eraw.getvalue())
     enames.append(ename)
 engines = "(the harness engines)" if len(enames) > 1 else "(the harness engine, built from this tag)"
-# The notes are what a reader of the release page sees first: what this is, then the guide of this tag.
 guide = "https://github.com/ziyilam3999/bridlework-harness/blob/v%s/docs/install.md" % ver
 notes = (
     "# bridlework-harness v%s\n\n"

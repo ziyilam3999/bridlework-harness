@@ -912,6 +912,8 @@ def arm_clean():
     check("clean-sha256sums-four-lines-naming-both-engines",
           rcb == 0 and len(lines) == 4 and set(got) == {plug, tar_name(LINUX), tar_name(MAC), "release-notes.md"}
           and got.get(ename) == hashlib.sha256(open(os.path.join(db, ename), "rb").read()).hexdigest())
+    check("clean-notes-of-two-engines-say-engines",
+          rcb == 0 and "(the harness engines)" in open(os.path.join(db, "release-notes.md"), encoding="utf-8").read())
     # the real release engine inside the dist scans clean and publish starts
     def put_engine(job, name, ctx):
         if job == "scan" and name == "Scan":
