@@ -920,8 +920,7 @@ fn intake_cmd(fx: &Fx, store: &Path, ticket: &Path, before: Option<&Path>) -> St
 /// Each intake exits 0 with the ok line or 1 with exactly `goal: closed`, none exits 2, and an intake after the close exits 1.
 ///
 /// The test holds the exclusive lock of the store itself while the children start, as the reword race does: an intake that reads the
-/// store without the shared lock is done while that lock is held, which is red here. The store is copied before the children start,
-/// so bytes that a child wrote before it queued for the lock differ from the copy, which is red here too.
+/// store without the shared lock is done while that lock is held, which is red here.
 #[test]
 fn race() {
     // used only off Linux, where the test cannot see who waits for the lock
