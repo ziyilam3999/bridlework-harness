@@ -2,6 +2,8 @@
 # Workflow lint. Usage: ci/workflow-lint.sh [workflow file ...]   (default: every workflow in .github/workflows)
 # Layout assumed: jobs at 2 spaces, job keys at 4, steps ("- ") at 6.
 # Exit 0 clean, 1 at least one refusal (file:line:rule printed, never content), 2 usage or unreadable file.
+# A character outside tab and printable ASCII is refused as odd-character, in comments too: some end a line for a YAML reader and
+# some are blank for this lint only. A leading byte order mark, CR and CRLF are read as before.
 # A file that is not valid UTF-8 is refused as <file>:<line>:not-utf8 (the line of the first bad byte), with no traceback,
 # and the files named after it are still linted. A YAML merge key is refused as merge-key in the files this lint reads, in
 # these shapes (see merge_key()): `<<` (plain or with a closing quote), spaces or tabs, `:`; `? <<` (plain or quoted); a
@@ -46,6 +48,10 @@ RELEASE_ENVIRONMENT = "release"
 # Compared with the raw lines, with nothing between them: a condition further down can stand inside a quoted value that began
 # on a line above it, where YAML reads it as text.
 RELEASE_HEAD = ["  publish:", "    needs: scan", "    if: github.event_name == 'push'"]
+# The first lines of release.yml, blank lines and comments aside. After them no line may start at the left edge, where a second
+# top-level key would stand. Anything else is refused as release-top.
+RELEASE_TOP = ["name: release", "on:", "  push:", "    tags: ['v[0-9]+.[0-9]+.[0-9]+']", "  workflow_dispatch:",
+               "permissions:", "  contents: read", "jobs:"]
 # What release-mac-shape refuses on a line, comments included (`#` is plain text inside a block scalar): the word `secrets` in any
 # case, as GitHub reads expression names without regard to case; any `${{ }}` expression, whatever it names; a backslash, as a
 # double-quoted value can spell either of them with escapes; a `*` with a sign after it, as a YAML alias can bring in a
@@ -313,6 +319,33 @@ def skeleton_bad(path):
     return bad
 
 
+def release_top(path, cl):
+    """release.yml only: each line that differs from RELEASE_TOP, or that starts at the left edge after it."""
+    if os.path.basename(path) != RELEASE_WORKFLOW:
+        return []
+    got = [(i + 1, c) for i, c in enumerate(cl) if c.strip()]
+    n = len(RELEASE_TOP)
+    bad = [i for (i, c), want in zip(got, RELEASE_TOP) if c != want] + [i for i, c in got[n:] if c[0] != " "]
+    if len(got) < n:
+        bad.append(len(cl))
+    return [(i, "release-top") for i in bad]
+
+
+def release_quote(path, cl):
+    """release.yml only: a quote sign outside the `run: |` blocks, the one-line `run:` commands that start with a letter (the quote is
+    plain text there) and the fixed lines. A quoted value can go on over the lines after it."""
+    bad, in_run = [], False
+    if os.path.basename(path) != RELEASE_WORKFLOW:
+        return bad
+    for i, c in enumerate(cl):
+        if not c.strip() or (in_run and c.startswith(" " * 9)):
+            continue
+        in_run = c == "        run: |"
+        if re.search("[\"']", c) and c not in RELEASE_TOP + RELEASE_HEAD and not re.match(" {8}run: [a-z]", c):
+            bad.append((i + 1, "release-quote"))
+    return bad
+
+
 def release_publish(path, cl, lines):
     """(allowed, bad): for release.yml only, the line indexes inside job `publish` that the named exception accepts (the exact
     `contents: write` grant under the job's own `permissions:`, the job keys `needs` / `permissions`, and the condition of
@@ -463,6 +496,8 @@ def lint(path, lines):
     bad.extend(rel_bad)
     build_ok, build_bad = release_build_jobs(path, cl, lines)
     bad.extend(build_bad)
+    bad.extend(release_top(path, cl) + release_quote(path, cl))
+    bad.extend((i + 1, "odd-character") for i, x in enumerate(lines) if re.search(r"[^\t\x20-\x7e]", x))
     for i, c in enumerate(cl):
         if not c.strip():
             continue
@@ -551,13 +586,13 @@ def lint(path, lines):
 rc = 0
 if len(sys.argv) == 3 and sys.argv[1] == "--print-skeleton":
     # maintainer helper: print the skeleton form of a workflow file (the text to paste into SKELETON above)
-    if not os.path.isfile(sys.argv[2]):
+    if not (os.path.isfile(sys.argv[2]) and os.access(sys.argv[2], os.R_OK)):
         sys.stderr.write("workflow-lint: unreadable file\n")
         sys.exit(2)
     sys.stdout.write("".join(t + "\n" for _, t in skeleton_lines(read_raw(sys.argv[2]))))
     sys.exit(0)
 for f in sys.argv[1:]:
-    if not os.path.isfile(f):
+    if not (os.path.isfile(f) and os.access(f, os.R_OK)):
         sys.stderr.write("workflow-lint: unreadable file\n")
         sys.exit(2)
     text, badline = read_text(f)
