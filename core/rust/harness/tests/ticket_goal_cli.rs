@@ -941,9 +941,9 @@ fn race() {
         // another process holds the exclusive lock of the store: this one
         let holder = fs::OpenOptions::new().read(true).append(true).open(&store).unwrap();
         holder.lock().unwrap();
+        let copy = fs::read(&store).unwrap();
         let mut kids = spawn_together(&flag, &scripts);
         lock_queue::wait_until_queued(&mut kids, &store, HOLD, &format!("round {round}"));
-        let copy = fs::read(&store).unwrap();
         assert_eq!(fs::read(&store).unwrap(), copy, "round {round}: a child wrote while another process held the exclusive lock of the store");
         holder.unlock().unwrap();
         drop(holder);
