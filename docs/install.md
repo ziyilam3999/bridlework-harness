@@ -100,9 +100,12 @@ Expected: exit 0; the first output line is `none`, and the output contains `repo
 
 ## Use the plugin
 
-This step sets five of the variables the hooks read: `HARNESS_BIN`, `HARNESS_TICKET_FILE`, `HARNESS_REPO_MAP`,
-`HARNESS_RESULT_DIR` and `HARNESS_CAPS_DIR`. The full list is in the section "Load the guard hooks for one session". Here,
-the engine, ticket file, result folder and caps folder must be absolute paths outside the repository the hooks guard.
+This step sets six of the variables the hooks read: `HARNESS_BIN`, `HARNESS_TICKET_FILE`, `HARNESS_SCOPE_FILE`,
+`HARNESS_REPO_MAP`, `HARNESS_RESULT_DIR` and `HARNESS_CAPS_DIR`. The full list is in the section "Load the guard hooks for
+one session". Here, the engine, ticket file, scope file, result folder and caps folder must be absolute paths outside the
+repository the hooks guard. The setup block below writes the scope file; until then the path hook refuses each edit.
+The other three variables are not needed for the example: without them the `gh` text hook refuses a `gh` command that
+would send text, and the session-start hook reports a refusal.
 `HARNESS_REPO_MAP` is one `id=folder` entry.
 
 <!-- step: plugin -->
@@ -110,12 +113,13 @@ the engine, ticket file, result folder and caps folder must be absolute paths ou
 W="$HOME/work"
 export HARNESS_BIN="$PREFIX/bin/harness"
 export HARNESS_TICKET_FILE="$W/tickets/ex-1.json"
+export HARNESS_SCOPE_FILE="$W/scope.txt"
 export HARNESS_REPO_MAP="example=$W/project"
 export HARNESS_RESULT_DIR="$W/res"
 export HARNESS_CAPS_DIR="$W/caps"
 test -f "$PREFIX/plugins/claude/hooks/hooks.json" && env | grep -c '^HARNESS_'
 ```
-Expected: exit 0; `5`
+Expected: exit 0; `6`
 
 To load the plugin in Claude Code, start it with `claude --plugin-dir "$PREFIX/plugins/claude"` (there is no marketplace
 manifest yet). That line is **not run by the guide test**, because Claude Code is interactive. The
@@ -140,7 +144,9 @@ The hooks read these variables. Each is an absolute path, except `HARNESS_REPO_M
 - `HARNESS_BIN`: the engine. Every hook reads it.
 - `HARNESS_TICKET_FILE`: the ticket file. The path hook and the completion hook read it.
 - `HARNESS_REPO_MAP`: one `id=folder` entry. The path hook and the completion hook read it.
-- `HARNESS_SCOPE_FILE`: the list of paths the ticket may edit. The path hook reads it.
+- `HARNESS_SCOPE_FILE`: the list of paths the ticket may edit. The path hook reads it. The file lies outside the repository.
+  Its first line is `ticket=` and the ticket's id; each further line is one path from the top of the repository, and a path
+  that ends in `/` is a whole folder. A wildcard such as `*` does not work: with one in the list, each edit is refused.
 - `HARNESS_RESULT_DIR`: the result folder. The completion hook reads it.
 - `HARNESS_CAPS_DIR`: the caps folder. The completion hook reads it.
 - `HARNESS_PRIVACY_LIST`: the deny list for text sent to GitHub. The `gh` text hook reads it.
@@ -160,7 +166,8 @@ refusing Orchestrator hook also refuses the matching tool calls of that session'
 
 ## First run on the example ticket
 
-Copy the example project and ticket, and make the project a git repository with one commit.
+Copy the example project and ticket, write the scope file (the example ticket may edit one file), and make the project a git
+repository with one commit.
 
 <!-- step: setup -->
 ```sh
@@ -168,6 +175,7 @@ R="$W/project"
 T="$W/ws/ex-1/tree"
 mkdir -p "$W" && cp -R "$PREFIX/src/examples/project-template/." "$W/" &&
 mkdir -p "$W/ws" "$W/man" "$W/res" "$W/caps" &&
+printf 'ticket=ex-1\nsrc/greeting.txt\n' > "$HARNESS_SCOPE_FILE" &&
 git -C "$R" init -q -b main &&
 git -C "$R" add -A &&
 git -C "$R" config user.name guide &&
@@ -185,6 +193,23 @@ Take the ticket in.
 "$PREFIX/bin/harness" ticket intake "$HARNESS_TICKET_FILE" --repo-map "$HARNESS_REPO_MAP"
 ```
 Expected: exit 0
+
+Ask the path hook about an edit of the listed file, then of another file. This is the command `hooks.json` registers for the
+edit tools. It allows the first and refuses the second.
+
+<!-- step: hook-edit-listed -->
+```sh
+printf '{"tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$R/src/greeting.txt" |
+  CLAUDE_PLUGIN_ROOT="$PREFIX/plugins/claude" bash "$PREFIX/plugins/claude/path-restriction-hook.sh"
+```
+Expected: exit 0
+
+<!-- step: hook-edit-other -->
+```sh
+printf '{"tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$R/README.md" |
+  CLAUDE_PLUGIN_ROOT="$PREFIX/plugins/claude" bash "$PREFIX/plugins/claude/path-restriction-hook.sh"
+```
+Expected: exit 2; `outside the declared scope`
 
 Create the ticket's workspace, a separate working tree on branch `ws/ex-1`.
 
