@@ -560,7 +560,8 @@ fn finalize_failed_run_refused_after_teardown() {
     let t0 = Instant::now();
     loop {
         let o = run(&["evidence", "show", T, "--manifest-dir", fx.md.to_str().unwrap()]);
-        if out(&o).contains("failed") {
+        // The summary line always holds `failed=<n>`, so read the state column of the run's own line (written only once the run ended).
+        if out(&o).lines().any(|l| l.starts_with("run\t") && l.split('\t').nth(3) == Some("failed")) {
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(20), "the run never reported failed: {}", out(&o));
