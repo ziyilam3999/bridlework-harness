@@ -1,6 +1,6 @@
 # Security
 
-This page says what bridlework guards, against whom, and where it stops. The other pages call a job a "ticket" and its
+This page says what bridlework guards, against whom, and where it stops. The install guide calls a job a "ticket" and its
 check a "gate".
 
 ## What it guards
