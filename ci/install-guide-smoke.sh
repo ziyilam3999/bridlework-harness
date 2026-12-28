@@ -109,7 +109,8 @@ def static_checks(text, readme):
     res.append(("static-download-lines-fail-on-http-error-and-chain", not soft, "%s" % soft))
     res.append(("static-repo-line", re.search(r"^REPO=ziyilam3999/bridlework-harness$", vb, re.M) is not None and "<owner>" not in text, "REPO line or owner placeholder"))
     head = text.split("\n## ", 1)[0]
-    want = ("Linux x86_64", "Apple silicon Mac (arm64)", "in order", "one terminal window", "stop at the first block", "404", "Build from source")
+    want = ("Linux x86_64", "Apple silicon Mac (arm64)", "in order", "one terminal window", "stop at the first block", "404", "Build from source",
+            "On Linux the downloaded engine needs glibc 2.34 or newer, for example Ubuntu 22.04 or Debian 12 (`ldd --version` shows yours).\nOn an older system it does not start.")
     res.append(("static-first-lines-both-systems-and-404", all(w in head for w in want), "the first lines lack %s" % [w for w in want if w not in head]))
     res.append(("static-no-publish-claim", not re.search(r"(?i)\bpublish", text), "a sentence says what is published"))
     fences = FENCE_ALL_RE.findall(text)

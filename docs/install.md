@@ -7,6 +7,9 @@ or does not exist: then go to "Build from source" at the end. Every step is one 
 with `Expected:` and says what you should see. The two blocks without such a line are not steps: run them only when the text
 beside them applies. `ci/install-guide-smoke.sh` runs the step blocks against a locally built fake release and a scratch clone.
 
+On Linux the downloaded engine needs glibc 2.34 or newer, for example Ubuntu 22.04 or Debian 12 (`ldd --version` shows yours).
+On an older system it does not start.
+
 Conventions in the `Expected:` lines: `exit N` is the exit code of the block (0 when absent), a `code` token must appear in
 the output, a digits-only token must be a whole output line, and `×N` after a token means exactly N lines contain it.
 
