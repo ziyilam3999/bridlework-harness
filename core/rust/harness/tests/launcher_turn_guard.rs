@@ -2,6 +2,8 @@
 //! child; records files are written by the test, the host is a stub shell script. Session names are built
 //! at run time from parts.
 #![cfg(unix)]
+mod lock_queue;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -451,8 +453,9 @@ fn the_turn_check_reads_the_records_under_the_lock() {
     let mut held: File = OpenOptions::new().read(true).append(true).open(&f).unwrap();
     held.lock().unwrap();
     let mut c = e.cmd(&exec_r1(), &["--records", rec(&f), "--provider", "zai", "--turn", "claude,zai"]);
-    let child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // on Linux the other row is written only once the launch is queued for the lock, so a launch that reads before it locks is seen
+    lock_queue::wait_until_queued(std::slice::from_mut(&mut child), &f, std::time::Duration::from_millis(300), "launch");
     r.pending(&exec_r1(), "exec", Some("zai"));
     let row = format!("{}\n", r.v.last().unwrap());
     held.write_all(row.as_bytes()).unwrap();

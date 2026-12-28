@@ -369,6 +369,19 @@ impl Fx {
         out(&o).split('\t').nth(1).and_then(|s| s.parse::<u32>().ok()).expect("pid")
     }
 
+    /// Returns once `evidence show` lists the started run as `failed`, so that a finalize after it judges an ended run.
+    fn wait_for_failed_run(&self) {
+        let t0 = Instant::now();
+        loop {
+            let o = run(&["evidence", "show", T, "--manifest-dir", self.md.to_str().unwrap()]);
+            if out(&o).lines().any(|l| l.starts_with("run\t") && l.split('\t').nth(3) == Some("failed")) {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "the run never reported failed: {}", out(&o));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn evidence_check(&self) -> Output {
         run(&["evidence", "check", T, "--manifest-dir", self.md.to_str().unwrap()])
     }
@@ -557,15 +570,7 @@ fn finalize_failed_run_refused_after_teardown() {
     let fx = Fx::new();
     fx.gate_pass();
     fx.start(None, &["sh", "-c", "exit 3"]);
-    let t0 = Instant::now();
-    loop {
-        let o = run(&["evidence", "show", T, "--manifest-dir", fx.md.to_str().unwrap()]);
-        if out(&o).lines().any(|l| l.starts_with("run\t") && l.split('\t').nth(3) == Some("failed")) {
-            break;
-        }
-        assert!(t0.elapsed() < Duration::from_secs(20), "the run never reported failed: {}", out(&o));
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    fx.wait_for_failed_run();
     let o = fx.finalize();
     assert_eq!(code(&o), 1, "stdout {} stderr {}", out(&o), err(&o));
     assert_eq!(out(&o).trim_end(), refused("evidence", "fail"));
@@ -636,8 +641,10 @@ fn finalize_prints_no_folder() {
     let fx = Fx::new();
     fx.gate_pass();
     fx.start(None, &["sh", "-c", "exit 3"]);
-    std::thread::sleep(Duration::from_millis(1500));
+    fx.wait_for_failed_run();
     let o = fx.finalize();
+    assert_eq!(code(&o), 1, "stdout {} stderr {}", out(&o), err(&o));
+    assert_eq!(out(&o).trim_end(), refused("evidence", "fail"));
     assert!(fx.leak_free(&o), "{} {}", out(&o), err(&o));
 }
 
