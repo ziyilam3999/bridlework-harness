@@ -56,7 +56,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Built on Debian 12 so the program runs on older Linux; the build sees only core/rust, with no network.
+      # Built on Debian 12; the build sees only core/rust, with no network.
       - name: Build engine
         run: docker run --rm --network none -e RUSTUP_TOOLCHAIN=1.99.1 -v "$GITHUB_WORKSPACE/core/rust:/src" -w /src rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd cargo build --release --locked --offline
       - name: Download
