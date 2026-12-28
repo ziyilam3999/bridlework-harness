@@ -145,9 +145,9 @@ The hooks read these variables. Each is an absolute path, except `HARNESS_REPO_M
 - `HARNESS_TICKET_FILE`: the ticket file. The path hook and the completion hook read it.
 - `HARNESS_REPO_MAP`: one `id=folder` entry. The path hook and the completion hook read it.
 - `HARNESS_SCOPE_FILE`: the list of paths the ticket may edit. The path hook reads it. The file lies outside the repository.
-  Its first line is `ticket=` and the ticket's id; each further line is one path from the top of the repository, and a path
-  that ends in `/` is a whole folder. A wildcard such as `*` does not work: with one in the list, each edit is refused.
-  A blank line or a line that starts with `#` is skipped.
+  Its first line is `ticket=` and the ticket's id. After it, a blank line or a line that starts with `#` is skipped; each other
+  line is one path from the top of the repository, and a path that ends in `/` is a whole folder. A wildcard such as `*` in a
+  path does not work: with one in the list, each edit is refused.
 - `HARNESS_RESULT_DIR`: the result folder. The completion hook reads it.
 - `HARNESS_CAPS_DIR`: the caps folder. The completion hook reads it.
 - `HARNESS_PRIVACY_LIST`: the deny list for text sent to GitHub. The `gh` text hook reads it.
