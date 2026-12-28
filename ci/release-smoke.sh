@@ -665,9 +665,14 @@ def arm_lint_top_and_reading(text):
                          ("second-key-true-at-the-end", text + "true: push\n", "true: push"),
                          ("tab-at-the-left-edge", text + "\ton: push\n", "\ton: push"),
                          ("inside-a-quoted-name", mutate(text, "name: release\n", 'name: "x\n').replace(on, on + '  # "\ntrue: push\n'), 'name: "x'),
-                         ("cut-short", top + "\n", "")):
+                         ("cut-short", top + "\n", ""),
+                         ("swapped", mutate(text, "  push:\n" + tags, tags + "  push:\n"), tags[:-1])):
         rc, out = lint_on(t)
         check("lint-refused:top-%s" % label, rc == 1 and "release.yml:%d:release-top" % (t.split("\n").index(at) + 1 if at else len(t.split("\n"))) in out.split("\n"))
+    rc, out = lint_on(mutate(text, on, "  push:\n"))
+    check("lint-refused:top-repeated", rc == 1 and "release.yml:%d:release-top" % (text.split("\n").index(on[:-1]) + 1) in out.split("\n"))
+    rc, out = lint_on(text + "on: push\ntrue: push\n")
+    check("lint-refused:top-two-lines", {"release.yml:%d:release-top" % (len(text.split("\n")) + i) for i in (0, 1)} <= set(out.split("\n")))
     rc, out = lint_on(mutate(text, "  push:\n", "\n  # note\n  push: # note\n"))
     check("lint-top-with-comments-and-blank-lines-clean", rc == 0)
     env, up = "    environment: release\n", "          name: release-dist\n          path: ${{ runner.temp }}/dist\n"
@@ -677,7 +682,9 @@ def arm_lint_top_and_reading(text):
                             ("in-a-one-line-run", "        run: sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh ", "        run: 'sh ci/privacy-release-artifacts.sh \"$RUNNER_TEMP/dist\""),
                             ("in-another-block", up, up + '          x: |\n            \"\n', '            "'),
                             ("key-after-a-run-block", sha, sha + "        shell: 'bash'\n", "        shell: 'bash'"),
-                            ("in-a-deeper-run", key, key + "          run: a 'b'\n", "          run: a 'b'")):
+                            ("in-a-deeper-run", key, key + "          run: a 'b'\n", "          run: a 'b'"),
+                            ("in-a-deeper-block", up, up + '          run: |\n          x: "\n', '          x: "'),
+                            ("after-a-longer-run-line", up, up + '        run: |-\n          x: "\n', '          x: "')):
         t = mutate(text, a, b)
         rc, out = lint_on(t)
         check("lint-refused:quote-%s" % label, rc == 1 and "release.yml:%d:release-quote" % (t.split("\n").index(at) + 1) in out.split("\n"))
