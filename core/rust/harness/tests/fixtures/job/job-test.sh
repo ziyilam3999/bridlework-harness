@@ -1,6 +1,6 @@
 #!/bin/bash
-# job-test.sh <engine>: plugins/claude/job.py in a made-up install, a new HOME and two made-up repos.
-# One PASS: or FAIL: line per arm; the last line is job-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
+# job-test.sh <engine>: plugins/claude/job.py in a made-up install, a new HOME and made-up repos.
+# A PASS: or FAIL: line per arm; a whole run ends with job-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
@@ -47,6 +47,7 @@ no two-line-check "--check must be one line" --check "a
 b"
 for f in 'src/*.txt' 'a?' 'a[' 'a]' 'a\b' 'a"' '#a' ' a' $'a\tb' $'a\177' ../b /etc/x .git/config .Claude/x ''; do no "files-refused-[$f]" "cannot be in --files" --files "$f"; done
 no link-in-files "is a link or lies behind one" --repo "$O" --files src/one.txt way/one.txt
+no file-with-a-slash "is a file: leave out the /" --files src/one.txt/
 no ignored-file "git does not hold it" --repo "$O" --files ign
 no the-jobs-own-folder "keeps its check" --files Gates/x
 no letters-that-are-no-text "Stopped: 'utf-8'" --job $'\xff'
@@ -71,7 +72,7 @@ job new fix-c --repo "$B" --job j --files src/ to-come/ src --check "$C"; [ "$(t
 N=abcdefghijabcdefghijabcdefghijabcdefghij
 job new "$N" --repo "$T/plain" --job j --files src --check "$C"; want name-of-40 2 "is not a git repo"
 job new "${N}k" --repo "$T/plain" --job j --files src --check "$C"; want name-of-41 2 "a job name is"
-export GIT_DIR=/nowhere; no the-callers-git-settings-do-not-count "passes before any change" --check true; unset GIT_DIR
+export GIT_DIR=/nowhere; no the-callers-GIT_DIR-does-not-count "passes before any change" --check true; unset GIT_DIR
 mv "$HOOK" "$T/hook"; echo 'exit 0' >"$HOOK"; no guard-that-lets-all-through "the guard did not answer as it should"
 echo 'echo "refused: the edit is outside the declared scope" >&2; exit 2' >"$HOOK"; no guard-that-refuses-all "the guard did not answer as it should"; mv "$T/hook" "$HOOK"
 mv "$HOME/bridlework/bin" "$T/off"; no no-engine "the engine is not at"; mv "$T/off" "$HOME/bridlework/bin"

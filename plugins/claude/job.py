@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """job.py: one bridlework job from a repo folder, a line of text, the files that may change and a check command.
 
-  python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>"
+  python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>" [--stays-green]
 
 A path in --files counts from the top of the repo; a folder covers what is in it. The check runs in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
-Your repo and Claude settings are not touched. Exit 0: done. 2: refused, or it could not run.
+job.py itself changes no file or branch of your repo and no Claude settings. Exit 0: done. 2: refused, or it could not run.
 """
 import argparse, json, os, re, shutil, signal, subprocess, sys
 
@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 ENGINE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "harness")
 JOBS = os.path.join(os.path.expanduser("~"), "bridlework-jobs")
 MINUTES = 10
-# The caller's git and harness settings do not reach a job.
+# Left out: the caller's variables that start with GIT_ or HARNESS_.
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}
 
 
@@ -43,7 +43,7 @@ def tail(text):
 
 def folder(name):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
-        raise No("a job name is 1 to 40 small letters, digits and hyphens, such as fix-greeting.")
+        raise No("a job name is 1 to 40 small letters, digits and hyphens, no hyphen first, such as fix-greeting.")
     return os.path.join(JOBS, name)
 
 
@@ -58,12 +58,14 @@ def scope_of(repo, files):
     for p in files:
         parts = (p[:-1] if p.endswith("/") else p).split("/")
         if re.search(r'[\x00-\x1f\x7f\\*?\[\]"]', p) or p.startswith("#") or p != p.strip() or any(c in ("", ".", "..") or c.lower() in (".git", ".claude") for c in parts):
-            raise No("%r cannot be in --files: name a file or a folder from the top of the repo, with no wildcard, and not .git or .claude." % p)
+            raise No("%r cannot be in --files: name a file or a folder from the top of the repo, with no wildcard, quote or backslash, no # in front and no space at an end, and not .git or .claude." % p)
         if parts[0].lower() == "gates":
             raise No("%r cannot be in --files: the job keeps its check in a folder of that name." % p)
         full = os.path.join(repo, *parts)
         if os.path.realpath(full) != full:
-            raise No("%r is a link or lies behind one: name the file it leads to." % p)
+            raise No("%r is a link or lies behind one: name what it leads to, if that is in the repo." % p)
+        if p.endswith("/") and os.path.isfile(full):
+            raise No("%r is a file: leave out the / at its end." % p)
         if os.path.isfile(full) and not git(repo, "--literal-pathspecs", "ls-files", "--", "/".join(parts)):
             raise No("%r is there, but git does not hold it under this name. Look at the capital letters and at .gitignore." % p)
         p = "/".join(parts) + ("/" if p.endswith("/") or os.path.isdir(os.path.join(repo, p)) else "")
@@ -76,10 +78,10 @@ def look_at_repo(path):
     repo = os.path.realpath(os.path.expanduser(path))
     top = git(repo, "rev-parse", "--show-toplevel", ok=False) if os.path.isdir(repo) else None
     if top is None:
-        raise No("%s is not a git repo. A job needs a folder made with git init or git clone." % repo)
+        raise No("%s is not a git repo with files that git can work in. Make one with git init or git clone." % repo)
     top = os.path.realpath(top.rstrip("\n"))
     if top != repo:
-        raise No("%s is a folder inside a repo. Give the top folder: %s" % (repo, top))
+        raise No("%s is not the top folder of a repo as git names it. Give the top folder: %s" % (repo, top))
     if git(repo, "rev-parse", "-q", "--verify", "HEAD", ok=False) is None:
         raise No("%s has no commit yet. Make a first commit, then run this again." % repo)
     dirty = changed(repo)
@@ -88,10 +90,10 @@ def look_at_repo(path):
     if "160000 commit" in git(repo, "ls-tree", "-r", "HEAD"):
         raise No("%s holds a git submodule; a job cannot run there." % repo)
     if any(n.lower() == "gates" for n in git(repo, "ls-tree", "-z", "--name-only", "HEAD").split("\0")):
-        raise No('%s has a folder "gates" of its own. Use the part "Your first job of your own" of docs/install.md there.' % repo)
+        raise No('%s has a folder "gates" of its own, or a file of that name. For such a folder, use the part "Your first job of your own" of docs/install.md.' % repo)
     who = [(git(repo, "config", k, ok=False) or "").strip() for k in ("user.name", "user.email")]
     if not all(who):
-        raise No("git does not know your name yet. Set it with git config --global user.name and user.email, then run this again.")
+        raise No("git does not know your name or your email yet. Set both with git config --global user.name and user.email, then run this again.")
     return repo, who
 
 
@@ -103,14 +105,14 @@ def first_run(work, args):
         raise No("the check ran over %d minutes. Give a shorter one." % MINUTES)
     text = tail(r.stdout.decode("utf-8", "replace"))
     if r.returncode in (126, 127) or r.returncode < 0:
-        raise No("the check could not run:\n%s    It runs in a fresh copy of the repo: what git does not hold, such as installed packages, is not there." % text)
+        raise No("the check could not run to its end:\n%s    It runs in a fresh copy of the repo: what git does not hold, such as installed packages, is not there." % text)
     if args.stays_green and r.returncode != 0:
         raise No("the check fails before any change, so --stays-green does not fit:\n" + text)
     if not args.stays_green and r.returncode == 0:
         raise No("the check passes before any change, so it cannot show that the job is done. Give a check that fails now, or add --stays-green for one that must go on passing, such as a test suite.")
     left = changed(work)
     if left:
-        raise No("the check writes files that git sees (%s). Name them in the repo's .gitignore, commit that, then run this again." % ", ".join(e[3:] for e in left[:5]))
+        raise No("the check writes files that git sees (%s). A new file: name it in the repo's .gitignore and commit that. A file git holds: the check must leave it as it was." % ", ".join(e[3:] for e in left[:5]))
     return text
 
 
@@ -150,7 +152,7 @@ def fill(d, args, repo, who, files):
         raise No("the guard did not answer as it should (%s; %s)." % (yes[1] or yes[0], no[1] or no[0]))
     base = git(work, "rev-parse", "HEAD").strip()
     text = first_run(work, args)
-    # Last: a folder without this file is no job.
+    # Written last, after the guard and the check.
     put(d + "/job.json", json.dumps({"repo": repo, "start": start, "base": base, "files": files, "job": args.job, "check": args.check}) + "\n")
     return text
 
@@ -159,13 +161,13 @@ def new(args):
     d = folder(args.name)
     for what, v in (("--job", args.job), ("--check", args.check)):
         if not v.strip() or any(ord(c) < 32 or ord(c) == 127 for c in v):
-            raise No("%s must be one line of text." % what)
+            raise No("%s must be one line, not blank, with no tab." % what)
     if not os.access(ENGINE, os.X_OK):
-        raise No("the engine is not at %s. Install the release again." % ENGINE)
+        raise No("the engine is not at %s, or it cannot be started. Install it again." % ENGINE)
     repo, who = look_at_repo(args.repo)
     files = scope_of(repo, args.files)
     if os.path.lexists(d) or git(repo, "rev-parse", "-q", "--verify", "refs/heads/bridlework-" + args.name, ok=False):
-        raise No("the job name %s is in use. Take another name." % args.name)
+        raise No("the job name %s is in use (its folder, or a branch bridlework-%s in the repo). Take another name." % (args.name, args.name))
     os.makedirs(JOBS, exist_ok=True)
     for s in (signal.SIGTERM, signal.SIGHUP):  # stopped from outside: the folder goes too
         signal.signal(s, lambda *_: sys.exit(2))
@@ -173,11 +175,11 @@ def new(args):
     try:
         text = fill(d, args, repo, who, files)
     except BaseException:
-        shutil.rmtree(d, ignore_errors=True)  # made a moment ago by this call
+        shutil.rmtree(d, ignore_errors=True)  # made by this call
         raise
-    print("Job %s is ready. %s is not changed.\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, ", ".join(files), d))
+    print("Job %s is ready. Its repo: %s\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, ", ".join(files), d))
     print("  The check %s before the change:\n%s" % ("passes" if args.stays_green else "fails, as it should,", text), end="")
-    print("  Guard tried: an edit of a listed file goes through, an edit of another file is refused.")
+    print("  Path hook tried on two paths: the listed one goes through, the other one is refused.")
 
 
 def main():
