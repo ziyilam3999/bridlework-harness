@@ -313,7 +313,7 @@ and set `P=` to its top folder and `F=` to the file the job changes, as a path f
 stands without a `/` at the end, such as `"src"`, and its line covers the files in it. With `"both_ends":true` the check has
 to fail before the change and pass after it; write `false` for one that passes already, such as your test suite. Look before
 the next block: without `gates/path-map.json` the gate stops later with `path map missing`, and it also stops when the
-project holds an uncommitted or untracked file.
+project holds an uncommitted or untracked file, such as one your test suite writes there: name it in a committed `.gitignore`.
 
 The next block writes the ticket and the scope file, makes the work copy on branch `ws/mine-1`, and asks the path hook about
 an edit there. The path hook guards one folder in a session, the one `HARNESS_REPO_MAP` names, so the block points it at the
@@ -350,10 +350,12 @@ printf '%s' '{"tool_name":"TaskUpdate","tool_input":{"status":"completed"}}' |
 Expected: exit 0; `done=allowed`, `last_gate=pass` and `gate_current=yes`
 
 When the gate stops with `the repo folder is not clean`, the change is committed already: put a changed file back with
-`git -C "$P" restore <file>` or move an untracked one out of the project, then run the block again from its line
-`"$HARNESS_BIN" ticket gate` on. After `result=fail`, change the file again and run the whole block. For a next job, run the
-last two blocks with `mine-2` in place of `mine-1`, an edit of its own, and a check that fails before that edit or
-`"both_ends":false`: `two` passes already at the base of a second job.
+`git -C "$P" restore <file>` (its uncommitted edit is lost) or move an untracked one out of the project, then run the block
+again from its line `"$HARNESS_BIN" ticket gate` on. After `result=fail` with `class=check-failed`, change the file again in
+the work copy and run the block without its first line. With `unmapped-path` or `passes-at-base`, or after `the next run is
+refused`, a new edit does not help: go on with a next job. For that, first commit its check and any change in `gates/` in the
+project, then run the last two blocks with `mine-2` in place of `mine-1` and an edit of its own. The check has to fail before
+that edit or have `"both_ends":false`; `two` passes already after a first job that passed.
 
 ## Upgrade
 
