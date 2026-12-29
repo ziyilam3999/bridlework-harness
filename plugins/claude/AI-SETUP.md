@@ -40,6 +40,7 @@ if [ "$(uname -s)" = Darwin ]; then shasum -a 256 -c two; else sha256sum -c two;
 mkdir new new/bin new/plugins &&
 tar -xzf "$E.tar.gz" --strip-components=1 -C new/bin "$E/harness" &&
 tar -xzf "$G" --strip-components=2 -C new/plugins &&
+if [ ! -f new/plugins/claude/job.py ] || [ ! -f new/plugins/claude/AI-SETUP.md ]; then echo "Release $V does not hold this setup."; false; fi &&
 new/bin/harness --version &&
 if [ -e "$P" ]; then mv "$P" "$P.old-$(date +%Y%m%d%H%M%S)"; fi &&
 mv new "$P" &&

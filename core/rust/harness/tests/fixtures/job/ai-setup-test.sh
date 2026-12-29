@@ -58,6 +58,10 @@ cp "$T/rel/$E.tar.gz" "$T/good"; printf x >>"$T/rel/$E.tar.gz"; install bash "$T
 cp "$T/install.sh" "$T/i"; sed '$s/$/ || true/' "$T/i" >"$T/install.sh"; install bash "$T/h3"; mv "$T/i" "$T/install.sh"; [ ! -e "$T/h3/bridlework" ]; ok nor-with-a-word-behind-the-block $?
 grep -v "$G" "$T/rel/SHA256SUMS" >"$T/s"; cp "$T/s" "$T/rel/SHA256SUMS"; cp "$T/good" "$T/rel/$E.tar.gz"; install bash "$T/h4"
 [ "$rc" != 0 ] && [ ! -e "$T/h4/bridlework" ]; ok download-with-no-checksum-is-not-installed $?
+for f in job.py AI-SETUP.md; do
+  mv "$T/p/bridlework-harness/plugins/claude/$f" "$T/f"; release; install bash "$T/h6"; mv "$T/f" "$T/p/bridlework-harness/plugins/claude/$f"
+  [ "$rc" != 0 ] && [ "${o##*$'\n'}" = "Release $V does not hold this setup." ] && [ ! -e "$T/h6/bridlework" ]; ok "release-without-$f-is-refused" $?
+done
 printf '#!/bin/sh\nexit 1\n' >"$T/p/$E/harness"; release; install bash "$H"
 [ "$rc" != 0 ] && "$H/bridlework/bin/harness" --version >/dev/null && [ "$(ls -d "$H"/bridlework.old-* | wc -l | tr -d ' ')" = 1 ]; ok engine-that-does-not-start-leaves-the-older-install $?
 echo "ai-setup-test: PASS=$pass FAIL=$fail"
