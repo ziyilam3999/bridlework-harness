@@ -16,6 +16,7 @@ MINUTES = 10
 # Left out: the caller's variables that start with GIT_ or HARNESS_. With GIT_OPTIONAL_LOCKS=0, git status writes no index.
 ENV = dict({k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}, GIT_OPTIONAL_LOCKS="0")
 STOP = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+STATE = {"hold": False, "seen": False}
 
 
 class No(Exception):
@@ -28,11 +29,19 @@ def calm():
         signal.signal(s, signal.SIG_IGN)
 
 
+def stop(*_):
+    """The first stop signal ends the call; during a hold it is kept until the hold is over."""
+    STATE["seen"] = True
+    if not STATE["hold"]:
+        calm()
+        sys.exit(2)
+
+
 def end(p):
     """p runs in a process group of its own, with what it started. That group is killed and waited for here."""
     try:
         os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         p.kill()  # it ended, or it is not in a group of its own yet
     p.wait()
     for _ in range(200):  # 10 seconds at most; a child started late gets the signal too
@@ -40,15 +49,21 @@ def end(p):
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             return
+        except PermissionError:  # macOS: what is left is dead, but not collected yet
+            pass
         time.sleep(0.05)
 
 
 def run(args, **kw):
     """Starts one child in a process group of its own, so that end() reaches what the child started too."""
     data, limit = kw.pop("input", None), kw.pop("timeout", None)
+    STATE["hold"] = True  # until p is known, so that a stop reaches the child too
     p = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          env=kw.pop("env", ENV), start_new_session=True, **kw)
     try:
+        STATE["hold"] = False
+        if STATE["seen"]:
+            stop()
         out, _ = p.communicate(data, timeout=limit)
     except BaseException:  # the time limit, or a stop
         calm()
@@ -228,10 +243,12 @@ def new(args):
         raise No("the job name %s is in use (its folder, or a branch bridlework-%s in the repo). Take another name." % (args.name, args.name))
     os.makedirs(JOBS, exist_ok=True)
     for s in STOP:  # on these the folder goes too
-        signal.signal(s, lambda *_: sys.exit(2))
+        signal.signal(s, stop)
+    STATE["hold"] = True  # the first run() in fill() ends it
     os.mkdir(d)
     try:
         text = fill(d, args, repo, who, files)
+        calm()  # the job is made: it stays
     except BaseException as e:
         if not remove(d):
             raise No("%sThe job folder %s is still there, so the name %s is in use until you remove it by hand."
