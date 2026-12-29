@@ -507,7 +507,8 @@ def arm_planted():
             was = snap(home)
             # a new shell: the blocks before it set its variables, and a download block among them stops at the folder it made
             r = run_guide(guide, only=earlier + (step,), resume=True)[-1:]
-            check("planted-l-%s-stops-at-%s" % (step, kind), red(r, step, "File exists") and snap(home) == was, "results %s, unchanged %s" % (r, snap(home) == was))
+            # the mkdir of a newer Linux says "Already exists" at a broken link
+            check("planted-l-%s-stops-at-%s" % (step, kind), (red(r, step, "File exists") or kind == "broken-link" and red(r, step, "mkdir: Already exists")) and snap(home) == was, "results %s, unchanged %s" % (r, snap(home) == was))
             if (step, kind) == ("setup", "folder"):
                 r = run_guide(guide, only=("vars", "plugin", "setup"), resume=True, mutate=lambda s, b: b.replace('/bridlework-example"', '/other"', 1))
                 check("planted-l-setup-passes-with-another-W", len(r) == 3 and all(c for _, c, _ in r), "results %s" % r)
