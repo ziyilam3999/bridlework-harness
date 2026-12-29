@@ -254,7 +254,8 @@ def check(args):
     work, branch = d + "/work", "bridlework-" + args.name
     merge = "It is on the branch %s of %s. To take it over, type:\n\n  %s" % (branch, j["repo"], " ".join(shlex.quote(a) for a in ("git", "-C", j["repo"], "merge", branch)))
     if git(j["repo"], "rev-parse", "-q", "--verify", "refs/heads/" + branch, ok=False):
-        if git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) is None:
+        mine = git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False)
+        if mine is None or git(j["repo"], "merge-base", "--is-ancestor", mine.strip(), "refs/heads/" + branch, ok=False) is None:
             raise No("%s has a branch %s that this job did not make. Rename that branch, then run this again." % (j["repo"], branch))
         print("Job %s has passed already and is closed. A further change is a new job.\n%s" % (args.name, merge))
         return 0
@@ -269,7 +270,7 @@ def check(args):
         return 1
     if changed(work):
         git(work, "add", "-A")
-        git(work, "commit", "-q", "-m", j["job"])
+        git(work, "commit", "-q", "--cleanup=verbatim", "-m", j["job"])
     g = guard_env(folder(args.name))
     r = run([ENGINE, "ticket", "gate", g["HARNESS_TICKET_FILE"], "--repo-map", g["HARNESS_REPO_MAP"], "--base", j["base"], "--result-dir", g["HARNESS_RESULT_DIR"], "--caps-dir", g["HARNESS_CAPS_DIR"]])
     said = r.stdout.decode("utf-8", "replace")
