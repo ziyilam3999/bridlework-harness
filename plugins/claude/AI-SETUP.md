@@ -47,8 +47,9 @@ echo "bridlework $V is installed in $P"
 )
 ```
 
-It worked when the last line starts with `bridlework` and says `is installed in`. Otherwise nothing was put in place: tell your
-user the error. "No download for this computer", or an engine that does not start: the way is "Build from source" in
+It worked when the last line starts with `bridlework` and says `is installed in`. Otherwise it is not installed: tell your
+user the error. When `~/bridlework` is gone and a new `~/bridlework.old-<time>` is there, move that one back.
+"There is no download for this computer", or an engine that does not start: the way is "Build from source" in
 <https://github.com/ziyilam3999/bridlework-harness/blob/master/docs/install.md>.
 
 ## 2. What to ask your user, for each job
@@ -79,7 +80,8 @@ python3 ~/bridlework/plugins/claude/job.py new fix-greeting --repo "/path/to/the
 
 It makes a folder of its own in `~/bridlework-jobs` with a copy of the repo, runs the check once, tries the guard, and prints
 the line your user types. It takes as long as the check: give the command time. The repo is not changed. When it says
-`Stopped:`, nothing was made; the sentence says what to mend. Read the check's lines in the output: it has to fail because the job is not done, not because of a typing mistake.
+`Stopped:`, no job was made; the sentence says what to mend. Read the check's lines in the output: without `--stays-green` it
+has to fail because the job is not done, not because of a typing mistake.
 
 ## 4. What to tell your user
 
@@ -87,7 +89,7 @@ After the install, in these words:
 
 > bridlework is installed. Your repos and your Claude settings were not changed. For each new job, in this repo or another one,
 > ask an AI: "Read ~/bridlework/plugins/claude/AI-SETUP.md and set up a job in (folder): (what should change)." You then get
-> one line to type in a terminal. Claude Code opened in the usual way has no guard; only that line turns it on.
+> one line to type in a terminal. Claude Code opened in the usual way has no guard; that line turns it on.
 
 After each `new`, with the name of the job in place of `fix-greeting`:
 
@@ -96,7 +98,7 @@ After each `new`, with the name of the job in place of `fix-greeting`:
 > `python3 ~/bridlework/plugins/claude/job.py open fix-greeting`
 >
 > Claude Code opens on a copy of your repo. If it asks whether you trust the folder: it is as safe as your repo, whose own
-> Claude settings load there too. It may edit only the files we listed. When it is done, this line says passed or not:
+> Claude settings load there too. Its edit tools work only on the files we listed. When it is done, this line says passed or not:
 >
 > `python3 ~/bridlework/plugins/claude/job.py check fix-greeting`
 
@@ -106,12 +108,14 @@ Your user types the `open` line: it starts a program that needs a terminal. You 
 
 - `PASSED`: the change is on a new branch of the repo, and the output holds the `git merge` line that takes it over. Show your
   user the change before they type it. Changes in the repo that are not committed stay: git stops when the merge would touch them.
-- `NOT PASSED`: the output says why. Try the check in the work copy, mend it there and run `check` again. After the same
-  failure twice the job is closed: find the cause, then make a new job with a new name.
+- `NOT PASSED`: the output says why. Try the check in the work copy, `~/bridlework-jobs/<name>/work`, mend it there and run
+  `check` again. The second time the check fails the job can be closed, also when the error is another one: find the cause,
+  then make a new job with a new name.
 
 ## 6. What the guard does not cover
 
-Tell your user this too: the guard holds the edit tools only. A shell command that Claude Code runs can still change any file
-your user can change. `check` finds such a change in the work copy, not one elsewhere. A passed check says that the check
-passed, not that the change is right. The full list is in
+Tell your user this too: the list of files binds the edit tools only. A shell command that Claude Code runs can still change any
+file your user can change. `check` finds such a change in the work copy, but not in a file that git ignores, and not one
+elsewhere. A passed check says that the check passed, not that the change is right. In a job, a `gh` command that publishes
+text, such as `gh pr create`, is refused. The full list is in
 <https://github.com/ziyilam3999/bridlework-harness/blob/master/SECURITY.md>.
