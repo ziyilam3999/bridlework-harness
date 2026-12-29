@@ -14,7 +14,10 @@ The release notes are a fixed template. The tarballs are reproducible: the same 
 
 1. In one PR, bump `version` in `core/rust/harness/Cargo.toml` and regenerate both plugin.json files with
    `harness plugin plugin-json` and `harness plugin plugin-json --profile orchestrator` (they print the text of
-   `plugins/claude/.claude-plugin/plugin.json` and `plugins/claude/orchestrator/.claude-plugin/plugin.json`). Merge it.
+   `plugins/claude/.claude-plugin/plugin.json` and `plugins/claude/orchestrator/.claude-plugin/plugin.json`). The version also
+   stands in `core/rust/Cargo.lock`, in `V=` of `plugins/claude/AI-SETUP.md`, in `docs/install.md` and in the two smokes
+   `ci/release-smoke.sh` and `ci/install-guide-smoke.sh`. Merge it, then tag soon: the front page leads
+   to `AI-SETUP.md` on `master`, which names the new download.
 2. From a worktree at `origin/master` (never the primary clone), tag and push:
 
        git tag -a vX.Y.Z -m vX.Y.Z

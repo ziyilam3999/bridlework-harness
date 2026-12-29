@@ -1,4 +1,4 @@
-//! `plugins/claude/AI-SETUP.md` names this version, and its two sh blocks work (its own test script, with this engine).
+//! `plugins/claude/AI-SETUP.md` names this version, the README and the install guide link to it, and its commands work (its own test script, with this engine).
 #![cfg(unix)]
 use std::process::Command;
 
@@ -7,6 +7,14 @@ const PAGE: &str = include_str!("../../../../plugins/claude/AI-SETUP.md");
 #[test]
 fn the_page_installs_this_version() {
     assert_eq!(PAGE.matches(concat!("\nV=", env!("CARGO_PKG_VERSION"), "\n")).count(), 1);
+}
+
+#[test]
+fn the_front_page_and_the_guide_lead_to_it() {
+    assert!(include_str!("../../../../README.md").contains("](plugins/claude/AI-SETUP.md)"));
+    // The guide's top, before its first step.
+    let top = include_str!("../../../../docs/install.md").split("<!-- step:").next().unwrap();
+    assert!(top.contains("](../plugins/claude/AI-SETUP.md)"));
 }
 
 #[test]

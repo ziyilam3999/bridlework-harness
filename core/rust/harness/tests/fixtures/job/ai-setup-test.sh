@@ -1,5 +1,5 @@
 #!/bin/bash
-# ai-setup-test.sh <engine>: the two sh blocks of plugins/claude/AI-SETUP.md, each in a new shell with a made-up HOME, on a made-up release.
+# ai-setup-test.sh <engine>: the two sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME, on a made-up release; `claude` is a stand-in.
 # Changed in them: the R= line, the path of the repo and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
@@ -49,6 +49,12 @@ o=$(bash "$T/new.sh" 2>&1); rc=$?
 # The two lines the user is told, taken out of the page.
 sed -n 's/^> `\(python3 .*\)`$/\1/p' "$PAGE" >"$T/said"
 [ "$(wc -l <"$T/said" | tr -d ' ')" = 2 ]; ok page-tells-two-lines $?
+mkdir "$T/bin" && printf '#!/bin/sh\necho "opened in $(pwd)"\n' >"$T/bin/claude" && chmod 755 "$T/bin/claude"
+o=$(PATH="$T/bin:$PATH" bash -c "$(sed -n 1p "$T/said")" 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$o" = "opened in $H/bridlework-jobs/fix-greeting/work" ]; ok open-line-of-the-page $?
+echo hello >"$H/bridlework-jobs/fix-greeting/work/src/greeting.txt"
+o=$(bash -c "$(sed -n 2p "$T/said")" 2>&1); rc=$?
+[ "$rc" = 0 ] && [[ "$o" == PASSED* ]]; ok check-line-of-the-page $?
 
 cp "$T/rel/$G" "$T/good"; printf x >>"$T/rel/$G"; install bash "$T/h3"; mv "$T/good" "$T/rel/$G"
 [ "$rc" != 0 ] && [ ! -e "$T/h3/bridlework" ]; ok changed-plugin-is-not-installed $?

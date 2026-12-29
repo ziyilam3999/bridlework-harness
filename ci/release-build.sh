@@ -212,16 +212,18 @@ for t, edata in packed:
     enames.append(ename)
 engines = "(the harness engines)" if len(enames) > 1 else "(the harness engine, built from this tag)"
 guide = "https://github.com/ziyilam3999/bridlework-harness/blob/v%s/docs/install.md" % ver
+page = "https://github.com/ziyilam3999/bridlework-harness/blob/v%s/plugins/claude/AI-SETUP.md" % ver
 notes = (
     "# bridlework-harness v%s\n\n"
     "bridlework-harness is a plugin for Claude Code and the engine it calls. With the plugin loaded, the edit tools are refused "
     "outside the files listed for the job. The file list does not limit shell commands.\n\n"
-    "Start with the install guide: %s\n\n"
+    "Are you an AI, asked to set this up for somebody? Follow this page: %s\n\n"
+    "By hand, start with the install guide: %s\n\n"
     "You paste its blocks into a terminal. They download the plugin, the engine for your machine and the source archive of this "
     "tag, check the plugin and the engine against SHA256SUMS, and run a sample job; no Claude account is needed for that. "
     "The downloads are for Linux x86_64 and Macs with Apple silicon. "
     "Do not download the files with a web browser: on a Mac the engine may then be blocked.\n\n"
-    "Assets: %s (the plugins/claude bundle at this tag) and %s %s.\n" % (ver, guide, name, ", ".join(enames), engines)
+    "Assets: %s (the plugins/claude bundle at this tag) and %s %s.\n" % (ver, page, guide, name, ", ".join(enames), engines)
 )
 with open(os.path.join(dist, "release-notes.md"), "w", encoding="utf-8", newline="\n") as fh:
     fh.write(notes)
