@@ -24,14 +24,13 @@ repo() {
 # edit <job> <file under ~/bridlework-jobs>: the answer of the hook hooks.json names, with the settings `open` gives
 edit() {
   o=$(cd / && printf '{"tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$W/$2" |
-    PATH="$T/bin:$PATH" python3 "$J" open "$1" hook 2>&1); rc=$?
+    PATH="$T/bin:$PATH" ASK_HOOK=1 python3 "$J" open "$1" 2>&1); rc=$?
 }
-# A stand-in for claude: with the word hook it asks the path hook, else it prints what it was given.
+# A stand-in for claude: with ASK_HOOK set it asks the path hook, else it prints what it was given.
 cat >"$T/bin/claude" <<'EOF'
 #!/bin/sh
-for last; do :; done
-[ "$last" = hook ] && exec bash "$3/path-restriction-hook.sh"
-echo "in $(pwd)"; env | grep '^HARNESS_' | sort; printf '%s\n' "$@"
+[ -n "$ASK_HOOK" ] && exec bash "$3/path-restriction-hook.sh"
+echo "in $(pwd)"; env | grep -e '^HARNESS_' -e '^CLAUDE_CODE_SIMPLE=' -e '^CLAUDE_CODE_SAFE_MODE=' | sort; printf '%s\n' "$@"
 EOF
 chmod 755 "$T/bin/claude"
 A="$T/repo a" B="$T/b"
@@ -51,17 +50,21 @@ edit fix-a fix-a/work/other.txt; want edit-of-another-file-refused 2 "outside th
 edit fix-b fix-b/work/src/new.txt; want edit-in-a-listed-folder 0 ""
 edit fix-a fix-b/work/src/one.txt; want edit-in-the-other-job-refused 2 "the edit is outside the repo"
 edit fix-a fix-a/scope.txt; want edit-of-the-jobs-own-papers-refused 2 "the edit is outside the repo"
-o=$(PATH="$T/bin:$PATH" HARNESS_PUBLIC_REPO=x/y python3 "$J" open fix-a --model m 2>&1); rc=$?
+o=$(PATH="$T/bin:$PATH" HARNESS_PUBLIC_REPO=x/y CLAUDE_CODE_SIMPLE=1 CLAUDE_CODE_SAFE_MODE=1 python3 "$J" open fix-a --model m --permission-mode=plan --output-format text -p --print --verbose -c --continue 2>&1); rc=$?
 want open-starts-in-the-work-copy 0 "in $W/fix-a/work"
 want open-loads-the-plugin 0 "--plugin-dir
 $HOME/bridlework/plugins/claude"
-want open-hands-on-options 0 "--model
-m"
+want open-hands-on-options 0 "$HOME/bridlework/plugins/claude
+$(printf '%s\n' --model m --permission-mode=plan --output-format text -p --print --verbose -c --continue)"
+[[ "$o" != *CLAUDE_CODE_S* ]]; ok open-drops-two-variables-of-claude $?
 [ "$(echo "$o" | grep -c '^HARNESS_')" = 7 ]; ok open-sets-seven-values-and-drops-the-callers $?
 o=$(PATH=/usr/bin:/bin python3 "$J" open fix-a 2>&1); rc=$?; want open-without-claude 2 "no command named claude"
+for s in --bare --safe-mode "--settings x" --worktree word "--model -x" --model=-x --model --verbose=1 "--model m --bare"; do
+  o=$(PATH="$T/bin:$PATH" python3 "$J" open fix-a $s 2>&1); rc=$?; want "open-refuses-[$s]" 2 "Stopped: open cannot hand on "
+done
 
-job check fix-a; want check-before-an-edit 1 "NOT PASSED: no listed file was changed yet"
-echo three >>"$W/fix-a/work/src/one.txt"; job check fix-a; want check-red 1 "One more failure of this kind closes the job"
+job check fix-a; want check-before-an-edit 1 "NOT PASSED: no change of a listed file was seen"
+echo three >>"$W/fix-a/work/src/one.txt"; job check fix-a; want check-red 1 "The job is closed when runs keep failing"
 echo two >>"$W/fix-a/work/src/one.txt"; echo y >"$W/fix-a/work/other.txt"
 job check fix-a; want check-names-a-file-outside-the-job 1 "changed in the work copy: other.txt"
 echo x >"$W/fix-a/work/other.txt"; echo 1 >"$W/fix-a/work/src/one.txt.bak"
@@ -70,17 +73,29 @@ job check fix-a --quick; want check-takes-no-option 2 "not known: --quick"
 ENG="$HOME/bridlework/bin/harness"; mv "$ENG" "$T/eng"
 for s in 'exit 0' 'echo "ticket=fix-a head=HEAD result=pass done=allowed"; exit 3' 'echo "x: ticket=fix-a head=HEAD result=pass done=allowed"' 'echo "ticket=fix-a head=HEAD result=pass done=allowed-not"' 'echo "ticket=fix-a head=HEAD result=none"; exit 1' 'echo "ticket=fix-a head=HEAD result=fail done=refused"; exit 3' 'echo "ticket=fix-a head=HEAD result=refused done=refused reason=wall-time-budget"; exit 1'; do
   printf '#!/bin/sh\n%s\n' "$s" >"$ENG"; chmod 755 "$ENG"; job check fix-a; want "check-with-an-engine-that-says-[$s]" 2 "could not be judged"
-done; printf '#!/bin/sh\necho ticket=fix-a head=HEAD result=refused done=refused reason=fix-round-cap; exit 1\n' >"$ENG"; job check fix-a; want check-at-the-round-cap 1 "job fix-a is closed"; mv "$T/eng" "$ENG"
+done; printf '#!/bin/sh\necho ticket=fix-a head=HEAD result=refused done=refused reason=fix-round-cap; exit 1\n' >"$ENG"; job check fix-a; want check-at-the-round-cap 1 "job fix-a is closed"
+printf '#!/bin/sh\necho $$ >"%s/pid"; kill -9 $PPID; exec sleep 25 >/dev/null 2>&1\n' "$T" >"$ENG"; job check fix-a; want check-is-killed 137 ""; mv "$T/eng" "$ENG"
 git -C "$A" branch bridlework-fix-a; job check fix-a; want check-with-a-branch-of-another 2 "does not hold this job's result"; git -C "$A" branch -q -D bridlework-fix-a
-job check fix-a; want check-green 0 "PASSED: job fix-a. Changed: src/one.txt"
-want check-prints-the-line-to-take-it-over 0 "git -C '$A' merge bridlework-fix-a"
-[ "$(git -C "$A" diff --name-only main bridlework-fix-a)$(git -C "$A" rev-list --count main..bridlework-fix-a)" = src/one.txt1 ]; ok branch-holds-the-change-alone $?
+kill "$(cat "$T/pid")"; ok a-killed-call-and-its-child-do-not-hold-the-next $?
+job check fix-a; S=$(git -C "$A" rev-parse bridlework-fix-a); git -C "$A" branch -q -D bridlework-fix-a; sleep 1; job check fix-a; [ "$(git -C "$A" rev-parse bridlework-fix-a)" = "$S" ]; ok a-second-try-makes-the-same-commit $?
+want check-green 0 "PASSED: job fix-a. Changed: src/one.txt"
+want check-prints-the-line-to-take-it-over 0 "git -C '$A' merge refs/heads/bridlework-fix-a"
+[ "$(git -C "$A" diff --name-only main bridlework-fix-a)$(git -C "$A" rev-list --count main..bridlework-fix-a)$(git -C "$A" log -1 --format=%s bridlework-fix-a)" = "src/one.txt1Add a line" ]; ok branch-holds-the-change-alone $?
 git -C "$A" merge -q bridlework-fix-a && grep -qx two "$A/src/one.txt"; ok branch-merges $?
 job check fix-a; want check-after-the-pass 0 "has passed already"; git -C "$A" branch -q -f bridlework-fix-a main~1; job check fix-a; want check-with-a-branch-of-another-after-the-pass 2 "does not hold this job's result"
 for n in 3 4; do echo "$n" >>"$W/fix-b/work/src/one.txt"; job check fix-b; done
 want second-same-failure-closes 1 "This job is closed now"
 echo two >>"$W/fix-b/work/src/one.txt"; job check fix-b; want closed-job-stays-closed 1 "job fix-b is closed"
 [ "$(git -C "$B" branch | wc -l | tr -d ' ')" = 1 ]; ok no-branch-without-a-pass $?
+H="$T/h"; repo "$H"; echo 1 >"$H/HEAD"; echo '*.out' >"$H/.gitignore"; git -C "$H" add -A; git -C "$H" commit -q -m more; git -C "$H" tag bridlework-h1
+job new h1 --repo "$H" --job j --files src a.out --check "sleep 1; test -e src/new.txt"; echo 1 >"$W/h1/work/a.out"
+job check h1; want check-says-that-an-ignored-file-is-not-seen 1 "A file that git ignores (.gitignore) is not seen"
+mkdir "$W/h1/work/src2"; echo 1 >"$W/h1/work/src2/x"; echo 1 >"$W/h1/work/src/new.txt"
+job check h1; want check-names-a-file-in-a-folder-with-a-like-name 1 "work copy: src2/x"; rm -r "$W/h1/work/src2"
+python3 "$J" check h1 >"$T/o1" 2>&1 & p=$!; job check h1; r=$rc; wait $p; rc=$?; o="$o $(cat "$T/o1")"
+[ "$r$rc" = 00 ] && [[ "$o" == *"PASSED: job h1. Changed: src/new.txt"* && "$o" == *"has passed already"* ]]; ok two-calls-at-once $?
+job check h1; want a-third-call 0 "has passed already"
+eval "$(echo "$o" | tail -1)" >/dev/null && [ -e "$H/src/new.txt" ]; ok merge-line-beside-a-tag-of-that-name $?
 O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; printf 'ign\nigd\n' >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
 echo 1 >"$O/ign"; mkdir "$O/igd"; echo 1 >"$O/igd/x"; git -C "$O" checkout -q --detach
 job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."; [[ "$o" == *"Files that may be edited: é.txt, to-come.txt (new)"* ]]; ok a-path-that-is-not-in-the-repo-yet-is-marked $?
