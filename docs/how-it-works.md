@@ -25,8 +25,8 @@ With the plugin loaded, Claude Code's edit tools are refused outside the files y
 ## How to get it
 
 Copy the steps of the [install guide](install.md), up to its Upgrade part, into a terminal, the window where you type
-commands. They install bridlework and run a sample job, without the AI. Error 404 at the download step means no ready-made
-file: use the guide's part "Build from source".
+commands. They install bridlework, run a sample job and a small job of your own, without the AI.
+Error 404 at the download step means no ready-made file: use the guide's part "Build from source".
 
-A job of your own also needs Claude Code, and the settings in the guide's part "Load the guard hooks for one session".
-The guide calls a job a "ticket" and its check a "gate".
+The guide's part "Your first job of your own" does one by hand. To have Claude Code do a job, also read its part
+"Load the guard hooks for one session". The guide calls a job a "ticket" and its check a "gate".
