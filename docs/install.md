@@ -309,10 +309,11 @@ git -C "$P" add -A && git -C "$P" commit -q -m base
 Expected: exit 0
 
 To use a project of yours, run that block too: it makes the job's folders. Then commit files like the three in your project,
-and set `P=` to its top folder and `F=` to the file the job changes, as a path from there. With `"both_ends":true` the check
-has to fail before the change and pass after it; write `false` for one that passes already, such as your test suite. Look
-before the next block: without `gates/path-map.json` the gate stops later with `path map missing`, and it also stops when
-the project holds an uncommitted or untracked file.
+and set `P=` to its top folder and `F=` to the file the job changes, as a path from there. In `gates/path-map.json` a folder
+stands without a `/` at the end, such as `"src"`, and its line covers the files in it. With `"both_ends":true` the check has
+to fail before the change and pass after it; write `false` for one that passes already, such as your test suite. Look before
+the next block: without `gates/path-map.json` the gate stops later with `path map missing`, and it also stops when the
+project holds an uncommitted or untracked file.
 
 The next block writes the ticket and the scope file, makes the work copy on branch `ws/mine-1`, and asks the path hook about
 an edit there. The path hook guards one folder in a session, the one `HARNESS_REPO_MAP` names, so the block points it at the
@@ -347,6 +348,12 @@ printf '%s' '{"tool_name":"TaskUpdate","tool_input":{"status":"completed"}}' |
   CLAUDE_PLUGIN_ROOT="$PREFIX/plugins/claude" bash "$PREFIX/plugins/claude/pre-completion-hook.sh"
 ```
 Expected: exit 0; `done=allowed`, `last_gate=pass` and `gate_current=yes`
+
+When the gate stops with `the repo folder is not clean`, the change is committed already: put a changed file back with
+`git -C "$P" restore <file>` or move an untracked one out of the project, then run the block again from its line
+`"$HARNESS_BIN" ticket gate` on. After `result=fail`, change the file again and run the whole block. For a next job, run the
+last two blocks with `mine-2` in place of `mine-1`, an edit of its own, and a check that fails before that edit or
+`"both_ends":false`: `two` passes already at the base of a second job.
 
 ## Upgrade
 
