@@ -25,6 +25,7 @@ class No(Exception):
 
 def calm():
     """From here on a stop signal changes nothing, so that the end of the call runs whole."""
+    STATE["hold"] = True  # for a stop between these lines
     for s in STOP:
         signal.signal(s, signal.SIG_IGN)
 
@@ -38,24 +39,24 @@ def stop(*_):
 
 
 def end(p):
-    """p runs in a process group of its own, with what it started. That group is killed and waited for here."""
+    """p leads a process group of its own. That group is killed here, and waited for up to 10 seconds."""
     try:
         os.killpg(p.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        p.kill()  # it ended, or it is not in a group of its own yet
+        p.kill()  # p has ended already
     p.wait()
     for _ in range(200):  # 10 seconds at most; a child started late gets the signal too
         try:
             os.killpg(p.pid, signal.SIGKILL)
         except ProcessLookupError:
             return
-        except PermissionError:  # macOS: what is left is dead, but not collected yet
+        except PermissionError:  # on macOS also for a dead child that is not collected yet
             pass
         time.sleep(0.05)
 
 
 def run(args, **kw):
-    """Starts one child in a process group of its own, so that end() reaches what the child started too."""
+    """Runs one child in a process group of its own, so that end() also reaches what the child started in that group."""
     data, limit = kw.pop("input", None), kw.pop("timeout", None)
     STATE["hold"] = True  # until p is known, so that a stop reaches the child too
     p = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
