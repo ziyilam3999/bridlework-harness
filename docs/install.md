@@ -311,8 +311,8 @@ Expected: exit 0
 To use a project of yours, run that block too: it makes the job's folders. Then commit files like the three in your project,
 and set `P=` to its top folder and `F=` to the file the job changes, as a path from there. With `"both_ends":true` the check
 has to fail before the change and pass after it; write `false` for one that passes already, such as your test suite. Look
-before the next block: without the committed files the gate stops later with `path map missing`, and it also stops when the
-project holds an uncommitted or untracked file.
+before the next block: without `gates/path-map.json` the gate stops later with `path map missing`, and it also stops when
+the project holds an uncommitted or untracked file.
 
 The next block writes the ticket and the scope file, makes the work copy on branch `ws/mine-1`, and asks the path hook about
 an edit there. The path hook guards one folder in a session, the one `HARNESS_REPO_MAP` names, so the block points it at the
@@ -334,7 +334,7 @@ Expected: exit 0; `branch=ws/mine-1`
 Now do the job in the work copy. The first line of the next block does it by hand; for a job of yours, put your edit there.
 To let Claude Code do it, run `cd "$MT" && claude --plugin-dir "$PREFIX/plugins/claude"`, leave Claude Code when the edit is
 made, and run the block without its first line. The block commits the change, fast-forwards the project's current branch to
-it, runs the gate on the project (the gate refuses a work copy) and asks the completion hook.
+it, runs the gate on the project (a check with `"both_ends":true` refuses a work copy) and asks the completion hook.
 
 <!-- step: own-done -->
 ```sh

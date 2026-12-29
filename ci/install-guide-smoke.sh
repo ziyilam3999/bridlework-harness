@@ -375,7 +375,7 @@ def arm_run():
     res = run_guide(guide, only=("source-build",) + tuple(AFTER), rust=True)
     for i, passed, why in res:
         check(i, passed, why)
-    check("run-source-build-then-overlay-to-the-own-job", [r[0] for r in res] == ["source-build"] + AFTER, "ran %s" % [r[0] for r in res])
+    check("run-source-build-then-overlay-to-the-own-job", [r[0] for r in res] == ["source-build"] + AFTER and AFTER[-1] == "own-done", "ran %s" % [r[0] for r in res])
 
 
 # ------------------------------------------------------------------ planted
