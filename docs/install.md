@@ -17,9 +17,9 @@ To see the exit code, run `echo $?` right after the block, before any other comm
 A block that makes a folder stops with an error such as `File exists` when something of that name is there, also from an
 earlier try of yours, and changes nothing in it. Give the old folder another name and run the block again. To leave it where
 it is, change the name in the guide instead (`DL=` in the download or upgrade-download block, `PREFIX=` in the vars or
-source-build block, `W=` in the plugin block), run that block, then the block that stopped if it is another one. This does not
-work for `$PREFIX.new` and `$PREFIX.old`: give those another name. A new terminal window needs the same names. To start again
-from the first block, open a new terminal window.
+source-build block, `W=` in the plugin block, `M=` in the own-files block), run that block, then the block that stopped if it is
+another one. This does not work for `$PREFIX.new` and `$PREFIX.old`: give those another name. A new terminal window needs the
+same names. To start again from the first block, open a new terminal window.
 
 A release has exactly four assets: the plugin tarball, one engine tarball for Linux x86_64, one for Apple silicon Macs, and
 `SHA256SUMS`. You download three of them: the engine for your machine and the other two. The example config and the
@@ -286,6 +286,68 @@ Expected: exit 0
 ```
 Expected: exit 0; `last_gate=pass` and `gate_current=yes`
 
+## Your first job of your own
+
+The same walk on a file of your own, in the same terminal window. The gate needs three kinds of files, committed in the
+project: a check program, a `.json` file for each check (the rules are in `$PREFIX/src/gates/README.md`), and
+`gates/path-map.json`, which names the checks for each file or folder a job changes. This block makes a small project with
+one of each.
+
+<!-- step: own-files -->
+```sh
+M="$HOME/bridlework-mine"
+P="$M/project"
+F=app.txt
+mkdir "$M" && mkdir "$P" "$P/gates" "$P/checks" "$M/ws" "$M/man" "$M/res" "$M/caps" &&
+printf 'one\n' > "$P/$F" &&
+printf '#!/bin/sh\ngrep -qx two app.txt\n' > "$P/checks/two.sh" && chmod +x "$P/checks/two.sh" &&
+printf '{"id":"two","program":"checks/two.sh","args":[],"timeout_ms":60000,"max_output_bytes":65536,"both_ends":true}\n' > "$P/gates/two.json" &&
+printf '{"app.txt":["two"]}\n' > "$P/gates/path-map.json" &&
+git -C "$P" init -q -b main && git -C "$P" config user.name guide && git -C "$P" config user.email guide &&
+git -C "$P" add -A && git -C "$P" commit -q -m base
+```
+Expected: exit 0
+
+To use a project of yours, run that block too: it makes the job's folders. Then commit files like the three in your project,
+and set `P=` to its top folder and `F=` to the file the job changes, as a path from there. With `"both_ends":true` the check
+has to fail before the change and pass after it; write `false` for one that passes already, such as your test suite. Look
+before the next block: without `gates/path-map.json` the gate stops later with `path map missing`, and it also stops when
+the project holds an uncommitted or untracked file.
+
+The next block writes the ticket and the scope file, makes the work copy on branch `ws/mine-1`, and asks the path hook about
+an edit there. The path hook guards one folder in a session, the one `HARNESS_REPO_MAP` names, so the block points it at the
+work copy. Left on the project, it refuses an edit in the work copy with `outside the repo`.
+
+<!-- step: own-workspace -->
+```sh
+printf '{"id":"mine-1","repo_id":"mine","title":"My first job","group":"mine","size":"S","objective":"Change one file.","acceptance_criteria":["the check passes"],"dependencies":[],"risk":"normal","owner_role":"execution_verification","evidence_links":[]}\n' > "$M/ticket.json" &&
+printf 'ticket=mine-1\n%s\n' "$F" > "$M/scope.txt" &&
+export HARNESS_BIN="$PREFIX/bin/harness" HARNESS_TICKET_FILE="$M/ticket.json" HARNESS_SCOPE_FILE="$M/scope.txt" HARNESS_RESULT_DIR="$M/res" HARNESS_CAPS_DIR="$M/caps" &&
+BASE_REV=$(git -C "$P" rev-parse HEAD) && MT="$M/ws/mine-1/tree" &&
+"$HARNESS_BIN" workspace create "$HARNESS_TICKET_FILE" --repo-map "mine=$P" --base "$BASE_REV" --workspace-root "$M/ws" --manifest-dir "$M/man" &&
+export HARNESS_REPO_MAP="mine=$MT" &&
+printf '{"tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$MT/$F" |
+  CLAUDE_PLUGIN_ROOT="$PREFIX/plugins/claude" bash "$PREFIX/plugins/claude/path-restriction-hook.sh"
+```
+Expected: exit 0; `branch=ws/mine-1`
+
+Now do the job in the work copy. The first line of the next block does it by hand; for a job of yours, put your edit there.
+To let Claude Code do it, run `cd "$MT" && claude --plugin-dir "$PREFIX/plugins/claude"`, leave Claude Code when the edit is
+made, and run the block without its first line. The block commits the change, fast-forwards the project's current branch to
+it, runs the gate on the project (a check with `"both_ends":true` refuses a work copy) and asks the completion hook.
+
+<!-- step: own-done -->
+```sh
+printf 'two\n' >> "$MT/$F" &&
+git -C "$MT" add "$F" && git -C "$MT" commit -q -m "my first job" &&
+git -C "$P" merge -q --ff-only ws/mine-1 &&
+"$HARNESS_BIN" ticket gate "$HARNESS_TICKET_FILE" --repo-map "mine=$P" --base "$BASE_REV" --result-dir "$HARNESS_RESULT_DIR" --caps-dir "$HARNESS_CAPS_DIR" &&
+"$HARNESS_BIN" status "$HARNESS_TICKET_FILE" --repo-map "mine=$P" --result-dir "$HARNESS_RESULT_DIR" --caps-dir "$HARNESS_CAPS_DIR" &&
+printf '%s' '{"tool_name":"TaskUpdate","tool_input":{"status":"completed"}}' |
+  CLAUDE_PLUGIN_ROOT="$PREFIX/plugins/claude" bash "$PREFIX/plugins/claude/pre-completion-hook.sh"
+```
+Expected: exit 0; `done=allowed`, `last_gate=pass` and `gate_current=yes`
+
 ## Upgrade
 
 Use this section only when a newer version than the installed one exists. A new terminal window needs two earlier blocks
@@ -340,7 +402,7 @@ mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
 ```
 Expected: exit 0; `harness 0.1.1`
 
-Check the existing work folder with the new engine.
+Check the last job of this window with the new engine; in a new window that is the example.
 
 <!-- step: upgrade-status -->
 ```sh
@@ -351,8 +413,9 @@ Expected: exit 0; `last_gate=pass`
 ## Build from source
 
 Use this when the vars block refuses your machine, or when the download block ends with error 404. You need `git`, `python3`,
-a C compiler and Rust from `rustup`; on a Mac, `xcode-select --install` gives the C compiler. The repo pins its Rust version
-in `core/rust/rust-toolchain.toml`, and `rustup` fetches that version on the first build. Install Rust with this one line,
+a C compiler and Rust from `rustup`. For the C compiler, on a Mac run `xcode-select --install`; on Ubuntu or Debian run
+`sudo apt-get update && sudo apt-get install build-essential`. The repo pins its Rust version in
+`core/rust/rust-toolchain.toml`, and `rustup` fetches that version on the first build. Install Rust with this one line,
 so that the installer's question cannot swallow a second one:
 
 ```
