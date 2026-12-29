@@ -16,9 +16,10 @@ To see the exit code, run `echo $?` right after the block, before any other comm
 
 A block that makes a folder stops with an error such as `File exists` when something of that name is there, also from an
 earlier try of yours, and changes nothing in it. Give the old folder another name and run the block again. To leave it where
-it is, change the name in the guide instead (`DL=` in the download block, `PREFIX=` in the vars or source-build block, `W=` in
-the plugin block), run that block, then the block that stopped if it is another one. A new terminal window needs the same
-names. To start again from the first block, open a new terminal window.
+it is, change the name in the guide instead (`DL=` in the download or upgrade-download block, `PREFIX=` in the vars or
+source-build block, `W=` in the plugin block), run that block, then the block that stopped if it is another one. This does not
+work for `$PREFIX.new` and `$PREFIX.old`: give those another name. A new terminal window needs the same names. To start again
+from the first block, open a new terminal window.
 
 A release has exactly four assets: the plugin tarball, one engine tarball for Linux x86_64, one for Apple silicon Macs, and
 `SHA256SUMS`. You download three of them: the engine for your machine and the other two. The example config and the
@@ -137,14 +138,14 @@ next steps run the path hook and the completion hook the way `hooks.json` regist
 
 ## Load the guard hooks for one session
 
-This is optional: the blocks of this guide run without Claude Code.
+This is optional: the step blocks of this guide run without Claude Code.
 Load the hooks for one session only. Start Claude Code from the shell where the `HARNESS_` variables are set:
 
 ```
 claude --plugin-dir "$PREFIX/plugins/claude"
 ```
 
-`PREFIX` is `$HOME/bridlework` for a release install and for a source install alike.
+`PREFIX` is `$HOME/bridlework` for a release install and for a source install alike, unless you changed it in the guide.
 
 Do **not** register these hooks in the global settings (`~/.claude/settings.json`). The hooks refuse a tool call with exit 2
 when the `HARNESS_` ticket variables are not set or are not valid. With a global registration, every Claude Code session on

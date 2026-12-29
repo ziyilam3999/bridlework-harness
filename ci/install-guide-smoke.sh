@@ -475,7 +475,7 @@ def arm_planted():
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
     check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
-    # (l) something of the reader where a block makes a folder: the block stops, HOME stays as it was, and the block passes once that thing has another name
+    # (l) something of the reader where a block makes a folder: the block stops, HOME stays as it was, and each block but source-build passes once that thing has another name
     def snap(top):
         paths = [os.path.join(a, n) for a, ds, fs in os.walk(top) for n in ds + fs]
         return dict((p, os.readlink(p) if os.path.islink(p) else open(p, "rb").read() if os.path.isfile(p) else None) for p in paths)
@@ -505,7 +505,7 @@ def arm_planted():
                 with open(os.path.join(top, "README.md") if kind == "folder" else top, "w", encoding="utf-8") as fh:
                     fh.write("mine\n")
             was = snap(home)
-            # a new shell: the blocks before it set its variables, and download stops at the folder it made
+            # a new shell: the blocks before it set its variables, and a download block among them stops at the folder it made
             r = run_guide(guide, only=earlier + (step,), resume=True)[-1:]
             check("planted-l-%s-stops-at-%s" % (step, kind), red(r, step, "File exists") and snap(home) == was, "results %s, unchanged %s" % (r, snap(home) == was))
             if (step, kind) == ("setup", "folder"):
