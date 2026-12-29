@@ -75,7 +75,7 @@ job new n1 --repo "$B" --job j --files src --check "echo 1 >src/try; $C"; want a
 o=$(python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$C" 2>&1 </dev/null); rc=$?; want a-stop-after-the-job-is-made-changes-nothing 0 "Path hook tried"; rm -rf "$W/n1"
 no check-leaves-a-555-folder "writes files that git sees (ro/x)" --check 'mkdir ro; echo 1 >ro/x; chmod 555 ro; false'; no a-rename-that-fails-says-why "Permission denied" --check "chmod 555 '$W'; false"; chmod 755 "$W"
 echo z >"$B/stray"; no stray-file "changes that are not committed (stray)"; rm "$B/stray"; echo z >>"$B/other.txt"; no changed-file "changes that are not committed (other.txt)"; git -C "$B" checkout -q other.txt
-job new fix-b --repo "$B" --job j --files src --check "$C"; want name-in-use 2 "name fix-b is in use"
+job new fix-b --repo "$B" --job j --files src --check "$C"; want name-in-use 2 "name fix-b is in use"; mkdir "$W/void"; job new void --repo "$B" --job j --files src --check "$C"; want an-empty-folder-has-the-name-too 2 "name void is in use"
 git -C "$B" branch bridlework-n1; no branch-in-use "name n1 is in use"; git -C "$B" branch -q -D bridlework-n1
 for n in ../x Fix f_x; do job new "$n" --repo "$B" --job j --files src --check "$C"; want "bad-name-[$n]" 2 "a job name is"; done
 job new fix-c --repo "$B" --job j --files src/ to-come/ src --check "$C"; [ "$(tr "\n" " " <"$W/fix-c/scope.txt")" = "ticket=fix-c src/ to-come/ " ]; ok folders-with-a-slash $?
