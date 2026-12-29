@@ -367,7 +367,8 @@ first: the vars block (it starts with `VERSION=0.1.1`) and the plugin block (it 
 
 Install the new version next to the old one, then switch. Your work folder is untouched. Set `VERSION` to the newer tag. To
 come from 0.1.0 to 0.1.1, write `VERSION=0.1.1` in the next block and read 0.1.1 where an `Expected:` line says 0.1.2; the one
-command of [AI-SETUP.md](../plugins/claude/AI-SETUP.md) does the same upgrade.
+command of [AI-SETUP.md](../plugins/claude/AI-SETUP.md) upgrades too, but it does not make the `$PREFIX/src` that blocks of
+this guide use, and it keeps the old version as `~/bridlework.old-<time>`.
 
 <!-- step: upgrade-download -->
 ```sh

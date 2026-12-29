@@ -1,5 +1,5 @@
 #!/bin/bash
-# ai-setup-test.sh <engine>: the two sh blocks of plugins/claude/AI-SETUP.md, each in a new shell with a made-up HOME, on a made-up release.
+# ai-setup-test.sh <engine>: the two sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME, on a made-up release; `claude` is a stand-in.
 # Changed in them: the R= line, the path of the repo and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
