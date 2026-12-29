@@ -58,7 +58,7 @@ def scope_of(repo, files):
     for p in files:
         parts = (p[:-1] if p.endswith("/") else p).split("/")
         if re.search(r'[\x00-\x1f\x7f\\*?\[\]"]', p) or p.startswith("#") or p != p.strip() or any(c in ("", ".", "..") or c.lower() in (".git", ".claude") for c in parts):
-            raise No("%r cannot be in --files: name a file or a folder from the top of the repo, with no wildcard, quote or backslash, no # in front and no space at an end, and not .git or .claude." % p)
+            raise No("%r cannot be in --files: name a file or a folder from the top of the repo, with no wildcard, double quote or backslash, no # in front and no space at an end, and not .git or .claude." % p)
         if parts[0].lower() == "gates":
             raise No("%r cannot be in --files: the job keeps its check in a folder of that name." % p)
         full = os.path.join(repo, *parts)
@@ -66,8 +66,8 @@ def scope_of(repo, files):
             raise No("%r is a link or lies behind one: name what it leads to, if that is in the repo." % p)
         if p.endswith("/") and os.path.isfile(full):
             raise No("%r is a file: leave out the / at its end." % p)
-        if os.path.isfile(full) and not git(repo, "--literal-pathspecs", "ls-files", "--", "/".join(parts)):
-            raise No("%r is there, but git does not hold it under this name. Look at the capital letters and at .gitignore." % p)
+        if os.path.exists(full) and not git(repo, "--literal-pathspecs", "ls-files", "--", "/".join(parts)):
+            raise No("%r is there, but git does not hold it under this name. Look at the capital letters, at .gitignore and for an empty folder." % p)
         p = "/".join(parts) + ("/" if p.endswith("/") or os.path.isdir(os.path.join(repo, p)) else "")
         if p not in out:
             out.append(p)
@@ -169,7 +169,7 @@ def new(args):
     if os.path.lexists(d) or git(repo, "rev-parse", "-q", "--verify", "refs/heads/bridlework-" + args.name, ok=False):
         raise No("the job name %s is in use (its folder, or a branch bridlework-%s in the repo). Take another name." % (args.name, args.name))
     os.makedirs(JOBS, exist_ok=True)
-    for s in (signal.SIGTERM, signal.SIGHUP):  # stopped from outside: the folder goes too
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # on these the folder goes too
         signal.signal(s, lambda *_: sys.exit(2))
     os.mkdir(d)
     try:

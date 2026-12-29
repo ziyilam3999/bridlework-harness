@@ -31,8 +31,8 @@ want new-is-ready 0 "Job fix-a is ready."
 grep -q '"both_ends": true' "$W/fix-a/work/gates/fix-a.json"; ok new-asks-the-check-at-both-ends $?
 job new fix-b --repo "$B" --job 'Say "two"' --files src --check "$C"; want second-repo-beside-the-first 0 "Job fix-b is ready."
 grep -qx src/ "$W/fix-b/scope.txt"; ok a-folder-is-listed-as-a-folder $?
-O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; echo ign >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
-echo 1 >"$O/ign"; git -C "$O" checkout -q --detach
+O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; printf 'ign\nigd\n' >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
+echo 1 >"$O/ign"; mkdir "$O/igd"; echo 1 >"$O/igd/x"; git -C "$O" checkout -q --detach
 job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."
 # no <arm> <words> <arguments that differ>: `new` refuses and leaves no job folder
 no() { local a=$1 w=$2; shift 2; job new n1 --job j --files src/one.txt --repo "$B" --check "$C" "$@"; want "$a" 2 "$w"; [ ! -e "$W/n1" ]; ok "$a-leaves-nothing" $?; }
@@ -45,36 +45,44 @@ no check-writes-a-file "writes files that git sees (left)" --check 'echo 1 >left
 no blank-job "--job must be one line" --job " "
 no two-line-check "--check must be one line" --check "a
 b"
-for f in 'src/*.txt' 'a?' 'a[' 'a]' 'a\b' 'a"' '#a' ' a' $'a\tb' $'a\177' ../b /etc/x .git/config .Claude/x ''; do no "files-refused-[$f]" "cannot be in --files" --files "$f"; done
+no DEL-in-the-check "--check must be one line" --check $'a\177'
+for f in 'src/*.txt' 'a?' 'a[' 'a]' 'a\b' 'a"' '#a' ' a' $'a\tb' $'a\177' ../b ./b /etc/x .git/config .Claude/x ''; do no "files-refused-[$f]" "cannot be in --files" --files "$f"; done
 no link-in-files "is a link or lies behind one" --repo "$O" --files src/one.txt way/one.txt
 no file-with-a-slash "is a file: leave out the /" --files src/one.txt/
 no ignored-file "git does not hold it" --repo "$O" --files ign
+no ignored-folder "git does not hold it" --repo "$O" --files igd
 no the-jobs-own-folder "keeps its check" --files Gates/x
 no letters-that-are-no-text "Stopped: 'utf-8'" --job $'\xff'
 mkdir "$T/new"; git -C "$T/new" init -q; no no-commit-yet "has no commit yet" --repo "$T/new"
 repo "$T/sub"; git -C "$T/sub" update-index --add --cacheinfo "160000,$(git -C "$B" rev-parse HEAD),m"; git -C "$T/sub" commit -q -m m; mkdir "$T/sub/m"
 no submodule "holds a git submodule" --repo "$T/sub"
-git config --global --unset user.email; no no-git-name "git does not know your name" --repo "$B"; git config --global user.email tester
+git config --global --unset user.email; no no-git-email "git does not know your name" --repo "$B"; git config --global user.email tester
+git config --global --unset user.name; no no-git-name "git does not know your name" --repo "$B"; git config --global user.name tester
 no list-too-long "the scope file is too large" --files $(seq -f 'file-%04g' 600)
 # Two calls at the same moment: one job, one refusal in words.
 for i in 1 2; do python3 "$J" new twin --repo "$B" --job j --files src --check "sleep 1; $C" >"$T/twin$i" 2>&1 </dev/null & done; wait
 [ "$(cat "$T"/twin? | grep -c 'Job twin is ready')" = 1 ] && [ "$(cat "$T"/twin? | grep -c '^Stopped: ')" = 1 ]; ok two-at-once $?
-python3 "$J" new n1 --repo "$B" --job j --files src --check "touch '$T/runs'; sleep 3; false" >/dev/null 2>&1 </dev/null & p=$!
+for s in INT TERM HUP; do
+rm -f "$T/runs"; python3 "$J" new n1 --repo "$B" --job j --files src --check "touch '$T/runs'; sleep 3; false" >/dev/null 2>&1 </dev/null & p=$!
 for i in $(seq 100); do [ -e "$T/runs" ] && break; sleep 0.1; done
-[ ! -e "$W/n1/job.json" ]; ok job-file-comes-last $?
-kill -TERM $p; wait $p 2>/dev/null; [ -e "$T/runs" ] && [ ! -e "$W/n1" ]; ok stopped-half-way-leaves-nothing $?
+[ ! -e "$W/n1/job.json" ]; ok "job-file-comes-last-$s" $?
+kill -$s $p; wait $p 2>/dev/null; [ -e "$T/runs" ] && [ ! -e "$W/n1" ]; ok "stopped-by-$s-leaves-nothing" $?
+done
 echo z >"$B/stray"; no stray-file "changes that are not committed (stray)"; rm "$B/stray"
 echo z >>"$B/other.txt"; no changed-file "changes that are not committed (other.txt)"; git -C "$B" checkout -q other.txt
 job new fix-b --repo "$B" --job j --files src --check "$C"; want name-in-use 2 "name fix-b is in use"
 git -C "$B" branch bridlework-n1; no branch-in-use "name n1 is in use"; git -C "$B" branch -q -D bridlework-n1
 for n in ../x Fix f_x; do job new "$n" --repo "$B" --job j --files src --check "$C"; want "bad-name-[$n]" 2 "a job name is"; done
 job new fix-c --repo "$B" --job j --files src/ to-come/ src --check "$C"; [ "$(tr "\n" " " <"$W/fix-c/scope.txt")" = "ticket=fix-c src/ to-come/ " ]; ok folders-with-a-slash $?
+job new --repo "$B" --job j --files src --check "$C" -- -x; want bad-name-with-a-hyphen-first 2 "a job name is"
 N=abcdefghijabcdefghijabcdefghijabcdefghij
 job new "$N" --repo "$T/plain" --job j --files src --check "$C"; want name-of-40 2 "is not a git repo"
 job new "${N}k" --repo "$T/plain" --job j --files src --check "$C"; want name-of-41 2 "a job name is"
 export GIT_DIR=/nowhere; no the-callers-GIT_DIR-does-not-count "passes before any change" --check true; unset GIT_DIR
+export HARNESS_X=1; job new env-1 --repo "$B" --job j --files src --check 'test -n "$HARNESS_X"'; want the-callers-HARNESS-names-do-not-count 0 "Job env-1 is ready."; unset HARNESS_X
 mv "$HOOK" "$T/hook"; echo 'exit 0' >"$HOOK"; no guard-that-lets-all-through "the guard did not answer as it should"
-echo 'echo "refused: the edit is outside the declared scope" >&2; exit 2' >"$HOOK"; no guard-that-refuses-all "the guard did not answer as it should"; mv "$T/hook" "$HOOK"
+echo 'echo "refused: the edit is outside the declared scope" >&2; exit 2' >"$HOOK"; no guard-that-refuses-all "the guard did not answer as it should"
+echo 'case "$(cat)" in *path-map*) echo "no jq" >&2; exit 2;; esac' >"$HOOK"; no guard-that-refuses-for-another-reason "the guard did not answer as it should"; mv "$T/hook" "$HOOK"
 mv "$HOME/bridlework/bin" "$T/off"; no no-engine "the engine is not at"; mv "$T/off" "$HOME/bridlework/bin"
 mkdir "$B/Gates" && echo 1 >"$B/Gates/x" && git -C "$B" add -A && git -C "$B" commit -q -m gates
 no own-gates 'has a folder "gates" of its own'
