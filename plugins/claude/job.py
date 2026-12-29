@@ -77,9 +77,10 @@ def guard_env(d):
 def load(name):
     try:
         with open(os.path.join(folder(name), "job.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        raise No("there is no job named %s in %s." % (name, JOBS))
+            j = json.load(f)
+        return {k: j[k] for k in ("repo", "start", "base", "files", "job")}
+    except (OSError, ValueError, KeyError, TypeError):
+        raise No("there is no job named %s in %s, or its job.json cannot be read." % (name, JOBS))
 
 
 def scope_of(repo, files):
