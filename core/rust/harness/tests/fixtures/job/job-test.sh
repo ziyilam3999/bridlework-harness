@@ -5,7 +5,7 @@ set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
-mkdir -p "$T/a home/bridlework/bin" "$T/a home/bridlework/plugins" "$T/plain" || exit 2
+mkdir -p "$T/a home/bridlework/bin" "$T/a home/bridlework/plugins" "$T/bin" "$T/plain" || exit 2
 cp "$1" "$T/a home/bridlework/bin/harness" && cp -R "$R/plugins/claude" "$T/a home/bridlework/plugins/claude" || exit 2
 export HOME="$T/a home" GIT_CONFIG_NOSYSTEM=1
 J="$HOME/bridlework/plugins/claude/job.py" W="$HOME/bridlework-jobs" HOOK="$HOME/bridlework/plugins/claude/path-restriction-hook.sh" pass=0 fail=0 rc=0 o=
@@ -21,17 +21,66 @@ repo() {
   mkdir -p "$1/src" "$1/a-gates" && echo 1 >"$1/a-gates/x" && echo one >"$1/src/one.txt" && echo x >"$1/other.txt" && git -C "$1" init -q -b main &&
     git -C "$1" add -A && git -C "$1" commit -q -m base
 }
+# edit <job> <file under ~/bridlework-jobs>: the answer of the hook hooks.json names, with the settings `open` gives
+edit() {
+  o=$(cd / && printf '{"tool_name":"Edit","tool_input":{"file_path":"%s"}}' "$W/$2" |
+    PATH="$T/bin:$PATH" python3 "$J" open "$1" hook 2>&1); rc=$?
+}
+# A stand-in for claude: with the word hook it asks the path hook, else it prints what it was given.
+cat >"$T/bin/claude" <<'EOF'
+#!/bin/sh
+for last; do :; done
+[ "$last" = hook ] && exec bash "$3/path-restriction-hook.sh"
+echo "in $(pwd)"; env | grep '^HARNESS_' | sort; printf '%s\n' "$@"
+EOF
+chmod 755 "$T/bin/claude"
 A="$T/repo a" B="$T/b"
 repo "$A"; repo "$B"
 C='grep -qx two src/one.txt'
 
 job new fix-a --repo "$A" --job "Add a line" --files src/one.txt --check "$C"
 want new-is-ready 0 "Job fix-a is ready."
+want new-prints-the-line-to-type 0 "python3 '$J' open fix-a"; want new-prints-the-check-line 0 "python3 '$J' check fix-a"
 [ -z "$(git -C "$A" status --porcelain)" ] && [ "$(git -C "$A" branch | wc -l | tr -d ' ')" = 1 ]; ok new-leaves-the-repo-as-it-was $?
 grep -q '"both_ends": true' "$W/fix-a/work/gates/fix-a.json"; ok new-asks-the-check-at-both-ends $?
 M=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["program"], json.load(open(sys.argv[2])))' "$W/fix-a/work/gates/fix-a.json" "$W/fix-a/work/gates/path-map.json"); [ "$M" = "gates/fix-a.sh {'src/one.txt': ['fix-a']}" ]; ok gate-file-names-the-program-and-the-map-holds-the-file $?
 job new fix-b --repo "$B" --job 'Say "two"' --files src --check "$C"; want second-repo-beside-the-first 0 "Job fix-b is ready."
 grep -qx src/ "$W/fix-b/scope.txt"; ok a-folder-is-listed-as-a-folder $?
+edit fix-a fix-a/work/src/one.txt; want edit-of-a-listed-file 0 ""
+edit fix-a fix-a/work/other.txt; want edit-of-another-file-refused 2 "outside the declared scope"
+edit fix-b fix-b/work/src/new.txt; want edit-in-a-listed-folder 0 ""
+edit fix-a fix-b/work/src/one.txt; want edit-in-the-other-job-refused 2 "the edit is outside the repo"
+edit fix-a fix-a/scope.txt; want edit-of-the-jobs-own-papers-refused 2 "the edit is outside the repo"
+o=$(PATH="$T/bin:$PATH" HARNESS_PUBLIC_REPO=x/y python3 "$J" open fix-a --model m 2>&1); rc=$?
+want open-starts-in-the-work-copy 0 "in $W/fix-a/work"
+want open-loads-the-plugin 0 "--plugin-dir
+$HOME/bridlework/plugins/claude"
+want open-hands-on-options 0 "--model
+m"
+[ "$(echo "$o" | grep -c '^HARNESS_')" = 7 ]; ok open-sets-seven-values-and-drops-the-callers $?
+o=$(PATH=/usr/bin:/bin python3 "$J" open fix-a 2>&1); rc=$?; want open-without-claude 2 "no command named claude"
+
+job check fix-a; want check-before-an-edit 1 "NOT PASSED: no listed file was changed yet"
+echo three >>"$W/fix-a/work/src/one.txt"; job check fix-a; want check-red 1 "One more failure of this kind closes the job"
+echo two >>"$W/fix-a/work/src/one.txt"; echo y >"$W/fix-a/work/other.txt"
+job check fix-a; want check-names-a-file-outside-the-job 1 "changed in the work copy: other.txt"
+echo x >"$W/fix-a/work/other.txt"; echo 1 >"$W/fix-a/work/src/one.txt.bak"
+job check fix-a; want check-names-a-file-with-a-like-name 1 "work copy: src/one.txt.bak"; rm "$W/fix-a/work/src/one.txt.bak"
+job check fix-a --quick; want check-takes-no-option 2 "not known: --quick"
+ENG="$HOME/bridlework/bin/harness"; mv "$ENG" "$T/eng"
+for s in 'exit 0' 'echo "ticket=fix-a head=HEAD result=pass done=allowed"; exit 3' 'echo "x: ticket=fix-a head=HEAD result=pass done=allowed"'; do
+  printf '#!/bin/sh\n%s\n' "$s" >"$ENG"; chmod 755 "$ENG"; job check fix-a; want "check-with-an-engine-that-says-[$s]" 2 "could not be judged"
+done; mv "$T/eng" "$ENG"
+git -C "$A" branch bridlework-fix-a; job check fix-a; want check-with-a-branch-of-another 2 "this job did not make"; git -C "$A" branch -q -D bridlework-fix-a
+job check fix-a; want check-green 0 "PASSED: job fix-a. Changed: src/one.txt"
+want check-prints-the-line-to-take-it-over 0 "git -C '$A' merge bridlework-fix-a"
+[ "$(git -C "$A" diff --name-only main bridlework-fix-a)" = src/one.txt ]; ok branch-holds-the-change-alone $?
+git -C "$A" merge -q bridlework-fix-a && grep -qx two "$A/src/one.txt"; ok branch-merges $?
+job check fix-a; want check-after-the-pass 0 "has passed already"
+for n in 3 4; do echo "$n" >>"$W/fix-b/work/src/one.txt"; job check fix-b; done
+want second-same-failure-closes 1 "This job is closed now"
+echo two >>"$W/fix-b/work/src/one.txt"; job check fix-b; want closed-job-stays-closed 1 "job fix-b is closed"
+[ "$(git -C "$B" branch | wc -l | tr -d ' ')" = 1 ]; ok no-branch-without-a-pass $?
 O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; printf 'ign\nigd\n' >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
 echo 1 >"$O/ign"; mkdir "$O/igd"; echo 1 >"$O/igd/x"; git -C "$O" checkout -q --detach
 job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."; [[ "$o" == *"Files that may be edited: é.txt, to-come.txt (new)"* ]]; ok a-path-that-is-not-in-the-repo-yet-is-marked $?
@@ -89,7 +138,9 @@ echo 'case "$(cat)" in *path-map*) echo "no jq" >&2; exit 2;; esac' >"$HOOK"; no
 mv "$HOME/bridlework/bin" "$T/off"; no no-engine "the engine is not at"; mv "$T/off" "$HOME/bridlework/bin"
 mkdir "$B/Gates" && echo 1 >"$B/Gates/x" && git -C "$B" add -A && git -C "$B" commit -q -m gates
 no own-gates 'has a folder "gates" of its own'
+job check nope; want no-such-job 2 "there is no job named nope"
 job new s1 --repo "$A" --job j --files other.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
 grep -q '"both_ends": false' "$W/s1/work/gates/s1.json"; ok suite-runs-at-one-end $?
+echo 2 >>"$W/s1/work/other.txt"; job check s1; want suite-stays-green 0 "PASSED: job s1"
 echo "job-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

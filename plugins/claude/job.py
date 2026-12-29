@@ -2,13 +2,16 @@
 """job.py: one bridlework job from a repo folder, a line of text, the files that may change and a check command.
 
   python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>" [--stays-green]
+  python3 job.py open <name> [claude options]   open Claude Code on the job, with the guard on
+  python3 job.py check <name>                   run the check; say passed or not
 
 A path in --files counts from the top of the repo; a folder covers what is in it. The check runs in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
 A folder .new-... beside the jobs is of a call that still runs or could not clean up; with no call running, it can be removed.
-job.py itself changes no file or branch of your repo and no Claude settings. Exit 0: done. 2: refused, or it could not run.
+When the check has passed, your repo gets one new branch, bridlework-<name>. job.py itself changes no Claude settings.
+Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run.
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, tempfile
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ENGINE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "harness")
@@ -56,6 +59,10 @@ def tail(text):
     return "".join("    | %s\n" % l for l in (text.strip() or "(it printed nothing)").split("\n")[-12:])
 
 
+def line(*args):
+    return " ".join(shlex.quote(a) for a in ("python3", os.path.join(HERE, "job.py")) + args)
+
+
 def folder(name):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
         raise No("a job name is 1 to 40 small letters, digits and hyphens, no hyphen first, such as fix-greeting.")
@@ -65,6 +72,14 @@ def folder(name):
 def guard_env(d):
     return dict(ENV, HARNESS_BIN=ENGINE, HARNESS_TICKET_FILE=d + "/ticket.json", HARNESS_SCOPE_FILE=d + "/scope.txt", HARNESS_REPO_MAP="repo=" + d + "/work",
                 HARNESS_RESULT_DIR=d + "/res", HARNESS_CAPS_DIR=d + "/caps", HARNESS_EVENT_LOG=d + "/events.jsonl")
+
+
+def load(name):
+    try:
+        with open(os.path.join(folder(name), "job.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        raise No("there is no job named %s in %s." % (name, JOBS))
 
 
 def scope_of(repo, files):
@@ -215,13 +230,76 @@ def new(args):
     shown = ", ".join(p + ("" if os.path.exists(os.path.join(repo, p)) else " (new)") for p in files)
     print("Job %s is ready. Its repo: %s\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, shown, d))
     print("  The check %s before the change:\n%s" % ("passes" if args.stays_green else "fails, as it should,", text), end="")
-    print("  Path hook tried on two paths: the listed one goes through, the other one is refused.")
+    print("  Path hook tried on two paths: the listed one goes through, the other one is refused.\n")
+    print("Type this in a terminal to open Claude Code on the job, with the guard on:\n\n  %s\n" % line("open", args.name))
+    print("After the edit, this line says passed or not:\n\n  %s" % line("check", args.name))
+
+
+def open_job(args, more):
+    j, work = load(args.name), folder(args.name) + "/work"
+    if not shutil.which("claude"):
+        raise No("Claude Code is not installed here: there is no command named claude.")
+    text = "The job: %s\nEdit only: %s\nTry the check with: ./gates/%s.sh\nWhen it passes, run this and tell me what it says: %s" % (j["job"], ", ".join(j["files"]), args.name, line("check", args.name))
+    os.chdir(work)
+    sys.stdout.flush()
+    os.execvpe("claude", ["claude", text, "--plugin-dir", HERE] + more, guard_env(folder(args.name)))
+
+
+def in_scope(path, files):
+    return any(path == f or (f.endswith("/") and path.startswith(f)) for f in files)
+
+
+def check(args):
+    j, d = load(args.name), folder(args.name)
+    work, branch = d + "/work", "bridlework-" + args.name
+    merge = "It is on the branch %s of %s. To take it over, type:\n\n  %s" % (branch, j["repo"], " ".join(shlex.quote(a) for a in ("git", "-C", j["repo"], "merge", branch)))
+    if git(j["repo"], "rev-parse", "-q", "--verify", "refs/heads/" + branch, ok=False):
+        if git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) is None:
+            raise No("%s has a branch %s that this job did not make. Rename that branch, then run this again." % (j["repo"], branch))
+        print("Job %s has passed already and is closed. A further change is a new job.\n%s" % (args.name, merge))
+        return 0
+    names = [e[3:] for e in changed(work)] + git(work, "diff", "--name-only", "-z", "--no-renames", j["base"], "HEAD").split("\0")
+    names = sorted({n for n in names if n})
+    out = [n for n in names if not in_scope(n, j["files"])]
+    if out:
+        print("NOT PASSED: files outside the job were changed in the work copy: %s\nPut them back, then run this again. The work copy is %s" % (", ".join(out[:10]), work))
+        return 1
+    if not names:
+        print("NOT PASSED: no listed file was changed yet. The work copy is %s" % work)
+        return 1
+    if changed(work):
+        git(work, "add", "-A")
+        git(work, "commit", "-q", "-m", j["job"])
+    g = guard_env(folder(args.name))
+    r = run([ENGINE, "ticket", "gate", g["HARNESS_TICKET_FILE"], "--repo-map", g["HARNESS_REPO_MAP"], "--base", j["base"], "--result-dir", g["HARNESS_RESULT_DIR"], "--caps-dir", g["HARNESS_CAPS_DIR"]])
+    said = r.stdout.decode("utf-8", "replace")
+    if re.search("reason=(replan-threshold|fix-round-cap)", said):
+        print("NOT PASSED, and job %s is closed: the check failed too often. Find out why it fails, then start a new job.\nThe edits so far are in %s" % (args.name, work))
+        return 1
+    if r.returncode == 1 and "result=fail" in said:
+        with open(os.path.join(d, "res", args.name + ".json"), encoding="utf-8") as f:
+            print("NOT PASSED. The check says:\n" + tail(json.load(f)["message"]), end="")
+        if "the next run is refused" in said:
+            print("This job is closed now: the check failed too often. Find out why it fails, then start a new job.\nThe edits so far are in %s" % work)
+        else:
+            print("Edit the work copy again, try the check there (./gates/%s.sh), then run this again. One more failure of this kind closes the job." % args.name)
+        return 1
+    passed = re.search(r"^ticket=%s head=(\S+) result=pass done=allowed$" % args.name, said, re.M)
+    if r.returncode != 0 or not passed:
+        raise No("the check could not be judged: " + said.strip()[-300:])
+    # The passed files, without the job's own gates folder, as one commit on the commit the job started from.
+    tree = "".join(e + "\0" for e in git(work, "ls-tree", "-z", passed.group(1)).split("\0") if e and not e.endswith("\tgates"))
+    tree = git(work, "mktree", "-z", input=tree.encode("utf-8", "surrogateescape")).strip()
+    git(work, "update-ref", "refs/heads/bridlework-result", git(work, "commit-tree", tree, "-p", j["start"], "-m", j["job"]).strip())
+    git(j["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", work, "refs/heads/bridlework-result:refs/heads/" + branch)
+    print("PASSED: job %s. Changed: %s\n%s" % (args.name, ", ".join(names), merge))
+    return 0
 
 
 def main():
     p = argparse.ArgumentParser(prog="job.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
-    sub = p.add_subparsers(dest="verb", required=True, metavar="new")
-    for verb in ("new",):
+    sub = p.add_subparsers(dest="verb", required=True, metavar="new | open | check")
+    for verb in ("new", "open", "check"):
         s = sub.add_parser(verb, allow_abbrev=False)
         s.add_argument("name")
         if verb == "new":
@@ -229,9 +307,11 @@ def main():
                 s.add_argument(o, required=True)
             s.add_argument("--files", required=True, nargs="+")
             s.add_argument("--stays-green", action="store_true")
-    args = p.parse_args()
+    args, more = p.parse_known_args()
+    if more and args.verb != "open":
+        p.error("not known: " + " ".join(more))
     try:
-        return new(args) or 0
+        return new(args) or 0 if args.verb == "new" else open_job(args, more) if args.verb == "open" else check(args)
     except (No, OSError, UnicodeError) as e:
         print("Stopped: %s" % e, file=sys.stderr)
         return 2
