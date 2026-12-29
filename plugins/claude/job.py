@@ -7,22 +7,55 @@ A path in --files counts from the top of the repo; a folder covers what is in it
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
 job.py itself changes no file or branch of your repo and no Claude settings. Exit 0: done. 2: refused, or it could not run.
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys
+import argparse, json, os, re, shutil, signal, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ENGINE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "harness")
 JOBS = os.path.join(os.path.expanduser("~"), "bridlework-jobs")
 MINUTES = 10
-# Left out: the caller's variables that start with GIT_ or HARNESS_.
-ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}
+# Left out: the caller's variables that start with GIT_ or HARNESS_. With GIT_OPTIONAL_LOCKS=0, git status writes no index.
+ENV = dict({k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}, GIT_OPTIONAL_LOCKS="0")
+STOP = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class No(Exception):
     pass
 
 
+def calm():
+    """From here on a stop signal changes nothing, so that the end of the call runs whole."""
+    for s in STOP:
+        signal.signal(s, signal.SIG_IGN)
+
+
+def end(p):
+    """p runs in a process group of its own, with what it started. That group is killed and waited for here."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        p.kill()  # it ended, or it is not in a group of its own yet
+    p.wait()
+    for _ in range(200):  # 10 seconds at most; a child started late gets the signal too
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+
+
 def run(args, **kw):
-    return subprocess.run(args, stdin=kw.pop("stdin", subprocess.DEVNULL) if "input" not in kw else None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=kw.pop("env", ENV), **kw)
+    """Starts one child in a process group of its own, so that end() reaches what the child started too."""
+    data, limit = kw.pop("input", None), kw.pop("timeout", None)
+    p = subprocess.Popen(args, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         env=kw.pop("env", ENV), start_new_session=True, **kw)
+    try:
+        out, _ = p.communicate(data, timeout=limit)
+    except BaseException:  # the time limit, or a stop
+        calm()
+        raise
+    finally:
+        end(p)
+    return subprocess.CompletedProcess(args, p.returncode, out)
 
 
 def git(where, *args, ok=True, **kw):
@@ -157,6 +190,31 @@ def fill(d, args, repo, who, files):
     return text
 
 
+def unlock(p):
+    """Gives the owner read, write and entry rights on this folder and on the folders in it."""
+    os.chmod(p, (os.stat(p).st_mode & 0o777) | 0o700)
+    for n in os.listdir(p):
+        q = os.path.join(p, n)
+        if not os.path.islink(q) and os.path.isdir(q):
+            unlock(q)
+
+
+def remove(d):
+    """The folder of a call that did not end well goes. Returns False while something of it is still there."""
+    calm()  # a stop that comes now must not break this off
+    try:
+        if os.path.islink(d):  # not the folder of this call any more: the link goes, not what it leads to
+            os.unlink(d)
+        else:
+            shutil.rmtree(d, ignore_errors=True)
+            if os.path.lexists(d):  # as after a check that took the write rights from a folder
+                unlock(d)
+                shutil.rmtree(d)
+    except (OSError, RecursionError):
+        pass
+    return not os.path.lexists(d)
+
+
 def new(args):
     d = folder(args.name)
     for what, v in (("--job", args.job), ("--check", args.check)):
@@ -169,15 +227,18 @@ def new(args):
     if os.path.lexists(d) or git(repo, "rev-parse", "-q", "--verify", "refs/heads/bridlework-" + args.name, ok=False):
         raise No("the job name %s is in use (its folder, or a branch bridlework-%s in the repo). Take another name." % (args.name, args.name))
     os.makedirs(JOBS, exist_ok=True)
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # on these the folder goes too
+    for s in STOP:  # on these the folder goes too
         signal.signal(s, lambda *_: sys.exit(2))
     os.mkdir(d)
     try:
         text = fill(d, args, repo, who, files)
-    except BaseException:
-        shutil.rmtree(d, ignore_errors=True)  # made by this call
+    except BaseException as e:
+        if not remove(d):
+            raise No("%sThe job folder %s is still there, so the name %s is in use until you remove it by hand."
+                     % ("" if isinstance(e, (SystemExit, KeyboardInterrupt)) else "%s\n" % e, d, args.name))
         raise
-    print("Job %s is ready. Its repo: %s\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, ", ".join(files), d))
+    shown = ", ".join(p + ("" if os.path.exists(os.path.join(repo, p)) else " (new)") for p in files)
+    print("Job %s is ready. Its repo: %s\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, shown, d))
     print("  The check %s before the change:\n%s" % ("passes" if args.stays_green else "fails, as it should,", text), end="")
     print("  Path hook tried on two paths: the listed one goes through, the other one is refused.")
 
