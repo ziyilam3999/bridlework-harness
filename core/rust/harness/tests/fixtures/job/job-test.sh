@@ -4,7 +4,7 @@
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
-trap 'chmod -R u+w "$T" 2>/dev/null; chflags -R nouchg "$T" 2>/dev/null; rm -rf "$T"' EXIT
+trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/a home/bridlework/bin" "$T/a home/bridlework/plugins" "$T/plain" || exit 2
 cp "$1" "$T/a home/bridlework/bin/harness" && cp -R "$R/plugins/claude" "$T/a home/bridlework/plugins/claude" || exit 2
 export HOME="$T/a home" GIT_CONFIG_NOSYSTEM=1
@@ -34,8 +34,7 @@ job new fix-b --repo "$B" --job 'Say "two"' --files src --check "$C"; want secon
 grep -qx src/ "$W/fix-b/scope.txt"; ok a-folder-is-listed-as-a-folder $?
 O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; printf 'ign\nigd\n' >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
 echo 1 >"$O/ign"; mkdir "$O/igd"; echo 1 >"$O/igd/x"; git -C "$O" checkout -q --detach
-job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."
-[[ "$o" == *"Files that may be edited: é.txt, to-come.txt (new)"* ]]; ok a-path-that-is-not-in-the-repo-yet-is-marked $?
+job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."; [[ "$o" == *"Files that may be edited: é.txt, to-come.txt (new)"* ]]; ok a-path-that-is-not-in-the-repo-yet-is-marked $?
 # no <arm> <words> <arguments that differ>: `new` refuses and leaves no job folder
 no() { local a=$1 w=$2; shift 2; job new n1 --job j --files src/one.txt --repo "$B" --check "$C" "$@"; want "$a" 2 "$w"; [ ! -e "$W/n1" ]; ok "$a-leaves-nothing" $?; }
 no plain-folder "is not a git repo" --repo "$T/plain"
@@ -52,28 +51,29 @@ no ignored-file "git does not hold it" --repo "$O" --files ign
 no ignored-folder "git does not hold it" --repo "$O" --files igd
 no the-jobs-own-folder "keeps its check" --files Gates/x
 no letters-that-are-no-text "Stopped: 'utf-8'" --job $'\xff'
-mkdir "$T/new"; git -C "$T/new" init -q; no no-commit-yet "has no commit yet" --repo "$T/new"
-repo "$T/sub"; git -C "$T/sub" update-index --add --cacheinfo "160000,$(git -C "$B" rev-parse HEAD),m"; git -C "$T/sub" commit -q -m m; mkdir "$T/sub/m"
+mkdir "$T/new"; git -C "$T/new" init -q; no no-commit-yet "has no commit yet" --repo "$T/new"; repo "$T/sub"; git -C "$T/sub" update-index --add --cacheinfo "160000,$(git -C "$B" rev-parse HEAD),m"; git -C "$T/sub" commit -q -m m; mkdir "$T/sub/m"
 no submodule "holds a git submodule" --repo "$T/sub"
 git config --global --unset user.email; no no-git-email "git does not know your name" --repo "$B"; git config --global user.email tester; git config --global --unset user.name; no no-git-name "git does not know your name" --repo "$B"; git config --global user.name tester
 no list-too-long "the scope file is too large" --files $(seq -f 'file-%04g' 600)
 cp "$B/.git/index" "$T/index"; touch "$B/src/one.txt"; no touched-file "passes before any change" --check true; cmp -s "$T/index" "$B/.git/index"; ok the-index-of-the-repo-keeps-its-bytes $?
 # Two calls at the same moment: one job, one refusal in words.
 for i in 1 2; do python3 "$J" new twin --repo "$B" --job j --files src --check "sleep 1; $C" >"$T/twin$i" 2>&1 </dev/null & done; wait
-[ "$(cat "$T"/twin? | grep -c 'Job twin is ready')" = 1 ] && [ "$(cat "$T"/twin? | grep -c '^Stopped: ')" = 1 ]; ok two-at-once $?
-for s in INT TERM HUP; do rm -f "$T/runs"; python3 "$J" new n1 --repo "$B" --job j --files src --check "touch '$T/runs'; sleep 3; false" >/dev/null 2>&1 </dev/null & p=$!
-for i in $(seq 100); do [ -e "$T/runs" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
-[ ! -e "$W/n1/job.json" ]; ok "job-file-comes-last-$s" $?
-kill -$s $p; wait $p 2>/dev/null; [ -e "$T/runs" ] && [ ! -e "$W/n1" ]; ok "stopped-by-$s-leaves-nothing" $?; done
-# A child of the check that writes on by an absolute path; a second signal while the folder is being removed.
-rm -f "$T/runs"; python3 "$J" new n1 --repo "$B" --job j --files src --check "touch '$T/runs'; (sleep 1; mkdir -p '$W/n1'; echo 1 >'$W/n1/late') & sleep 3; false" >/dev/null 2>&1 </dev/null & p=$!
-for i in $(seq 100); do [ -e "$T/runs" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done; kill -TERM $p; wait $p 2>/dev/null; sleep 2; [ ! -e "$W/n1" ]; ok a-child-that-writes-on-ends-with-TERM $?
-python3 "$J" new n1 --repo "$B" --job j --files src --check "seq -f 'f%06g' 40000 | xargs touch; sleep 3; false" >/dev/null 2>&1 </dev/null & p=$!
-for i in $(seq 300); do [ -e "$W/n1/work/f040000" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done; kill -INT $p; sleep 0.1; kill -INT $p; wait $p 2>/dev/null; [ ! -e "$W/n1" ]; ok two-INT-close-together-leave-nothing $?
-AT='import builtins, os, runpy, signal, subprocess as s, sys, time; n = []; w = sys.argv[1]; sys.argv = sys.argv[2:]; h = lambda f, c: lambda *a, **k: (f(*a, **k), c(a) and (time.sleep(0.3), os.kill(os.getpid(), 15), time.sleep(0.1)))[0]; setattr(*{"start": (s.Popen, "__init__", h(s.Popen.__init__, lambda a: str(a[1][0]).endswith("/n1.sh"))), "mkdir": (os, "mkdir", h(os.mkdir, lambda a: str(a[0]).endswith("/n1"))), "print": (builtins, "print", h(print, lambda a: True)), "calm": (signal, "signal", h(signal.signal, lambda a: a[1] == signal.SIG_IGN and not n and not n.append(1)))}[w]); runpy.run_path(sys.argv[0], run_name="__main__")'  # TERM right after that step
-for w in start mkdir print; do o=$(python3 -c "$AT" $w "$J" new n1 --repo "$B" --job j --files src --check "for i in \$(seq 60); do mkdir -p '$W/n1/z'; sleep 0.05; done; false" 2>&1 </dev/null); rc=$?; sleep 0.3; if [ $w = print ]; then want a-made-job-stays 0 "Path hook tried"; rm -rf "$W/n1"; else [ ! -e "$W/n1" ]; ok "a-stop-at-$w-leaves-nothing" $?; fi; done; o=$(python3 -c "$AT" calm "$J" new n1 --repo "$B" --job j --files src --check true 2>&1 </dev/null); rc=$?; [ ! -e "$W/n1" ]; ok a-stop-after-a-refusal-leaves-nothing $?
-no check-leaves-a-555-folder "writes files that git sees (ro/x)" --check 'mkdir ro; echo 1 >ro/x; chmod 555 ro; false'
-if [ "$(uname -s)" = Darwin ]; then job new n1 --repo "$B" --job j --files src --check 'mkdir ro; echo 1 >ro/x; chflags uchg ro; false'; want a-folder-that-cannot-go-is-named 2 "$W/n1 is still there"; [ -e "$W/n1" ]; ok a-folder-that-cannot-go-stays $?; chflags -R nouchg "$W/n1"; rm -rf "$W/n1"; fi
+[ "$(cat "$T"/twin? | grep -c 'Job twin is ready')" = 1 ] && [ "$(cat "$T"/twin? | grep -c '^Stopped: the job name twin is in use')" = 1 ]; ok two-at-once $?
+# late.py: job.py that gets TERM right after its rename and right before its clean-up.
+echo 'import os, runpy, shutil, sys; r, c, t = os.rename, shutil.rmtree, lambda: os.kill(os.getpid(), 15); os.rename = lambda *a: (r(*a), t()); shutil.rmtree = lambda *a, **k: (t(), c(*a, **k)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' >"$T/late.py"
+# hit <signal> <check>: `new n1` gets the signal while its check runs, and TERM before its clean-up; the check makes $T/runs.
+hit() {
+  rm -f "$T/runs"; python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$2" >/dev/null 2>&1 </dev/null & p=$!; for i in $(seq 100); do [ -e "$T/runs" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
+  [ -e "$T/runs" ] && [ ! -e "$W/n1" ]; ok "no-job-before-the-check-ended-$1" $?; for s in $1; do kill "-$s" $p; done; wait $p 2>/dev/null
+}
+for s in INT TERM HUP QUIT; do hit "$s" "touch '$T/runs'; sleep 3; false"; [ -z "$(ls -A "$W" | grep -e '^n1$' -e '^\.new-')" ]; ok "stopped-by-[$s]-leaves-nothing" $?; done
+# What a stopped call leaves does not take the name: a child in a group of its own that writes on, and a call that is killed.
+hit TERM "bash -c 'set -m; (for i in \$(seq 40); do mkdir -p \$PWD/z; sleep 0.05; done) & touch \"$T/runs\"; wait'; false"; sleep 1; [ ! -e "$W/n1" ]; ok a-child-that-writes-on-does-not-take-the-name $?
+hit KILL "touch '$T/runs'; sleep 1; false"; [ ! -e "$W/n1" ]; ok a-killed-call-does-not-take-the-name $?
+hit TERM "touch '$T/runs'; (sleep 1; echo 1 >'$T/late') & sleep 3; false"; sleep 2; [ ! -e "$T/late" ]; ok a-stop-ends-what-the-check-started $?
+job new n1 --repo "$B" --job j --files src --check "echo 1 >src/try; $C"; want a-check-that-writes 2 "writes files that git sees (src/try)"; job new n1 --repo "$B" --job j --files src --check "mkdir .git/z; $C"; want the-name-is-free 0 "Job n1 is ready"; [ ! -e "$W/n1/work/.git/z" ] && [ ! -e "$W/n1-try" ]; ok the-check-was-tried-in-another-copy $?; rm -rf "$W/n1"
+o=$(python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$C" 2>&1 </dev/null); rc=$?; want a-stop-after-the-job-is-made-changes-nothing 0 "Path hook tried"; rm -rf "$W/n1"
+no check-leaves-a-555-folder "writes files that git sees (ro/x)" --check 'mkdir ro; echo 1 >ro/x; chmod 555 ro; false'; no a-rename-that-fails-says-why "Permission denied" --check "chmod 555 '$W'; false"; chmod 755 "$W"
 echo z >"$B/stray"; no stray-file "changes that are not committed (stray)"; rm "$B/stray"; echo z >>"$B/other.txt"; no changed-file "changes that are not committed (other.txt)"; git -C "$B" checkout -q other.txt
 job new fix-b --repo "$B" --job j --files src --check "$C"; want name-in-use 2 "name fix-b is in use"
 git -C "$B" branch bridlework-n1; no branch-in-use "name n1 is in use"; git -C "$B" branch -q -D bridlework-n1
