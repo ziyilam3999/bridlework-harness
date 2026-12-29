@@ -9,7 +9,7 @@
 #          Last it runs source-build and then overlay to status, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
-#          and nine runs of the arm real behind a stand-in curl.
+#          something of the reader where a block makes a folder, and nine runs of the arm real behind a stand-in curl.
 # real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
 #          in a new HOME under a scratch folder, against the public addresses the guide names. No block runs after the first one that
 #          fails its Expected: line or ends the shell. It builds nothing and runs the downloaded
@@ -433,7 +433,7 @@ def arm_planted():
     # (f) a git or python3 that exits 1, and curl, tar, bash or the checksum tool absent from PATH: prereqs must go red and name the fix
     for n, t in enumerate(("git", "python3")):
         r = run_guide(guide, only=("prereqs",), extra_env={"PATH": first(stub(os.path.join(S, "bad%d" % n), t, "exit 1"))})
-        check("planted-f%d-%s-exiting-1-fails-prereqs" % (n, t), red(r, "prereqs", "xcode-select --install"), "results %s" % r)
+        check("planted-f%d-%s-exiting-1-fails-prereqs" % (n, t), red(r, "prereqs", "xcode-select --install") and "apt-get install" in r[0][2], "results %s" % r)
     sums = "shasum" if sys.platform == "darwin" else "sha256sum"
     for n, t in enumerate(("curl", "tar", "bash", sums)):
         sd = os.path.join(S, "nop%d" % n)
@@ -475,6 +475,45 @@ def arm_planted():
     crlf = guide.replace("\n", "\r\n")
     sres = dict((r[0], r[1]) for r in static_checks(crlf, None))
     check("planted-j-windows-line-ends-fail-static", crlf != guide and sres.get("static-guide-has-unix-line-ends") is False, "static stayed green")
+    # (l) something of the reader where a block makes a folder: the block stops, HOME stays as it was, and each block but source-build passes once that thing has another name
+    def snap(top):
+        paths = [os.path.join(a, n) for a, ds, fs in os.walk(top) for n in ds + fs]
+        return dict((p, os.readlink(p) if os.path.islink(p) else open(p, "rb").read() if os.path.isfile(p) else None) for p in paths)
+
+    for step, name, earlier in (("download", "downloads/" + OLD, ("vars",)), ("install", "bridlework", ("vars", "download")),
+                                ("setup", "bridlework-example", ("vars", "plugin")), ("upgrade-download", "downloads/" + NEW, ("vars",)),
+                                ("upgrade-install", "bridlework.new", ("vars", "upgrade-download")),
+                                ("upgrade-switch", "bridlework.old", ("vars", "plugin")), ("source-build", "bridlework", ())):
+        if step in ("download", "source-build"):
+            run_guide(guide, only=())   # a new HOME
+        home = os.path.join(S, "run%d" % COUNTER[0], "h")
+        top = os.path.join(home, name)
+        os.makedirs(os.path.dirname(top), exist_ok=True)
+        for kind in ("folder", "empty-folder", "file", "broken-link", "earlier-try"):
+            if kind == "earlier-try":
+                if step == "source-build":   # the arm run builds from source
+                    break
+                r = run_guide(guide, only=earlier + (step,), resume=True)[-1:]
+                check("planted-l-%s-passes-after-the-rename" % step, len(r) == 1 and r[0][:2] == (step, True), "results %s" % r)
+                if step == "upgrade-switch":   # a second run finds no new version to switch to
+                    break
+            elif kind == "broken-link":
+                os.symlink(top + ".gone", top)
+            elif kind != "file":
+                os.mkdir(top)
+            if kind in ("folder", "file"):
+                with open(os.path.join(top, "README.md") if kind == "folder" else top, "w", encoding="utf-8") as fh:
+                    fh.write("mine\n")
+            was = snap(home)
+            # a new shell: the blocks before it set its variables, and a download block among them stops at the folder it made
+            r = run_guide(guide, only=earlier + (step,), resume=True)[-1:]
+            # the mkdir of a newer Linux says "Already exists" at a broken link
+            check("planted-l-%s-stops-at-%s" % (step, kind), (red(r, step, "File exists") or kind == "broken-link" and red(r, step, "mkdir: Already exists")) and snap(home) == was, "results %s, unchanged %s" % (r, snap(home) == was))
+            if (step, kind) == ("setup", "folder"):
+                r = run_guide(guide, only=("vars", "plugin", "setup"), resume=True, mutate=lambda s, b: b.replace('/bridlework-example"', '/other"', 1))
+                check("planted-l-setup-passes-with-another-W", len(r) == 3 and all(c for _, c, _ in r), "results %s" % r)
+            if kind != "earlier-try":   # the next steps use what the earlier try made
+                os.rename(top, top + "." + kind)
     # (k) the arm real through main, with stand-ins for curl and tar first in PATH: curl serves the public addresses from a dist and logs each one it is asked; tar logs each call and runs the real tar
     rel = "https://github.com/ziyilam3999/bridlework-harness/releases/download/v" + OLD + "/"
     addrs = [rel + "bridlework-harness-claude-plugin-%s.tar.gz" % OLD, rel + "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE),
