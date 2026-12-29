@@ -69,8 +69,8 @@ hit() {
 for s in INT TERM HUP QUIT; do hit "$s" "touch '$T/runs'; sleep 3; false"; [ -z "$(ls -A "$W" | grep -e '^n1$' -e '^\.new-')" ]; ok "stopped-by-[$s]-leaves-nothing" $?; done
 # What a stopped call leaves does not take the name: a child in a group of its own that writes on, and a call that is killed.
 hit TERM "bash -c 'set -m; (for i in \$(seq 40); do mkdir -p \$PWD/z; sleep 0.05; done) & touch \"$T/runs\"; wait'; false"; sleep 1; [ ! -e "$W/n1" ]; ok a-child-that-writes-on-does-not-take-the-name $?
-hit KILL "touch '$T/runs'; sleep 1; false"; [ ! -e "$W/n1" ]; ok a-killed-call-does-not-take-the-name $?
-hit TERM "touch '$T/runs'; (sleep 1; echo 1 >'$T/late') & sleep 3; false"; sleep 2; [ ! -e "$T/late" ]; ok a-stop-ends-what-the-check-started $?
+hit KILL "touch '$T/runs'; sleep 3; false"; [ ! -e "$W/n1" ]; ok a-killed-call-does-not-take-the-name $?
+hit TERM "touch '$T/runs'; (sleep 3; echo 1 >'$T/late') & sleep 5; false"; sleep 4; [ ! -e "$T/late" ]; ok a-stop-ends-what-the-check-started $?
 job new n1 --repo "$B" --job j --files src --check "echo 1 >src/try; $C"; want a-check-that-writes 2 "writes files that git sees (src/try)"; job new n1 --repo "$B" --job j --files src --check "mkdir .git/z; $C"; want the-name-is-free 0 "Job n1 is ready"; [ ! -e "$W/n1/work/.git/z" ] && [ ! -e "$W/n1-try" ]; ok the-check-was-tried-in-another-copy $?; rm -rf "$W/n1"
 o=$(python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$C" 2>&1 </dev/null); rc=$?; want a-stop-after-the-job-is-made-changes-nothing 0 "Path hook tried"; rm -rf "$W/n1"
 no check-leaves-a-555-folder "writes files that git sees (ro/x)" --check 'mkdir ro; echo 1 >ro/x; chmod 555 ro; false'; no a-rename-that-fails-says-why "Permission denied" --check "chmod 555 '$W'; false"; chmod 755 "$W"
@@ -82,7 +82,7 @@ job new fix-c --repo "$B" --job j --files src/ to-come/ src --check "$C"; [ "$(t
 job new --repo "$B" --job j --files src --check "$C" -- -x; want bad-name-with-a-hyphen-first 2 "a job name is"
 N=abcdefghijabcdefghijabcdefghijabcdefghij; job new "$N" --repo "$T/plain" --job j --files src --check "$C"; want name-of-40 2 "is not a git repo"; job new "${N}k" --repo "$T/plain" --job j --files src --check "$C"; want name-of-41 2 "a job name is"
 export GIT_DIR=/nowhere; no the-callers-GIT_DIR-does-not-count "passes before any change" --check true; unset GIT_DIR
-export HARNESS_X=1; job new env-1 --repo "$B" --job j --files src --check 'test -n "$HARNESS_X"'; want the-callers-HARNESS-names-do-not-count 0 "Job env-1 is ready."; unset HARNESS_X
+export HARNESS_X=1; job new env-1 --repo "$B" --job j --files src --check 'test -n "$HARNESS_X"'; want the-callers-HARNESS-names-do-not-count 0 "Job env-1 is ready."; unset HARNESS_X; git -C "$B" config user.name "in repo"; git -C "$B" config user.email repo; job new like-1 --repo "$B" --job j --files src --stays-green --check '[ "$(echo $(git remote; git config user.name; git config user.email))" = "in repo repo" ]'; want the-check-is-tried-in-a-copy-like-the-work-copy 0 "Job like-1 is ready."; [ "$(git -C "$W/like-1/work" remote; git -C "$W/like-1/work" config user.name)" = "in repo" ]; ok and-the-work-copy-is-like-that $?; git -C "$B" config --unset user.name; git -C "$B" config --unset user.email
 mv "$HOOK" "$T/hook"; echo 'exit 0' >"$HOOK"; no guard-that-lets-all-through "the guard did not answer as it should"
 echo 'echo "refused: the edit is outside the declared scope" >&2; exit 2' >"$HOOK"; no guard-that-refuses-all "the guard did not answer as it should"
 echo 'case "$(cat)" in *path-map*) echo "no jq" >&2; exit 2;; esac' >"$HOOK"; no guard-that-refuses-for-another-reason "the guard did not answer as it should"; mv "$T/hook" "$HOOK"

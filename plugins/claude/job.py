@@ -141,15 +141,20 @@ def ask_hook(d, path):
     return r.returncode, r.stdout.decode("utf-8", "replace").strip()
 
 
+def copy(source, to, who):
+    """A clone with no remote and with the user's git name: the work copy and the copy the check is tried in are made alike."""
+    git(os.path.dirname(to), "clone", "-q", "-o", "origin", "--", source, to)
+    git(to, "remote", "remove", "origin")
+    git(to, "config", "user.name", who[0])
+    git(to, "config", "user.email", who[1])
+
+
 def fill(d, args, repo, who, files):
     os.mkdir(d)
     work, name = d + "/work", args.name
     for sub in ("res", "caps"):
         os.mkdir(os.path.join(d, sub))
-    git(d, "clone", "-q", "-o", "origin", "--", repo, work)
-    git(work, "remote", "remove", "origin")
-    git(work, "config", "user.name", who[0])
-    git(work, "config", "user.email", who[1])
+    copy(repo, work, who)
     start = git(work, "rev-parse", "HEAD").strip()
     os.mkdir(work + "/gates")
 
@@ -173,7 +178,7 @@ def fill(d, args, repo, who, files):
         raise No("the guard did not answer as it should (%s; %s)." % (yes[1] or yes[0], no[1] or no[0]))
     base = git(work, "rev-parse", "HEAD").strip()
     # The check is tried in a copy that is thrown away.
-    git(d, "clone", "-q", "--", work, d + "-try")
+    copy(work, d + "-try", who)
     text = first_run(d + "-try", args)
     put(d + "/job.json", json.dumps({"repo": repo, "start": start, "base": base, "files": files, "job": args.job, "check": args.check}) + "\n")
     return text
