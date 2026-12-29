@@ -6,10 +6,10 @@
 #          dist-0.1.0, bumps the scratch copy to 0.1.1, tags, rebuilds and makes dist-0.1.1 (plus git archive sources). Then it runs
 #          the guide's own blocks in ONE `sh` (env -i, fresh empty HOME) and asserts each block's Expected: line. Only the right-hand
 #          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist, source archive and repo); the uname choice picks the engine.
-#          Last it runs source-build and then overlay to status, in a HOME of their own.
+#          Last it runs source-build and then overlay to own-done, in a HOME of their own.
 # planted: a tampered plugin tarball, a HARNESS_ overlay value, a deleted marker, an upgrade version with no dist, a download file
 #          that is missing, a tool that fails or is absent, a stubbed uname, the other system's checksum tool, a failed upgrade, Windows line ends,
-#          something of the reader where a block makes a folder, and nine runs of the arm real behind a stand-in curl.
+#          something of the reader where a block makes a folder, two faults in the own job, and nine runs of the arm real behind a stand-in curl.
 # real   : the guide's step blocks from prereqs to status with no line changed (a check compares each step file with its block),
 #          in a new HOME under a scratch folder, against the public addresses the guide names. No block runs after the first one that
 #          fails its Expected: line or ends the shell. It builds nothing and runs the downloaded
@@ -26,10 +26,10 @@ ARMS = ("static", "run", "planted", "real", "all")
 MAX_COPY = 5000
 MAX_GUIDE = 200000
 IDS = ("prereqs vars download verify install overlay plugin setup intake hook-edit-listed hook-edit-other workspace-create hook-before gate-wrong hook-wrong "
-       "gate-right hook-right status upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status source-build").split()
+       "gate-right hook-right status own-files own-workspace own-done upgrade-download upgrade-verify upgrade-install upgrade-switch upgrade-status source-build").split()
 MAIN = IDS[:-1]
 REAL = IDS[:IDS.index("status") + 1]
-AFTER = IDS[IDS.index("overlay"):IDS.index("status") + 1]
+AFTER = IDS[IDS.index("overlay"):IDS.index("upgrade-download")]
 DEFAULT_TRIPLE = "x86_64-unknown-linux-gnu"
 TRIPLES = {"Linux:x86_64": DEFAULT_TRIPLE, "Darwin:arm64": "aarch64-apple-darwin"}
 OLD, NEW = "0.1.0", "0.1.1"
@@ -126,6 +126,8 @@ def static_checks(text, readme):
     res.append(("static-source-build-shape", sb.startswith(SRC_GIT_LINE) and "PREFIX=$HOME/bridlework\n" in sb and "git clone" in sb and "cargo build --release --locked" in sb
                 and '"$PREFIX/plugins/claude"' in sb and sb.rstrip().endswith('"$PREFIX/bin/harness" --version'), "source-build block: %r" % sb[:300]))
     res.append(("static-source-build-expected-names-no-version", "last output line starts with `harness `" in se and not re.search(r"\d+\.\d+\.\d+", se), "source-build Expected: %r" % se))
+    res.append(("static-source-build-names-the-compiler-packages",
+                all(w in text.split("\n## Build from source\n")[-1] for w in ("xcode-select --install", "apt-get install build-essential"))))
     res.append(("static-rustup-block-is-one-line", [b for b in fences if "sh.rustup.rs" in b] == [RUSTUP], "the rustup block is not the one-line command"))
     if readme is not None:
         res.append(("static-readme-links-guide", "docs/install.md" in readme))
@@ -373,7 +375,7 @@ def arm_run():
     res = run_guide(guide, only=("source-build",) + tuple(AFTER), rust=True)
     for i, passed, why in res:
         check(i, passed, why)
-    check("run-source-build-then-overlay-to-status", [r[0] for r in res] == ["source-build"] + AFTER, "ran %s" % [r[0] for r in res])
+    check("run-source-build-then-overlay-to-the-own-job", [r[0] for r in res] == ["source-build"] + AFTER, "ran %s" % [r[0] for r in res])
 
 
 # ------------------------------------------------------------------ planted
@@ -483,7 +485,7 @@ def arm_planted():
     for step, name, earlier in (("download", "downloads/" + OLD, ("vars",)), ("install", "bridlework", ("vars", "download")),
                                 ("setup", "bridlework-example", ("vars", "plugin")), ("upgrade-download", "downloads/" + NEW, ("vars",)),
                                 ("upgrade-install", "bridlework.new", ("vars", "upgrade-download")),
-                                ("upgrade-switch", "bridlework.old", ("vars", "plugin")), ("source-build", "bridlework", ())):
+                                ("upgrade-switch", "bridlework.old", ("vars", "plugin")), ("own-files", "bridlework-mine", ("vars",)), ("source-build", "bridlework", ())):
         if step in ("download", "source-build"):
             run_guide(guide, only=())   # a new HOME
         home = os.path.join(S, "run%d" % COUNTER[0], "h")
@@ -514,6 +516,12 @@ def arm_planted():
                 check("planted-l-setup-passes-with-another-W", len(r) == 3 and all(c for _, c, _ in r), "results %s" % r)
             if kind != "earlier-try":   # the next steps use what the earlier try made
                 os.rename(top, top + "." + kind)
+    # (m) the own job: the path hook's setting left on the project, then a change the check does not pass
+    own = ("prereqs", "vars", "download", "verify", "install", "own-files", "own-workspace", "own-done")
+    for tag, step, was, now, words in (("setting-on-the-project-is-refused", "own-workspace", 'mine=$MT"', 'mine=$P"', ("exit 2, expected 0", "\nrefused: the edit is outside the repo")),
+                                      ("wrong-change-fails-the-gate", "own-done", "printf 'two", "printf 'three", ("exit 1, expected 0", "result=fail"))):
+        res = dict((i, (c, w)) for i, c, w in run_guide(guide, only=own, mutate=lambda s, b: b.replace(was, now, 1) if s == step else b))
+        check("planted-m-own-job-" + tag, res.get(own[own.index(step) - 1], (0,))[0] and res.get(step, (1, ""))[0] is False and all(w in res[step][1] for w in words), "results %s" % res)
     # (k) the arm real through main, with stand-ins for curl and tar first in PATH: curl serves the public addresses from a dist and logs each one it is asked; tar logs each call and runs the real tar
     rel = "https://github.com/ziyilam3999/bridlework-harness/releases/download/v" + OLD + "/"
     addrs = [rel + "bridlework-harness-claude-plugin-%s.tar.gz" % OLD, rel + "bridlework-harness-engine-%s-%s.tar.gz" % (OLD, TRIPLE),
