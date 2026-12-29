@@ -12,6 +12,13 @@ On an older system it does not start.
 
 Conventions in the `Expected:` lines: `exit N` is the exit code of the block (0 when absent), a `code` token must appear in
 the output, a digits-only token must be a whole output line, and `×N` after a token means exactly N lines contain it.
+To see the exit code, run `echo $?` right after the block, before any other command.
+
+A block that makes a folder stops with an error such as `File exists` when something of that name is there, also from an
+earlier try of yours, and changes nothing in it. Give the old folder another name and run the block again. To leave it where
+it is, change the name in the guide instead (`DL=` in the download block, `PREFIX=` in the vars or source-build block, `W=` in
+the plugin block), run that block, then the block that stopped if it is another one. A new terminal window needs the same
+names. To start again from the first block, open a new terminal window.
 
 A release has exactly four assets: the plugin tarball, one engine tarball for Linux x86_64, one for Apple silicon Macs, and
 `SHA256SUMS`. You download three of them: the engine for your machine and the other two. The example config and the
@@ -28,7 +35,7 @@ case "$(uname -s)" in Darwin) SUM=shasum ;; *) SUM=sha256sum ;; esac
 MISSING=""
 for t in curl tar bash "$SUM"; do command -v "$t" >/dev/null || MISSING="$MISSING $t"; done
 for t in git python3; do "$t" --version >/dev/null 2>&1 || MISSING="$MISSING $t"; done
-[ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\n' "$MISSING"; exit 1 ) &&
+[ -z "$MISSING" ] || ( printf 'Not found or not runnable:%s\nOn a Mac, run: xcode-select --install\nOn Ubuntu or Debian, run: sudo apt-get update && sudo apt-get install curl git python3 ca-certificates\n' "$MISSING"; exit 1 ) &&
 git --version && python3 --version
 ```
 Expected: exit 0; `git version` and `Python 3`
@@ -58,7 +65,7 @@ at the first file it cannot fetch whole.
 ```sh
 DL="$HOME/downloads/$VERSION"
 [ -n "$TRIPLE" ] || ( echo "The vars block set no engine build for this machine: use Build from source." >&2; exit 1 ) &&
-mkdir -p "$DL" && cd "$DL" &&
+mkdir -p "$HOME/downloads" && mkdir "$DL" && cd "$DL" &&
 curl -fLO "$BASE/bridlework-harness-claude-plugin-$VERSION.tar.gz" &&
 curl -fLO "$BASE/bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" &&
 curl -fLO "$BASE/SHA256SUMS" &&
@@ -69,7 +76,7 @@ Expected: `4`
 
 Verify the downloads. `SHA256SUMS` also lists the engine of the other machine type, and `release-notes.md`, which is the
 release's description and not a download, so use `--ignore-missing`. If any line says `FAILED` the command exits non-zero:
-stop, delete the folder and download again.
+stop, give the folder another name and run the download block again.
 `src.tar.gz` is **not** covered by `SHA256SUMS`: it is GitHub's own archive of the tag.
 
 <!-- step: verify -->
@@ -83,7 +90,7 @@ Install the engine to `$PREFIX/bin/harness`, the plugin to `$PREFIX/plugins/clau
 <!-- step: install -->
 ```sh
 cd "$DL" &&
-mkdir -p "$PREFIX/bin" "$PREFIX/plugins" "$PREFIX/src" &&
+mkdir "$PREFIX" && mkdir "$PREFIX/bin" "$PREFIX/plugins" "$PREFIX/src" &&
 tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=1 -C "$PREFIX/bin" "bridlework-harness-engine-$VERSION-$TRIPLE/harness" &&
 tar -xzf "bridlework-harness-claude-plugin-$VERSION.tar.gz" --strip-components=2 -C "$PREFIX/plugins" &&
 tar -xzf src.tar.gz --strip-components=1 -C "$PREFIX/src" &&
@@ -113,7 +120,7 @@ would send text, and the session-start hook reports a refusal.
 
 <!-- step: plugin -->
 ```sh
-W="$HOME/work"
+W="$HOME/bridlework-example"
 export HARNESS_BIN="$PREFIX/bin/harness"
 export HARNESS_TICKET_FILE="$W/tickets/ex-1.json"
 export HARNESS_SCOPE_FILE="$W/scope.txt"
@@ -130,6 +137,7 @@ next steps run the path hook and the completion hook the way `hooks.json` regist
 
 ## Load the guard hooks for one session
 
+This is optional: the blocks of this guide run without Claude Code.
 Load the hooks for one session only. Start Claude Code from the shell where the `HARNESS_` variables are set:
 
 ```
@@ -177,7 +185,7 @@ repository with one commit.
 ```sh
 R="$W/project"
 T="$W/ws/ex-1/tree"
-mkdir -p "$W" && cp -R "$PREFIX/src/examples/project-template/." "$W/" &&
+mkdir "$W" && cp -R "$PREFIX/src/examples/project-template/." "$W/" &&
 mkdir -p "$W/ws" "$W/man" "$W/res" "$W/caps" &&
 printf 'ticket=ex-1\nsrc/greeting.txt\n' > "$HARNESS_SCOPE_FILE" &&
 git -C "$R" init -q -b main &&
@@ -185,7 +193,7 @@ git -C "$R" add -A &&
 git -C "$R" config user.name guide &&
 git -C "$R" config user.email guide &&
 git -C "$R" commit -q -m base &&
-BASE_REV=$(git -C "$R" rev-parse HEAD)
+BASE_REV=$(git -C "$R" rev-parse HEAD) &&
 git -C "$R" log --oneline | wc -l | tr -d ' '
 ```
 Expected: `1`
@@ -290,7 +298,7 @@ VERSION=0.1.1
 BASE=https://github.com/$REPO/releases/download/v$VERSION
 SRC_URL=https://github.com/$REPO/archive/refs/tags/v$VERSION.tar.gz
 DL="$HOME/downloads/$VERSION"
-mkdir -p "$DL" && cd "$DL" &&
+mkdir -p "$HOME/downloads" && mkdir "$DL" && cd "$DL" &&
 curl -fLO "$BASE/bridlework-harness-claude-plugin-$VERSION.tar.gz" &&
 curl -fLO "$BASE/bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" &&
 curl -fLO "$BASE/SHA256SUMS" &&
@@ -309,7 +317,7 @@ Expected: exit 0; `: OK` ×2
 ```sh
 NEW="$PREFIX.new"
 cd "$DL" &&
-mkdir -p "$NEW/bin" "$NEW/plugins" "$NEW/src" &&
+mkdir "$NEW" && mkdir "$NEW/bin" "$NEW/plugins" "$NEW/src" &&
 tar -xzf "bridlework-harness-claude-plugin-$VERSION.tar.gz" --strip-components=2 -C "$NEW/plugins" &&
 tar -xzf src.tar.gz --strip-components=1 -C "$NEW/src" &&
 tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=1 -C "$NEW/bin" "bridlework-harness-engine-$VERSION-$TRIPLE/harness" &&
@@ -318,13 +326,15 @@ tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=
 Expected: exit 0; `harness 0.1.1`
 
 Switch. `HARNESS_BIN` still points at `$PREFIX/bin/harness`, which is now the new engine. The block moves nothing when
-`$PREFIX.new/bin/harness` is missing; the upgrade-install block unpacks the engine last, after the plugin and the source.
-To roll back, run the two `mv`
-commands in reverse (`mv "$PREFIX" "$PREFIX.new" && mv "$PREFIX.old" "$PREFIX"`).
+`$PREFIX.new/bin/harness` is missing or `$PREFIX.old` is there, for example from an earlier
+upgrade; the upgrade-install block unpacks the engine last, after the plugin and the source.
+To roll back, run the two `mv` commands in reverse
+(`mv "$PREFIX" "$PREFIX.new" && mv "$PREFIX.old" "$PREFIX"`).
 
 <!-- step: upgrade-switch -->
 ```sh
-test -x "$PREFIX.new/bin/harness" && mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
+test -x "$PREFIX.new/bin/harness" && mkdir "$PREFIX.old" && rmdir "$PREFIX.old" &&
+mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
 "$HARNESS_BIN" --version
 ```
 Expected: exit 0; `harness 0.1.1`
@@ -349,14 +359,13 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && . "$HOME/.carg
 ```
 
 The block clones the default branch into `$PREFIX/src`, builds the engine, and puts the engine and the plugin where the
-download steps put them. `--locked` uses the committed `Cargo.lock`. If `$PREFIX` already exists from an earlier try or
-install, move it away first.
+download steps put them. `--locked` uses the committed `Cargo.lock`.
 
 <!-- step: source-build -->
 ```sh
 SRC_GIT=https://github.com/ziyilam3999/bridlework-harness.git
 PREFIX=$HOME/bridlework
-git clone "$SRC_GIT" "$PREFIX/src" &&
+mkdir "$PREFIX" && git clone "$SRC_GIT" "$PREFIX/src" &&
 cd "$PREFIX/src/core/rust" &&
 cargo build --release --locked &&
 mkdir -p "$PREFIX/bin" "$PREFIX/plugins" &&
