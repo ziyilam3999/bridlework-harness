@@ -1,0 +1,95 @@
+#!/bin/bash
+# job-test.sh <engine>: plugins/claude/job.py in a made-up install, a new HOME and made-up repos.
+# A PASS: or FAIL: line per arm; a whole run ends with job-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
+set -u
+R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
+T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
+trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
+mkdir -p "$T/a home/bridlework/bin" "$T/a home/bridlework/plugins" "$T/plain" || exit 2
+cp "$1" "$T/a home/bridlework/bin/harness" && cp -R "$R/plugins/claude" "$T/a home/bridlework/plugins/claude" || exit 2
+export HOME="$T/a home" GIT_CONFIG_NOSYSTEM=1
+J="$HOME/bridlework/plugins/claude/job.py" W="$HOME/bridlework-jobs" HOOK="$HOME/bridlework/plugins/claude/path-restriction-hook.sh" pass=0 fail=0 rc=0 o=
+git config --global user.name tester; git config --global user.email tester
+git config --global maintenance.auto false; git config --global gc.auto 0; git config --global gc.autoDetach false; git config --global clone.defaultRemoteName up
+
+ok() { if [ "$2" = 0 ]; then pass=$((pass + 1)); echo "PASS: $1"; else fail=$((fail + 1)); printf 'FAIL: %s (rc=%s)\n%s\n' "$1" "$rc" "$o"; fi; }
+job() { o=$(python3 "$J" "$@" 2>&1 </dev/null); rc=$?; }
+# want <arm> <exit code> <words the output holds>
+want() { [ "$rc" = "$2" ] && [[ "$o" == *"$3"* ]]; ok "$1" $?; }
+# repo <folder>: a repo with src/one.txt, other.txt, a-gates/x and one commit
+repo() {
+  mkdir -p "$1/src" "$1/a-gates" && echo 1 >"$1/a-gates/x" && echo one >"$1/src/one.txt" && echo x >"$1/other.txt" && git -C "$1" init -q -b main &&
+    git -C "$1" add -A && git -C "$1" commit -q -m base
+}
+A="$T/repo a" B="$T/b"
+repo "$A"; repo "$B"
+C='grep -qx two src/one.txt'
+
+job new fix-a --repo "$A" --job "Add a line" --files src/one.txt --check "$C"
+want new-is-ready 0 "Job fix-a is ready."
+[ -z "$(git -C "$A" status --porcelain)" ] && [ "$(git -C "$A" branch | wc -l | tr -d ' ')" = 1 ]; ok new-leaves-the-repo-as-it-was $?
+grep -q '"both_ends": true' "$W/fix-a/work/gates/fix-a.json"; ok new-asks-the-check-at-both-ends $?
+M=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["program"], json.load(open(sys.argv[2])))' "$W/fix-a/work/gates/fix-a.json" "$W/fix-a/work/gates/path-map.json"); [ "$M" = "gates/fix-a.sh {'src/one.txt': ['fix-a']}" ]; ok gate-file-names-the-program-and-the-map-holds-the-file $?
+job new fix-b --repo "$B" --job 'Say "two"' --files src --check "$C"; want second-repo-beside-the-first 0 "Job fix-b is ready."
+grep -qx src/ "$W/fix-b/scope.txt"; ok a-folder-is-listed-as-a-folder $?
+O="$T/an \"odd\" répo's"; repo "$O"; echo 1 >"$O/é.txt"; ln -s src "$O/way"; printf 'ign\nigd\n' >"$O/.gitignore"; git -C "$O" add -A; git -C "$O" commit -q -m more
+echo 1 >"$O/ign"; mkdir "$O/igd"; echo 1 >"$O/igd/x"; git -C "$O" checkout -q --detach
+job new odd-1 --repo "$O" --job "é" --files é.txt to-come.txt --check "test -s to-come.txt"; want odd-letters-and-a-detached-head 0 "Job odd-1 is ready."; [[ "$o" == *"Files that may be edited: é.txt, to-come.txt (new)"* ]]; ok a-path-that-is-not-in-the-repo-yet-is-marked $?
+# no <arm> <words> <arguments that differ>: `new` refuses and leaves no job folder
+no() { local a=$1 w=$2; shift 2; job new n1 --job j --files src/one.txt --repo "$B" --check "$C" "$@"; want "$a" 2 "$w"; [ ! -e "$W/n1" ]; ok "$a-leaves-nothing" $?; }
+no plain-folder "is not a git repo" --repo "$T/plain"
+no folder-in-a-repo "Give the top folder: $B" --repo "$B/src"
+no green-before "passes before any change" --check true
+no red-suite "fails before any change" --check false --stays-green
+for c in no-such-program 'exit 126' 'kill -9 $$'; do no "check-cannot-run-[$c]" "the check could not run" --check "$c"; done
+no check-writes-a-file "writes files that git sees (left)" --check 'echo 1 >left; false'
+no blank-job "--job must be one line" --job " "; no two-line-check "--check must be one line" --check $'a\nb'; no DEL-in-the-check "--check must be one line" --check $'a\177'
+for f in 'src/*.txt' 'a?' 'a[' 'a]' 'a\b' 'a"' '#a' ' a' $'a\tb' $'a\177' ../b ./b /etc/x .git/config .Claude/x ''; do no "files-refused-[$f]" "cannot be in --files" --files "$f"; done
+no link-in-files "is a link or lies behind one" --repo "$O" --files src/one.txt way/one.txt
+no file-with-a-slash "is a file: leave out the /" --files src/one.txt/
+no ignored-file "git does not hold it" --repo "$O" --files ign
+no ignored-folder "git does not hold it" --repo "$O" --files igd
+no the-jobs-own-folder "keeps its check" --files Gates/x
+no letters-that-are-no-text "Stopped: 'utf-8'" --job $'\xff'
+mkdir "$T/new"; git -C "$T/new" init -q; no no-commit-yet "has no commit yet" --repo "$T/new"; repo "$T/sub"; git -C "$T/sub" update-index --add --cacheinfo "160000,$(git -C "$B" rev-parse HEAD),m"; git -C "$T/sub" commit -q -m m; mkdir "$T/sub/m"
+no submodule "holds a git submodule" --repo "$T/sub"
+git config --global --unset user.email; no no-git-email "git does not know your name" --repo "$B"; git config --global user.email tester; git config --global --unset user.name; no no-git-name "git does not know your name" --repo "$B"; git config --global user.name tester
+no list-too-long "the scope file is too large" --files $(seq -f 'file-%04g' 600)
+cp "$B/.git/index" "$T/index"; touch "$B/src/one.txt"; no touched-file "passes before any change" --check true; cmp -s "$T/index" "$B/.git/index"; ok the-index-of-the-repo-keeps-its-bytes $?
+# Two calls at the same moment: one job, one refusal in words.
+for i in 1 2; do python3 "$J" new twin --repo "$B" --job j --files src --check "sleep 1; $C" >"$T/twin$i" 2>&1 </dev/null & done; wait
+[ "$(cat "$T"/twin? | grep -c 'Job twin is ready')" = 1 ] && [ "$(cat "$T"/twin? | grep -c '^Stopped: the job name twin is in use')" = 1 ]; ok two-at-once $?
+# late.py: job.py that gets TERM right after its rename and right before its clean-up.
+echo 'import os, runpy, shutil, sys; r, c, t = os.rename, shutil.rmtree, lambda: os.kill(os.getpid(), 15); os.rename = lambda *a: (r(*a), t()); shutil.rmtree = lambda *a, **k: (t(), c(*a, **k)); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' >"$T/late.py"
+# hit <signal> <check>: `new n1` gets the signal while its check runs, and TERM before its clean-up; the check makes $T/runs.
+hit() {
+  rm -f "$T/runs"; python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$2" >/dev/null 2>&1 </dev/null & p=$!; for i in $(seq 100); do [ -e "$T/runs" ] && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
+  [ -e "$T/runs" ] && [ ! -e "$W/n1" ]; ok "no-job-before-the-check-ended-$1" $?; for s in $1; do kill "-$s" $p; done; wait $p 2>/dev/null
+}
+for s in INT TERM HUP QUIT; do hit "$s" "touch '$T/runs'; sleep 3; false"; [ -z "$(ls -A "$W" | grep -e '^n1$' -e '^\.new-')" ]; ok "stopped-by-[$s]-leaves-nothing" $?; done
+# What a stopped call leaves does not take the name: a child in a group of its own that writes on, and a call that is killed.
+hit TERM "bash -c 'set -m; (for i in \$(seq 40); do mkdir -p \$PWD/z; sleep 0.05; done) & touch \"$T/runs\"; wait'; false"; sleep 1; [ ! -e "$W/n1" ]; ok a-child-that-writes-on-does-not-take-the-name $?
+hit KILL "touch '$T/runs'; sleep 3; false"; [ ! -e "$W/n1" ]; ok a-killed-call-does-not-take-the-name $?
+hit TERM "touch '$T/runs'; (sleep 3; echo 1 >'$T/late') & sleep 5; false"; sleep 4; [ ! -e "$T/late" ]; ok a-stop-ends-what-the-check-started $?
+job new n1 --repo "$B" --job j --files src --check "echo 1 >src/try; $C"; want a-check-that-writes 2 "writes files that git sees (src/try)"; job new n1 --repo "$B" --job j --files src --check "mkdir .git/z; $C"; want the-name-is-free 0 "Job n1 is ready"; [ ! -e "$W/n1/work/.git/z" ] && [ ! -e "$W/n1-try" ]; ok the-check-was-tried-in-another-copy $?; rm -rf "$W/n1"
+o=$(python3 "$T/late.py" "$J" new n1 --repo "$B" --job j --files src --check "$C" 2>&1 </dev/null); rc=$?; want a-stop-after-the-job-is-made-changes-nothing 0 "Path hook tried"; rm -rf "$W/n1"
+no check-leaves-a-555-folder "writes files that git sees (ro/x)" --check 'mkdir ro; echo 1 >ro/x; chmod 555 ro; false'; no a-rename-that-fails-says-why "Permission denied" --check "chmod 555 '$W'; false"; chmod 755 "$W"
+echo z >"$B/stray"; no stray-file "changes that are not committed (stray)"; rm "$B/stray"; echo z >>"$B/other.txt"; no changed-file "changes that are not committed (other.txt)"; git -C "$B" checkout -q other.txt
+job new fix-b --repo "$B" --job j --files src --check "$C"; want name-in-use 2 "name fix-b is in use"; mkdir "$W/void"; job new void --repo "$B" --job j --files src --check "$C"; want an-empty-folder-has-the-name-too 2 "name void is in use"
+git -C "$B" branch bridlework-n1; no branch-in-use "name n1 is in use"; git -C "$B" branch -q -D bridlework-n1
+for n in ../x Fix f_x; do job new "$n" --repo "$B" --job j --files src --check "$C"; want "bad-name-[$n]" 2 "a job name is"; done
+job new fix-c --repo "$B" --job j --files src/ to-come/ src --check "$C"; [ "$(tr "\n" " " <"$W/fix-c/scope.txt")" = "ticket=fix-c src/ to-come/ " ]; ok folders-with-a-slash $?
+job new --repo "$B" --job j --files src --check "$C" -- -x; want bad-name-with-a-hyphen-first 2 "a job name is"
+N=abcdefghijabcdefghijabcdefghijabcdefghij; job new "$N" --repo "$T/plain" --job j --files src --check "$C"; want name-of-40 2 "is not a git repo"; job new "${N}k" --repo "$T/plain" --job j --files src --check "$C"; want name-of-41 2 "a job name is"
+export GIT_DIR=/nowhere; no the-callers-GIT_DIR-does-not-count "passes before any change" --check true; unset GIT_DIR
+export HARNESS_X=1; job new env-1 --repo "$B" --job j --files src --check 'test -n "$HARNESS_X"'; want the-callers-HARNESS-names-do-not-count 0 "Job env-1 is ready."; unset HARNESS_X; git -C "$B" config user.name "in repo"; git -C "$B" config user.email repo; job new like-1 --repo "$B" --job j --files src --stays-green --check '[ "$(echo $(git remote; git config user.name; git config user.email))" = "in repo repo" ]'; want the-check-is-tried-in-a-copy-like-the-work-copy 0 "Job like-1 is ready."; [ "$(git -C "$W/like-1/work" remote; git -C "$W/like-1/work" config user.name)" = "in repo" ]; ok and-the-work-copy-is-like-that $?; git -C "$B" config --unset user.name; git -C "$B" config --unset user.email
+mv "$HOOK" "$T/hook"; echo 'exit 0' >"$HOOK"; no guard-that-lets-all-through "the guard did not answer as it should"
+echo 'echo "refused: the edit is outside the declared scope" >&2; exit 2' >"$HOOK"; no guard-that-refuses-all "the guard did not answer as it should"
+echo 'case "$(cat)" in *path-map*) echo "no jq" >&2; exit 2;; esac' >"$HOOK"; no guard-that-refuses-for-another-reason "the guard did not answer as it should"; mv "$T/hook" "$HOOK"
+mv "$HOME/bridlework/bin" "$T/off"; no no-engine "the engine is not at"; mv "$T/off" "$HOME/bridlework/bin"
+mkdir "$B/Gates" && echo 1 >"$B/Gates/x" && git -C "$B" add -A && git -C "$B" commit -q -m gates
+no own-gates 'has a folder "gates" of its own'
+job new s1 --repo "$A" --job j --files other.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
+grep -q '"both_ends": false' "$W/s1/work/gates/s1.json"; ok suite-runs-at-one-end $?
+echo "job-test: PASS=$pass FAIL=$fail"
+[ "$fail" = 0 ]
