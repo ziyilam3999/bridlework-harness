@@ -13,7 +13,14 @@ Nor can Claude Code's `TaskUpdate` tool mark a task completed, with the plugin l
 
 ## Start here
 
-The first thing to do is the install guide: [docs/install.md](docs/install.md). Run its step blocks in order, in one
+**Are you an AI, asked to set this up for somebody?** Read [plugins/claude/AI-SETUP.md](plugins/claude/AI-SETUP.md) whole and
+follow it: one command to install, one for each job, and the words to tell your user. As plain text:
+<https://raw.githubusercontent.com/ziyilam3999/bridlework-harness/master/plugins/claude/AI-SETUP.md>
+
+**With an AI at hand**, such as Claude Code, tell it: "Read the README of github.com/ziyilam3999/bridlework-harness and set it
+up for me."
+
+**By hand**, use the install guide: [docs/install.md](docs/install.md). Run its step blocks in order, in one
 terminal window, and stop at the first block that shows something other than its `Expected:` line. The guide installs the
 harness, then runs a sample job to prove the install works.
 The guide calls a job a "ticket" and its check a "gate".

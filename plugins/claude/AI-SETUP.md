@@ -16,7 +16,7 @@ anything in place. On a computer with an older version it is the upgrade too: th
 
 ```sh
 (
-V=0.1.0
+V=0.1.1
 R=https://github.com/ziyilam3999/bridlework-harness/releases/download/v$V
 P="$HOME/bridlework"
 case "$(uname -s) $(uname -m)" in

@@ -49,6 +49,12 @@ o=$(bash "$T/new.sh" 2>&1); rc=$?
 # The two lines the user is told, taken out of the page.
 sed -n 's/^> `\(python3 .*\)`$/\1/p' "$PAGE" >"$T/said"
 [ "$(wc -l <"$T/said" | tr -d ' ')" = 2 ]; ok page-tells-two-lines $?
+mkdir "$T/bin" && printf '#!/bin/sh\necho "opened in $(pwd)"\n' >"$T/bin/claude" && chmod 755 "$T/bin/claude"
+o=$(PATH="$T/bin:$PATH" bash -c "$(sed -n 1p "$T/said")" 2>&1); rc=$?
+[ "$rc" = 0 ] && [ "$o" = "opened in $H/bridlework-jobs/fix-greeting/work" ]; ok open-line-of-the-page $?
+echo hello >"$H/bridlework-jobs/fix-greeting/work/src/greeting.txt"
+o=$(bash -c "$(sed -n 2p "$T/said")" 2>&1); rc=$?
+[ "$rc" = 0 ] && [[ "$o" == PASSED* ]]; ok check-line-of-the-page $?
 
 cp "$T/rel/$G" "$T/good"; printf x >>"$T/rel/$G"; install bash "$T/h3"; mv "$T/good" "$T/rel/$G"
 [ "$rc" != 0 ] && [ ! -e "$T/h3/bridlework" ]; ok changed-plugin-is-not-installed $?
