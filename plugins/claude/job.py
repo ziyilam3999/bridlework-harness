@@ -5,11 +5,11 @@
   python3 job.py open <name> [claude options]   open Claude Code on the job, with the guard on
   python3 job.py check <name>                   run the check; say passed or not
 
-A path in --files counts from the top of the repo; a folder covers what is in it. The check runs in a fresh copy of the repo.
+A path in --files counts from the top of the repo; a folder covers what is in it. new tries the check in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
 A folder .new-... beside the jobs is of a call that still runs or could not clean up; with no call running, it can be removed.
 When the check has passed, your repo gets one new branch, bridlework-<name>. job.py itself changes no Claude settings.
-Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run.
+Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run. After open has started claude, the exit code is claude's.
 """
 import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile
 
@@ -238,7 +238,7 @@ def new(args):
 def open_job(args, more):
     j, work = load(args.name), folder(args.name) + "/work"
     if not shutil.which("claude"):
-        raise No("Claude Code is not installed here: there is no command named claude.")
+        raise No("there is no command named claude on the PATH. Install Claude Code, or add its folder to the PATH.")
     text = "The job: %s\nEdit only: %s\nTry the check with: ./gates/%s.sh\nWhen it passes, run this and tell me what it says: %s" % (j["job"], ", ".join(j["files"]), args.name, line("check", args.name))
     os.chdir(work)
     sys.stdout.flush()
@@ -256,7 +256,7 @@ def check(args):
     if git(j["repo"], "rev-parse", "-q", "--verify", "refs/heads/" + branch, ok=False):
         mine = git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False)
         if mine is None or git(j["repo"], "merge-base", "--is-ancestor", mine.strip(), "refs/heads/" + branch, ok=False) is None:
-            raise No("%s has a branch %s that this job did not make. Rename that branch, then run this again." % (j["repo"], branch))
+            raise No("%s has a branch %s that does not hold this job's result. Rename that branch, then run this again." % (j["repo"], branch))
         print("Job %s has passed already and is closed. A further change is a new job.\n%s" % (args.name, merge))
         return 0
     names = [e[3:] for e in changed(work)] + git(work, "diff", "--name-only", "-z", "--no-renames", j["base"], "HEAD").split("\0")
@@ -275,13 +275,13 @@ def check(args):
     r = run([ENGINE, "ticket", "gate", g["HARNESS_TICKET_FILE"], "--repo-map", g["HARNESS_REPO_MAP"], "--base", j["base"], "--result-dir", g["HARNESS_RESULT_DIR"], "--caps-dir", g["HARNESS_CAPS_DIR"]])
     said = r.stdout.decode("utf-8", "replace")
     if re.search("reason=(replan-threshold|fix-round-cap)", said):
-        print("NOT PASSED, and job %s is closed: the check failed too often. Find out why it fails, then start a new job.\nThe edits so far are in %s" % (args.name, work))
+        print("NOT PASSED, and job %s is closed: too many runs did not pass. Find out why it fails, then start a new job.\nThe edits so far are in %s" % (args.name, work))
         return 1
     if r.returncode == 1 and "result=fail" in said:
         with open(os.path.join(d, "res", args.name + ".json"), encoding="utf-8") as f:
-            print("NOT PASSED. The check says:\n" + tail(json.load(f)["message"]), end="")
+            print("NOT PASSED. The engine says:\n" + tail(json.load(f)["message"]), end="")
         if "the next run is refused" in said:
-            print("This job is closed now: the check failed too often. Find out why it fails, then start a new job.\nThe edits so far are in %s" % work)
+            print("This job is closed now: too many runs did not pass. Find out why it fails, then start a new job.\nThe edits so far are in %s" % work)
         else:
             print("Edit the work copy again, try the check there (./gates/%s.sh), then run this again. One more failure of this kind closes the job." % args.name)
         return 1
@@ -293,7 +293,7 @@ def check(args):
     tree = git(work, "mktree", "-z", input=tree.encode("utf-8", "surrogateescape")).strip()
     git(work, "update-ref", "refs/heads/bridlework-result", git(work, "commit-tree", tree, "-p", j["start"], "-m", j["job"]).strip())
     git(j["repo"], "fetch", "-q", "--no-tags", "--no-write-fetch-head", work, "refs/heads/bridlework-result:refs/heads/" + branch)
-    print("PASSED: job %s. Changed: %s\n%s" % (args.name, ", ".join(names), merge))
+    print("PASSED: job %s. Changed: %s\n%s" % (args.name, ", ".join(git(work, "diff", "--name-only", "-z", "--no-renames", j["start"], tree).split("\0")[:-1]), merge))
     return 0
 
 

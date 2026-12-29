@@ -71,12 +71,12 @@ ENG="$HOME/bridlework/bin/harness"; mv "$ENG" "$T/eng"
 for s in 'exit 0' 'echo "ticket=fix-a head=HEAD result=pass done=allowed"; exit 3' 'echo "x: ticket=fix-a head=HEAD result=pass done=allowed"' 'echo "ticket=fix-a head=HEAD result=pass done=allowed-not"' 'echo "ticket=fix-a head=HEAD result=none"; exit 1'; do
   printf '#!/bin/sh\n%s\n' "$s" >"$ENG"; chmod 755 "$ENG"; job check fix-a; want "check-with-an-engine-that-says-[$s]" 2 "could not be judged"
 done; printf '#!/bin/sh\necho ticket=fix-a head=HEAD result=refused done=refused reason=fix-round-cap; exit 1\n' >"$ENG"; job check fix-a; want check-at-the-round-cap 1 "job fix-a is closed"; mv "$T/eng" "$ENG"
-git -C "$A" branch bridlework-fix-a; job check fix-a; want check-with-a-branch-of-another 2 "this job did not make"; git -C "$A" branch -q -D bridlework-fix-a
+git -C "$A" branch bridlework-fix-a; job check fix-a; want check-with-a-branch-of-another 2 "does not hold this job's result"; git -C "$A" branch -q -D bridlework-fix-a
 job check fix-a; want check-green 0 "PASSED: job fix-a. Changed: src/one.txt"
 want check-prints-the-line-to-take-it-over 0 "git -C '$A' merge bridlework-fix-a"
 [ "$(git -C "$A" diff --name-only main bridlework-fix-a)$(git -C "$A" rev-list --count main..bridlework-fix-a)" = src/one.txt1 ]; ok branch-holds-the-change-alone $?
 git -C "$A" merge -q bridlework-fix-a && grep -qx two "$A/src/one.txt"; ok branch-merges $?
-job check fix-a; want check-after-the-pass 0 "has passed already"; git -C "$A" branch -q -f bridlework-fix-a main~1; job check fix-a; want check-with-a-branch-of-another-after-the-pass 2 "this job did not make"
+job check fix-a; want check-after-the-pass 0 "has passed already"; git -C "$A" branch -q -f bridlework-fix-a main~1; job check fix-a; want check-with-a-branch-of-another-after-the-pass 2 "does not hold this job's result"
 for n in 3 4; do echo "$n" >>"$W/fix-b/work/src/one.txt"; job check fix-b; done
 want second-same-failure-closes 1 "This job is closed now"
 echo two >>"$W/fix-b/work/src/one.txt"; job check fix-b; want closed-job-stays-closed 1 "job fix-b is closed"
@@ -139,8 +139,8 @@ mv "$HOME/bridlework/bin" "$T/off"; no no-engine "the engine is not at"; mv "$T/
 mkdir "$B/Gates" && echo 1 >"$B/Gates/x" && git -C "$B" add -A && git -C "$B" commit -q -m gates
 no own-gates 'has a folder "gates" of its own'
 job check nope; want no-such-job 2 "there is no job named nope"
-git config --global commit.cleanup strip; job new s1 --repo "$A" --job "#1 j" --files other.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
+git config --global commit.cleanup strip; job new s1 --repo "$A" --job "#1 j" --files other.txt src/one.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
 grep -q '"both_ends": false' "$W/s1/work/gates/s1.json"; ok suite-runs-at-one-end $?
-echo 2 >>"$W/s1/work/other.txt"; job check s1; want suite-stays-green 0 "PASSED: job s1"
+for f in other.txt src/one.txt; do echo 2 >>"$W/s1/work/$f"; done; git -C "$W/s1/work" commit -q -a -m x; git -C "$W/s1/work" checkout -q HEAD~1 other.txt; job check s1; want suite-stays-green-and-a-file-put-back-is-not-named 0 "PASSED: job s1. Changed: src/one.txt"
 echo "job-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
