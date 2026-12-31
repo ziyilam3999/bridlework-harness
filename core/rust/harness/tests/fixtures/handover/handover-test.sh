@@ -77,13 +77,14 @@ ln -s "$T/real" "$N/log.md"; ho note fact more; want a-log-that-is-a-link 2 "is 
 mkdir "$N/log.md"; ho note fact more; want a-log-that-is-a-folder 2 "no file"; rmdir "$N/log.md"; mv "$T/real" "$N/log.md"
 mv "$N" "$T/notes"; ln -s "$T/nowhere" "$N"; ho note fact more; want notes-that-are-a-broken-link 2 "Stopped:"; rm "$N"
 echo x >"$N"; ho note fact more; want notes-that-are-a-file 2 "Stopped:"; rm "$N"; mv "$T/notes" "$N"
-# Another call holds the folder and adds f3 after two seconds: this one waits for it.
+# A stand-in for another call holds the folder and adds f3 after two seconds: this one waits for it.
 python3 -c 'import fcntl, os, sys, time
 d = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(d, fcntl.LOCK_SH); open(sys.argv[2], "w").close(); time.sleep(2)
 with open(sys.argv[1] + "/log.md", "a") as f: f.write(sys.argv[3] + " fact f3 theirs\n")' "$N" "$T/held" $S &
 until [ -e "$T/held" ] || ! kill -0 $! 2>/dev/null; do sleep 0.1; done
 ho note fact mine; want two-calls-at-once 0 "Noted fact f4."; wait
 [ "$(tail -n 2 "$N/log.md" | cut -d' ' -f3-)" = $'f3 theirs\nf4 mine' ]; ok both-lines-are-kept $?
+rm "$N/notes.md"; mkfifo "$N/notes.md"; o=$(perl -e 'alarm 30; exec @ARGV' python3 "$P" note fact more 2>&1 </dev/null); rc=$?; want a-pipe-as-notes-md-is-not-opened 0 "Noted fact f5."
 
 echo "handover-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
