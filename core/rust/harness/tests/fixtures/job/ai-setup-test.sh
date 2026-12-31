@@ -1,5 +1,5 @@
 #!/bin/bash
-# ai-setup-test.sh <engine>: the four sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME, on a made-up release; `claude` is a stand-in.
+# ai-setup-test.sh <engine>: the four sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME: blocks 1 and 2 and the two lines on a made-up release, blocks 3 and 4 on made-up folders with stand-in engines; `claude` is a stand-in.
 # Changed in them: the R= line, the path of the repo, the O= line and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
@@ -93,7 +93,7 @@ stays() {
   before=$(snap); remove "$2"
   [ "$rc" != 0 ] && [[ "$o" == *"$3 Nothing was removed." ]] && [ "$(snap)" = "$before" ]; ok "$s-$1" $?
 }
-# The two conditions stand before the block that removes, and the report is not sent by the AI.
+# The page names the two conditions before the block that removes, and tells the AI not to send the report.
 o=$(sed -n '/^## 7/,$p' "$PAGE" | grep -o -e 'only after both of these' -e 'made after the upgrade has `PASSED`' -e 'said yes to that one folder' -e '^rm -rf "$O"' -e 'a public page' -e 'do not send it yourself' | tr '\n' ';')
 [ "$o" = 'only after both of these;made after the upgrade has `PASSED`;said yes to that one folder;rm -rf "$O";a public page;do not send it yourself;' ]; ok page-asks-before-it-removes $?
 for s in sh bash zsh; do
@@ -107,8 +107,8 @@ for s in sh bash zsh; do
   for n in bridlework bridlework-jobs "$OLD/../bridlework-jobs" "$OLD/" "/$OLD" "${OLD%0}" "${OLD}0" "$OLD-mine" bridlework.older "bridlework-mine/$OLD"; do
     eng "$H/$n" 0.0.4; stays "$n" "\$HOME/$n" "is not an old bridlework folder in your home folder."
   done
-  old link; mv "$H/$OLD" "$H/real"; ln -s "$H/real" "$H/$OLD"; stays link "\$HOME/$OLD" "$H/$OLD is not what was shown."
-  old noengine; mv "$H/$OLD/bin/harness" "$H/$OLD/bin/other"; stays no-engine "\$HOME/$OLD" "$H/$OLD is not what was shown."
+  old link; mv "$H/$OLD" "$H/real"; ln -s "$H/real" "$H/$OLD"; stays link "\$HOME/$OLD" "$H/$OLD is a link or holds no engine."
+  old noengine; mv "$H/$OLD/bin/harness" "$H/$OLD/bin/other"; stays no-engine "\$HOME/$OLD" "$H/$OLD is a link or holds no engine."
   # The new version, its bin folder or its engine leads into the old folder.
   for n in "" /bin /bin/harness; do
     old "inuse$n"; mv "$H/bridlework$n" "$H/away"; ln -s "$H/$OLD$n" "$H/bridlework$n"; stays "in-use$n" "\$HOME/$OLD" "is a link or holds one, so it may need $H/$OLD."

@@ -135,10 +135,11 @@ Claude settings were not changed. When a new job has passed and you want the old
 https://raw.githubusercontent.com/ziyilam3999/bridlework-harness/master/plugins/claude/AI-SETUP.md whole and show me my old
 bridlework folders." An older version that is not in `~/bridlework`: leave it, and tell your user where it is.
 
-Going back: move `~/bridlework` away, move the old folder to `~/bridlework`. Remove an old folder only after both of these:
+Going back: move `~/bridlework` away, move the old folder to `~/bridlework`. 0.1.0 has no `job.py`: the job lines of this page do
+not work with it. Remove an old folder only after both of these:
 
-1. A job made after the upgrade has `PASSED`: you saw it, or its `check` line says so now. If there is none, tell your user that
-   the old folder stays until then, and stop here, also when they ask for the removal.
+1. A job made after the upgrade has `PASSED`: you saw it, or its `check` line now says `has passed already`. If there is none, tell
+   your user that the old folder stays until then, and stop here, also when they ask for the removal.
 2. Your user saw the list that the next block prints, and then said yes to that one folder. A wish or a yes from before the
    list does not count. Without an answer, stop.
 
@@ -162,7 +163,7 @@ case "$O" in
 "$HOME"/bridlework.old|"$HOME"/bridlework.old-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
 *) no "$O is not an old bridlework folder in your home folder." ;;
 esac
-if [ -L "$O" ] || [ ! -f "$O/bin/harness" ]; then no "$O is not what was shown."; fi
+if [ -L "$O" ] || [ ! -f "$O/bin/harness" ]; then no "$O is a link or holds no engine."; fi
 [ -z "$(find "$N" -maxdepth 2 -type l)" ] || no "$N is a link or holds one, so it may need $O."
 "$N/bin/harness" --version >/dev/null 2>&1 || no "There is no working $N to keep."
 G=$(find "$O" -name .git) && [ -z "$G" ] || no "$O holds a git repo or cannot be read whole."
@@ -171,7 +172,7 @@ rm -rf "$O" && echo "Removed $O" && "$N/bin/harness" --version
 ```
 
 It worked when it says `Removed` and then the new version. When it says anything else, tell your user the words and stop. Use no
-other command to remove, and never touch `~/bridlework`, `~/bridlework-jobs`, `~/bridlework-mine` or a repo.
+other command to remove, and never remove `~/bridlework`, `~/bridlework-jobs`, `~/bridlework-mine`, a repo or anything in them.
 
 A report, only if your user wants to help: kind of computer and system; versions from and to; did the install work the first
 time; did the job pass; each place you were stuck or had to guess. It goes to a public page: no names, e-mail, folder paths,
