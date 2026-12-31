@@ -1,8 +1,8 @@
 # Setup, for an AI that does it for its user
 
 You are an AI and your user asked you to set up bridlework. Read this page whole, then do the steps in order. Each command
-works in a new shell: nothing is kept from one to the next. After the install this page is also on the machine, at
-`~/bridlework/plugins/claude/AI-SETUP.md`.
+works in a new shell: nothing is kept from one to the next. After the install a copy is also on the machine, at
+`~/bridlework/plugins/claude/AI-SETUP.md`; the copy of 0.1.1 has no section 7.
 
 What it does: a job is one change in one git repo, with a list of files that may be edited and a check, a command that says
 whether the job is done. Claude Code opened on a job cannot use its edit tools on another file.
@@ -12,7 +12,7 @@ whether the job is done. Claude Code opened on a job cannot use its edit tools o
 For a Mac with Apple silicon, or Linux x86_64 with glibc 2.34 or newer. It needs `git`, `python3`, `curl` and `tar`, and
 Claude Code for the jobs. Run this as one command. It checks both downloads against the release's checksums before it puts
 anything in place. On a computer with an older version it is the upgrade too: the old one stays beside it as
-`~/bridlework.old-<time>`, and jobs stay as they are.
+`~/bridlework.old-<time>`, and jobs stay as they are. Section 7 says what to do after an upgrade.
 
 ```sh
 (
@@ -56,7 +56,10 @@ user the error. When `~/bridlework` is gone and a new `~/bridlework.old-<time>` 
 ## 2. What to ask your user, for each job
 
 - Which repo folder? It must be a git repo with all changes committed.
-- What should change, in one line?
+- Which branch should the job start from? It starts from the commit checked out, so check that branch out and bring it up to
+  date first.
+- What should change, in one line? The line becomes the commit message: keep it under about 70 characters, and give the
+  details in the chat of the job.
 
 Then look in the repo, choose these two yourself, and show them for a yes:
 
@@ -64,6 +67,7 @@ Then look in the repo, choose these two yourself, and show them for a yes:
 - The check: one shell command that fails now and passes when the job is done. When there is none, use the repo's test suite
   with `--stays-green`. The check runs in fresh copies of the repo, so what git does not hold is not there: put it in the
   command, for example `npm ci && npm test`. It may take 10 minutes at most.
+  A check cannot see all of a job: a test suite can pass with "add tests" done badly. Read the change after the work.
 
 Say it with these words: "The check is a command that runs on your computer with your rights, now and after the work."
 
@@ -99,7 +103,8 @@ After each `new`, with the name of the job in place of `fix-greeting`:
 > `python3 ~/bridlework/plugins/claude/job.py open fix-greeting`
 >
 > Claude Code opens on a copy of your repo. If it asks whether you trust the folder: it is as safe as your repo, whose own
-> Claude settings load there too. Its edit tools work only on the files we listed. When it is done, this line says passed or not:
+> Claude settings load there too. Its edit tools work only on the files we listed. When it is done, this line says passed or not.
+> Claude Code is asked to run it too: after a pass there, the line says that the job has passed already.
 >
 > `python3 ~/bridlework/plugins/claude/job.py check fix-greeting`
 
@@ -109,6 +114,7 @@ Your user types the `open` line: it starts a program that needs a terminal. You 
 
 - `PASSED`: the change is on a new branch of the repo, and the output holds the `git merge` line that takes it over. Show your
   user the change before they type it. Changes in the repo that are not committed stay: git stops when the merge would touch them.
+  The line merges into the branch checked out then. For a pull request, do not merge: push the branch `bridlework-<name>`.
 - `NOT PASSED`: the output says why. Try the check in the work copy, `~/bridlework-jobs/<name>/work`, mend it there and run
   `check` again. The second time the check fails the job can be closed, also when the error is another one: find the cause,
   then make a new job with a new name.
@@ -120,3 +126,54 @@ file your user can change. `check` finds such a change in the work copy, but not
 elsewhere. A passed check says that the check passed, not that the change is right. In a job, a `gh` command that publishes
 text, such as `gh pr create`, is refused. The full list is in
 <https://github.com/ziyilam3999/bridlework-harness/blob/master/SECURITY.md>.
+
+## 7. After an upgrade
+
+Do the upgrade from Claude Code opened the usual way in a new terminal, not from a session that an `open` line started.
+After it, say: "bridlework is now (new version). The old one is kept in (full path) so you can go back. Your jobs, repos and
+Claude settings were not changed. When a new job has passed and you want the old one gone, ask an AI: Read
+https://raw.githubusercontent.com/ziyilam3999/bridlework-harness/master/plugins/claude/AI-SETUP.md whole and show me my old
+bridlework folders." An older version that is not in `~/bridlework`: leave it, and tell your user where it is.
+
+Going back: move `~/bridlework` away, move the old folder to `~/bridlework`. Remove an old folder only after both of these:
+
+1. A job made after the upgrade has `PASSED`: you saw it, or its `check` line says so now. If there is none, tell your user that
+   the old folder stays until then, and stop here, also when they ask for the removal.
+2. Your user saw the list that the next block prints, and then said yes to that one folder. A wish or a yes from before the
+   list does not count. Without an answer, stop.
+
+```sh
+find -H "$HOME" -maxdepth 1 -name 'bridlework.old*' | while read -r O; do
+if [ -L "$O" ] || [ ! -d "$O" ]; then echo "$O: a link or a file. Leave it."; continue; fi
+echo "$O: $("$O/bin/harness" --version 2>&1 | head -1), $(du -sh "$O" | cut -f1)"
+done
+"$HOME/bridlework/bin/harness" --version
+```
+
+Show your user each full path with its version and ask for each folder by itself: `~/bridlework.old` is from an upgrade by
+hand, each `~/bridlework.old-<time>` from section 1. After the yes, with that one path in `O=`:
+
+```sh
+(
+O="$HOME/bridlework.old-20270101120000"
+N="$HOME/bridlework"
+no() { echo "$1 Nothing was removed."; exit 1; }
+case "$O" in
+"$HOME"/bridlework.old|"$HOME"/bridlework.old-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;;
+*) no "$O is not an old bridlework folder in your home folder." ;;
+esac
+if [ -L "$O" ] || [ ! -f "$O/bin/harness" ]; then no "$O is not what was shown."; fi
+[ -z "$(find "$N" -maxdepth 2 -type l)" ] || no "$N is a link or holds one, so it may need $O."
+"$N/bin/harness" --version >/dev/null 2>&1 || no "There is no working $N to keep."
+G=$(find "$O" -name .git) && [ -z "$G" ] || no "$O holds a git repo or cannot be read whole."
+rm -rf "$O" && echo "Removed $O" && "$N/bin/harness" --version
+)
+```
+
+It worked when it says `Removed` and then the new version. When it says anything else, tell your user the words and stop. Use no
+other command to remove, and never touch `~/bridlework`, `~/bridlework-jobs`, `~/bridlework-mine` or a repo.
+
+A report, only if your user wants to help: kind of computer and system; versions from and to; did the install work the first
+time; did the job pass; each place you were stuck or had to guess. It goes to a public page: no names, e-mail, folder paths,
+repo names, keys, code or job text, also not inside an error you quote. Show your user the whole text. They send it themselves
+at <https://github.com/ziyilam3999/bridlework-harness/issues>; do not send it yourself.

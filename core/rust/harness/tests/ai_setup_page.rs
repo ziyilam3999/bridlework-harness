@@ -1,4 +1,4 @@
-//! `plugins/claude/AI-SETUP.md` names this version, the README and the install guide link to it, and its commands work (its own test script, with this engine).
+//! `plugins/claude/AI-SETUP.md` names this version, the README and the install guide link to it, and its commands work, the removal of an old version included (its own test script, with this engine).
 #![cfg(unix)]
 use std::process::Command;
 
