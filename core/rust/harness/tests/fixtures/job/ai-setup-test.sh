@@ -1,5 +1,5 @@
 #!/bin/bash
-# ai-setup-test.sh <engine>: the four sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME: blocks 1 and 2 and the two lines on a made-up release, blocks 3 and 4 on made-up folders with stand-in engines; `claude` is a stand-in.
+# ai-setup-test.sh <engine>: the four sh blocks of plugins/claude/AI-SETUP.md and its open, check and show lines, each in a new shell with a made-up HOME: blocks 1 and 2 and the three lines on a made-up release, blocks 3 and 4 on made-up folders with stand-in engines; `claude` is a stand-in. Some sentences of the page are looked for by their words.
 # Changed in them: the R= line, the path of the repo, the O= line and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
@@ -61,7 +61,7 @@ o=$(bash -c "$(sed -n 2p "$T/said")" 2>&1); rc=$?
 c=$(sed -n 's/.*show your user the change: `\([^`]*\)`.*/\1/p' "$PAGE" | sed "s|/path/to/the repo|$T/path/to/the repo|")
 o=$(bash -c "$c" 2>&1); rc=$?
 [ "$rc" = 0 ] && [[ "$o" == *$'\n+hello'* ]]; ok show-line-of-the-page $?
-# `new` prints what the page says it prints.
+# `new` prints the open and check lines with the full path of job.py.
 o=$(cat "$T/new.out"); [[ "$o" == *"$H/bridlework/plugins/claude/job.py' open fix-greeting"* && "$o" == *"$H/bridlework/plugins/claude/job.py' check fix-greeting"* ]]; ok new-prints-full-paths $?
 # says <case> <section> <words>: the section holds the words
 says() { o=$(sed -n "/^## $2\./,/^## $(($2 + 1))\./p" "$PAGE" | tr '\n' ' ' | tr -s ' '); [[ "$o" == *"$3"* ]]; ok "$1" $?; }
