@@ -1,6 +1,6 @@
 #!/bin/bash
-# ai-setup-test.sh <engine>: the two sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME, on a made-up release; `claude` is a stand-in.
-# Changed in them: the R= line, the path of the repo and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
+# ai-setup-test.sh <engine>: the four sh blocks of plugins/claude/AI-SETUP.md and its open and check lines, each in a new shell with a made-up HOME: blocks 1 and 2 and the two lines on a made-up release, blocks 3 and 4 on made-up folders with stand-in engines; `claude` is a stand-in.
+# Changed in them: the R= line, the path of the repo, the O= line and, in one case, a word behind the block. The last line is ai-setup-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
@@ -70,5 +70,54 @@ for f in job.py AI-SETUP.md; do
 done
 printf '#!/bin/sh\nexit 1\n' >"$T/p/$E/harness"; release; install bash "$H"
 [ "$rc" != 0 ] && "$H/bridlework/bin/harness" --version >/dev/null && [ "$(ls -d "$H"/bridlework.old-* | wc -l | tr -d ' ')" = 1 ]; ok engine-that-does-not-start-leaves-the-older-install $?
+
+# Section 7: block 3 lists the old folders, block 4 removes the one folder that its O= line names.
+# eng <folder> <version>
+eng() { mkdir -p "$1/bin" && printf '#!/bin/sh\necho harness %s\n' "$2" >"$1/bin/harness" && chmod 755 "$1/bin/harness"; }
+snap() { (cd "$H" && find . | LC_ALL=C sort && find . -type f -exec cksum {} + | LC_ALL=C sort) 2>/dev/null; }
+OLD=bridlework.old-20270101000000 TWO=bridlework.old-20270102000000
+# old <name of the case>: a made-up HOME with the new version, jobs, work of the user and one old folder
+old() {
+  H="$T/$s $1"; export HOME="$H"; mkdir -p "$H/bridlework-jobs/j" "$H/bridlework-mine"; echo x >"$H/bridlework-jobs/j/f"; echo y >"$H/bridlework-mine/f"
+  eng "$H/bridlework" 9.9.9; eng "$H/$OLD" 0.0.1
+}
+# remove <path for the O= line>
+remove() { o=$(cd "$H" && block 4 | sed "s|^O=.*|O=\"$1\"|" | "$s" 2>&1); rc=$?; }
+# gone <case> <folder>: that folder is removed and nothing else
+gone() {
+  before=$(snap | grep -v -e "\./$2\$" -e "\./$2/"); remove "\$HOME/$2"
+  [ "$rc" = 0 ] && [[ "$o" == "Removed $H/$2"$'\n'"harness 9.9.9" ]] && [ ! -e "$H/$2" ] && [ "$(snap)" = "$before" ]; ok "$s-$1" $?
+}
+# stays <case> <path> <sentence>: refused with that sentence, all as before
+stays() {
+  before=$(snap); remove "$2"
+  [ "$rc" != 0 ] && [[ "$o" == *"$3 Nothing was removed." ]] && [ "$(snap)" = "$before" ]; ok "$s-$1" $?
+}
+# The page names the two conditions before the block that removes, and tells the AI not to send the report.
+o=$(sed -n '/^## 7/,$p' "$PAGE" | grep -o -e 'only after both of these' -e 'made after the upgrade has `PASSED`' -e 'said yes to that one folder' -e '^rm -rf "$O"' -e 'a public page' -e 'do not send it yourself' | tr '\n' ';')
+[ "$o" = 'only after both of these;made after the upgrade has `PASSED`;said yes to that one folder;rm -rf "$O";a public page;do not send it yourself;' ]; ok page-asks-before-it-removes $?
+for s in sh bash zsh; do
+  command -v "$s" >/dev/null || continue
+  old plain; gone plain "$OLD"
+  old hand; eng "$H/bridlework.old" 0.0.2; gone by-hand bridlework.old
+  old two; eng "$H/$TWO" 0.0.2; eng "$H/bridlework.old" 0.0.3; ln -s "$H/bridlework-mine" "$H/bridlework.old-3"
+  ln -s "$H" "$H-link"; before=$(snap); o=$(block 3 | HOME="$H-link" "$s" 2>&1); rc=$?; o=${o//"$H-link"/$H}
+  [[ "$o" == *"$H/bridlework.old: harness 0.0.3, "* && "$o" == *"$H/$OLD: harness 0.0.1, "* && "$o" == *"$H/$TWO: harness 0.0.2, "* && "$o" == *"$H/bridlework.old-3: a link or a file. Leave it."* && "$o" == *$'\n'"harness 9.9.9" ]] && [ "$(snap)" = "$before" ]; ok "$s-list" $?
+  gone one-of-two "$TWO"
+  for n in bridlework bridlework-jobs "$OLD/../bridlework-jobs" "$OLD/" "/$OLD" "${OLD%0}" "${OLD}0" "$OLD-mine" bridlework.older "bridlework-mine/$OLD"; do
+    eng "$H/$n" 0.0.4; stays "$n" "\$HOME/$n" "is not an old bridlework folder in your home folder."
+  done
+  old link; mv "$H/$OLD" "$H/real"; ln -s "$H/real" "$H/$OLD"; stays link "\$HOME/$OLD" "$H/$OLD is a link or holds no engine."
+  old noengine; mv "$H/$OLD/bin/harness" "$H/$OLD/bin/other"; stays no-engine "\$HOME/$OLD" "$H/$OLD is a link or holds no engine."
+  # The new version, its bin folder or its engine leads into the old folder.
+  for n in "" /bin /bin/harness; do
+    old "inuse$n"; mv "$H/bridlework$n" "$H/away"; ln -s "$H/$OLD$n" "$H/bridlework$n"; stays "in-use$n" "\$HOME/$OLD" "is a link or holds one, so it may need $H/$OLD."
+  done
+  old broken; echo "exit 1" >>"$H/bridlework/bin/harness"; stays new-version-does-not-start "\$HOME/$OLD" "There is no working $H/bridlework to keep."
+  old git; mkdir -p "$H/$OLD/src/.git"; stays git-repo-inside "\$HOME/$OLD" "holds a git repo or cannot be read whole."
+  old gitfile; mkdir "$H/$OLD/src"; echo "gitdir: x" >"$H/$OLD/src/.git"; stays git-file-inside "\$HOME/$OLD" "holds a git repo or cannot be read whole."
+  # root reads each folder
+  [ "$(id -u)" = 0 ] || { old closed; mkdir -m 0 "$H/$OLD/x"; stays closed-folder-inside "\$HOME/$OLD" "holds a git repo or cannot be read whole."; }
+done
 echo "ai-setup-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
