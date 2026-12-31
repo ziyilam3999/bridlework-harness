@@ -45,7 +45,7 @@ for s in "$K" "$M"; do for k in ask question fact "answer q2" "open f1"; do
 ho note answer "$K" x; [ "$rc" = 2 ] && [[ "$o" != *"$K"* ]]; ok a-key-as-the-number-is-not-shown $?
 # hidden <arm> <words the output holds> <words of a call>: the call is refused, and a key typed in it is not shown.
 hidden() { local a=$1 w=$2; shift 2; ho "$@"; [ "$rc" = 2 ] && [[ "$o" == "Stopped: "*"$w"* && "$o" != *"$K"* ]]; ok "$a" $?; }
-H="--help lists them."; hidden a-key-as-the-verb "$H" "$K"; hidden a-key-as-the-kind "$H" note "the key is $K"; hidden a-key-as-an-option "$H" note fact x "--key=$K"; hidden no-words "$H"
+H="--help lists them."; hidden a-key-as-the-verb "$H" "$K"; hidden a-key-as-the-kind "$H" note "the key is $K"; hidden a-key-as-an-option "$H" note fact x "--key=$K"; hidden no-words "$H"; hidden help-as-the-text "$H" note fact --help
 for k in ask question fact "answer q2" "open f1"; do
   hidden "blank-${k% *}" "one line, not blank" note $k " "; hidden "tab-${k% *}" "one line, not blank" note $k "$K"$'\tb'; hidden "two-texts-${k% *}" "one text, in quotes" note $k "$K" "$K"; done
 ho note fact "it is in /home/""someone/x"; want a-home-path-is-refused 2 "privacy scan did not"; ho note fact $'a\xffb'; want a-text-not-utf-8 2 "Stopped:"
@@ -58,6 +58,7 @@ damaged() { cp "$N/log.md" "$T/bad"; ho note fact "more"; want "$1" 2 "$2"; cmp 
 S=2026-01-01T00:00:00Z
 echo "by hand" >>"$N/log.md"; damaged a-line-by-hand "line 10 of"
 echo >>"$N/log.md"; damaged an-empty-line "line 10 of"
+echo "$S  fact f3 x" >>"$N/log.md"; damaged an-empty-kind "line 10 of"
 printf 'x' >>"$N/log.md"; damaged no-line-end "does not end with a line end"
 sed -n 3p "$T/log" >>"$N/log.md"; damaged a-number-twice "line 10 of"
 echo "$S fact f4 x" >>"$N/log.md"; damaged a-number-left-out "line 10 of"
@@ -85,6 +86,9 @@ until [ -e "$T/held" ] || ! kill -0 $! 2>/dev/null; do sleep 0.1; done
 ho note fact mine; want two-calls-at-once 0 "Noted fact f4."; wait
 [ "$(tail -n 2 "$N/log.md" | cut -d' ' -f3-)" = $'f3 theirs\nf4 mine' ]; ok both-lines-are-kept $?
 rm "$N/notes.md"; mkfifo "$N/notes.md"; o=$(perl -e 'alarm 30; exec @ARGV' python3 "$P" note fact more 2>&1 </dev/null); rc=$?; want a-pipe-as-notes-md-is-not-opened 0 "Noted fact f5."
+ho note fact "-host is down"; want a-text-with-a-dash-is-kept 0 "Noted fact f6."; ho note --help; want note-help 0 "note open <fact>"
+# Real calls at once: each one holds the folder until its line is in.
+for i in 1 2 3 4 5 6 7 8; do python3 "$P" note ask "ask $i" >/dev/null 2>&1 </dev/null & done; wait; ho note ask last; want eight-calls-at-once 0 "Noted ask a11."
 
 echo "handover-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

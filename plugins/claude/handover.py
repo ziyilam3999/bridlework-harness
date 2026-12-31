@@ -7,6 +7,7 @@
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
+A text that holds a key, a mail address or a home path is refused. A privacy list of your own is not used.
 Exit 0: done. 2: refused, or it could not run.
 """
 import argparse, fcntl, os, re, subprocess, sys, time
@@ -59,7 +60,7 @@ def make_notes():
     for path in (LOG, os.path.join(NOTES, "notes.md")):
         if not os.path.lexists(path):
             open(path, "w").close()
-    r = run(["git", "init", "-q", NOTES])  # in a repo that is there: at most puts back missing template files, such as sample hooks
+    r = run(["git", "init", "-q", NOTES])  # in a repo that is there git may write some of its own settings and sample files again
     if r.returncode != 0:
         raise No("git could not make the notes repo: " + r.stdout.decode("utf-8", "replace").strip())
 
@@ -89,7 +90,7 @@ def replay(log):
         try:
             stamp, kind, ident, text = line.split(" ", 3)
             good = time.strftime(STAMP, time.strptime(stamp, STAMP)) == stamp and fits(log, kind, ident) and text.strip() and not CONTROL.search(line)
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, IndexError):
             good = False
         if not good:
             raise No("line %d of %s is not as this program writes it. Mend it by hand." % (n, LOG))
@@ -125,12 +126,12 @@ def note(args):
 def main():
     p = Parser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
     sub = p.add_subparsers(dest="verb", required=True, metavar="note")
-    s = sub.add_parser("note", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
+    s = sub.add_parser("note", add_help=False, allow_abbrev=False)  # with -h known here, a text such as "-host is down" would print the help
     s.add_argument("kind", choices=KINDS)
     s.add_argument("words", nargs="+")
     s.set_defaults(do=note)
     try:
-        args = p.parse_args()
+        args = p.parse_args(["--help"] if sys.argv[1:] in (["note", "-h"], ["note", "--help"]) else None)
         return args.do(args) or 0
     except (No, OSError, ValueError) as e:
         print("Stopped: %s" % e, file=sys.stderr)
