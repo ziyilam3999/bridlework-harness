@@ -55,7 +55,9 @@ user the error. When `~/bridlework` is gone and a new `~/bridlework.old-<time>` 
 
 ## 2. What to ask your user, for each job
 
-- Which repo folder? It must be a git repo with all changes committed.
+- Which repo folder? It must be a git repo with all changes committed. When `git -C "<folder>" config user.name` or
+  the same with `user.email` prints nothing, ask your user for the missing one; never make one up. Ask too where to set it: for
+  all their repos (`git config --global`) or for this one (`git -C "<folder>" config`).
 - Which branch should the job start from? It starts from the commit checked out, so check that branch out and bring it up to
   date first.
 - What should change, in one line? The line becomes the commit message: keep it under about 70 characters, and give the
@@ -90,7 +92,7 @@ has to fail because the job is not done, not because of a typing mistake.
 
 ## 4. What to tell your user
 
-After the install, in these words:
+After a first install, in these words (after an upgrade, use those of section 7 instead):
 
 > bridlework is installed. Your repos and your Claude settings were not changed. For each new job, in this repo or another one,
 > ask an AI: "Read ~/bridlework/plugins/claude/AI-SETUP.md and set up a job in (folder): (what should change)." You then get
@@ -109,22 +111,24 @@ After each `new`, with the name of the job in place of `fix-greeting`:
 > `python3 ~/bridlework/plugins/claude/job.py check fix-greeting`
 
 Your user types the `open` line: it starts a program that needs a terminal. You may run the `check` line yourself.
+`new` prints both lines with the full path of the tool: use those where `~` does not work.
 
 ## 5. After the work
 
-- `PASSED`: the change is on a new branch of the repo, and the output holds the `git merge` line that takes it over. Show your
-  user the change before they type it. Changes in the repo that are not committed stay: git stops when the merge would touch them.
-  The line merges into the branch checked out then. For a pull request, do not merge: push the branch `bridlework-<name>`.
+- `PASSED`: the change is on a new branch of the repo, and the output holds the `git merge` line that takes it over. Before
+  they type it, show your user the change: `git -C "/path/to/the repo" show bridlework-fix-greeting`.
+  Changes in the repo that are not committed stay: git stops when the merge would touch them. The merge goes into the branch
+  checked out then. For a pull request, do not merge: push the branch `bridlework-<name>`.
 - `NOT PASSED`: the output says why. Try the check in the work copy, `~/bridlework-jobs/<name>/work`, mend it there and run
   `check` again. The second time the check fails the job can be closed, also when the error is another one: find the cause,
   then make a new job with a new name.
 
 ## 6. What the guard does not cover
 
-Tell your user this too: the list of files binds the edit tools only. A shell command that Claude Code runs can still change any
-file your user can change. `check` finds such a change in the work copy, but not in a file that git ignores, and not one
-elsewhere. A passed check says that the check passed, not that the change is right. In a job, a `gh` command that publishes
-text, such as `gh pr create`, is refused. The full list is in
+With the `open` line, tell your user this too: the list of files binds the edit tools only. A shell command that Claude Code
+runs can still change any file your user can change. `check` finds such a change in the work copy, but not in a file that git
+ignores, and not one elsewhere. A passed check says that the check passed, not that the change is right. In a job, a `gh`
+command that publishes text, such as `gh pr create`, is refused. The full list is in
 <https://github.com/ziyilam3999/bridlework-harness/blob/master/SECURITY.md>.
 
 ## 7. After an upgrade
@@ -151,8 +155,9 @@ done
 "$HOME/bridlework/bin/harness" --version
 ```
 
-Show your user each full path with its version and ask for each folder by itself: `~/bridlework.old` is from an upgrade by
-hand, each `~/bridlework.old-<time>` from section 1. After the yes, with that one path in `O=`:
+Show your user each full path with its version, say that files of their own in that folder go with it, and ask for each folder by
+itself: `~/bridlework.old` is from an upgrade by hand, each `~/bridlework.old-<time>` from section 1. After the
+yes, with that one path in `O=`:
 
 ```sh
 (
@@ -173,8 +178,10 @@ rm -rf "$O" && echo "Removed $O" && "$N/bin/harness" --version
 
 It worked when it says `Removed` and then the new version. When it says anything else, tell your user the words and stop. Use no
 other command to remove, and never remove `~/bridlework`, `~/bridlework-jobs`, `~/bridlework-mine`, a repo or anything in them.
+If your rules refuse the removal, give your user that block, path filled in, to run. Try no other way, and say that the old
+folder still stands until that block has said `Removed`.
 
 A report, only if your user wants to help: kind of computer and system; versions from and to; did the install work the first
 time; did the job pass; each place you were stuck or had to guess. It goes to a public page: no names, e-mail, folder paths,
 repo names, keys, code or job text, also not inside an error you quote. Show your user the whole text. They send it themselves
-at <https://github.com/ziyilam3999/bridlework-harness/issues>; do not send it yourself.
+at <https://github.com/ziyilam3999/bridlework-harness/issues>, where it shows their GitHub account name; do not send it yourself.

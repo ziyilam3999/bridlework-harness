@@ -46,6 +46,7 @@ echo hullo >src/greeting.txt; git init -q -b main . && git add -A && git commit 
 block 2 | sed "s|/path/to/the repo|$T/path/to/the repo|" >"$T/new.sh"
 o=$(bash "$T/new.sh" 2>&1); rc=$?
 [ "$rc" = 0 ] && [[ "$o" == *"Job fix-greeting is ready."* ]]; ok new-line-of-the-page $?
+echo "$o" >"$T/new.out"
 # The two lines the user is told, taken out of the page.
 sed -n 's/^> `\(python3 .*\)`$/\1/p' "$PAGE" >"$T/said"
 [ "$(wc -l <"$T/said" | tr -d ' ')" = 2 ]; ok page-tells-two-lines $?
@@ -55,6 +56,24 @@ o=$(PATH="$T/bin:$PATH" bash -c "$(sed -n 1p "$T/said")" 2>&1); rc=$?
 echo hello >"$H/bridlework-jobs/fix-greeting/work/src/greeting.txt"
 o=$(bash -c "$(sed -n 2p "$T/said")" 2>&1); rc=$?
 [ "$rc" = 0 ] && [[ "$o" == PASSED* ]]; ok check-line-of-the-page $?
+
+# The line of the page that shows the change of a passed job.
+c=$(sed -n 's/.*show your user the change: `\([^`]*\)`.*/\1/p' "$PAGE" | sed "s|/path/to/the repo|$T/path/to/the repo|")
+o=$(bash -c "$c" 2>&1); rc=$?
+[ "$rc" = 0 ] && [[ "$o" == *$'\n+hello'* ]]; ok show-line-of-the-page $?
+# `new` prints what the page says it prints.
+o=$(cat "$T/new.out"); [[ "$o" == *"$H/bridlework/plugins/claude/job.py' open fix-greeting"* && "$o" == *"$H/bridlework/plugins/claude/job.py' check fix-greeting"* ]]; ok new-prints-full-paths $?
+# says <case> <section> <words>: the section holds the words
+says() { o=$(sed -n "/^## $2\./,/^## $(($2 + 1))\./p" "$PAGE" | tr '\n' ' ' | tr -s ' '); [[ "$o" == *"$3"* ]]; ok "$1" $?; }
+says git-name-is-asked-for 2 'config user.name` or the same with `user.email` prints nothing, ask your user for the missing one; never make one up. Ask too where to set it: for all their repos (`git config --global`) or for this one (`git -C "<folder>" config`).'
+says one-closing-text 4 'After a first install, in these words (after an upgrade, use those of section 7 instead):'
+says full-path-lines 4 '`new` prints both lines with the full path of the tool: use those where `~` does not work.'
+says limits-are-told-with-the-open-line 6 'With the `open` line, tell your user this too:'
+says refused-removal-goes-to-the-user 7 'If your rules refuse the removal, give your user that block, path filled in, to run. Try no other way, and say that the old folder still stands until that block has said `Removed`.'
+says an-earlier-yes-does-not-count 7 'A wish or a yes from before the list does not count.'
+says own-files-go-with-the-folder 7 'say that files of their own in that folder go with it, and ask for each folder by itself'
+says report-leaves-out 7 'no names, e-mail, folder paths, repo names, keys, code or job text, also not inside an error you quote.'
+says report-shows-the-account 7 'where it shows their GitHub account name; do not send it yourself.'
 
 cp "$T/rel/$G" "$T/good"; printf x >>"$T/rel/$G"; install bash "$T/h3"; mv "$T/good" "$T/rel/$G"
 [ "$rc" != 0 ] && [ ! -e "$T/h3/bridlework" ]; ok changed-plugin-is-not-installed $?
