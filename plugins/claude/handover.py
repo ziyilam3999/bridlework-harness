@@ -25,6 +25,11 @@ class No(Exception):
     pass
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):  # argparse's own message shows what was typed, and that was not scanned
+        raise No("this is no call of handover.py; --help lists them.")
+
+
 def run(args, env=ENV, **kw):
     if "input" not in kw:
         kw["stdin"] = subprocess.DEVNULL
@@ -113,14 +118,14 @@ def note(args):
 
 
 def main():
-    p = argparse.ArgumentParser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
+    p = Parser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
     sub = p.add_subparsers(dest="verb", required=True, metavar="note")
     s = sub.add_parser("note", allow_abbrev=False)
     s.add_argument("kind", choices=KINDS)
     s.add_argument("words", nargs="+")
     s.set_defaults(do=note)
-    args = p.parse_args()
     try:
+        args = p.parse_args()
         return args.do(args) or 0
     except (No, OSError, ValueError) as e:
         print("Stopped: %s" % e, file=sys.stderr)
