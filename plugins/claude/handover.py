@@ -7,7 +7,7 @@
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
-A text that holds a key, a mail address or a home path is refused. A privacy list of your own is not used.
+A text is refused when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
 Exit 0: done. 2: refused, or it could not run.
 """
 import argparse, fcntl, os, re, subprocess, sys, time
@@ -126,7 +126,7 @@ def note(args):
 def main():
     p = Parser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
     sub = p.add_subparsers(dest="verb", required=True, metavar="note")
-    s = sub.add_parser("note", add_help=False, allow_abbrev=False)  # with -h known here, a text such as "-host is down" would print the help
+    s = sub.add_parser("note", add_help=False, allow_abbrev=False)  # with -h known here, a text such as "-host is down" would print the help or be refused, by the Python version
     s.add_argument("kind", choices=KINDS)
     s.add_argument("words", nargs="+")
     s.set_defaults(do=note)
