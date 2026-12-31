@@ -100,10 +100,10 @@ def replay(log):
 
 
 def note(args):
-    kind, text = args.kind, args.words[-1]
-    second = kind in ("answer", "open")
+    kind, second = args.kind, args.kind in ("answer", "open")
     if len(args.words) != (2 if second else 1):
         raise No("answer and open take a number and one text; the other kinds take one text, in quotes.")
+    text = args.words[-1]
     if not text.strip() or CONTROL.search(text):
         raise No("the text must be one line, not blank, with no tab or other control character.")
     scan(text)
