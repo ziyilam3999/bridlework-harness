@@ -29,6 +29,7 @@ ho note fact "The greeting file is a.txt"; want a-plain-fact-passes 0 "Noted fac
 ho note fact "The tests take a minute"; want numbers-run-on 0 "Noted fact f2."
 ho note ask "Keep the text"; want each-kind-has-its-numbers 0 "Noted ask a2."
 [ "$(cat "$N/notes.md")" = "my page" ]; ok what-is-there-stays $?
+[ -z "$(git -C "$N" rev-list --all)" ]; ok nothing-is-committed $?
 ho note answer q1 "hello"; want an-answer 0 "Noted answer q1."
 ho note answer q1 "hullo"; want an-answer-closes-its-question 2 "an open question, such as q1"
 ho note answer q9 "x"; want an-answer-to-no-question 2 "an open question, such as q1"
@@ -42,10 +43,12 @@ i=0; for s in "" "   " $'a\nb' $'a\n' $'a\rb' $'a\tb' $'a\x01' $'a\x1f' $'a\x7f'
 for s in "$K" "$M"; do for k in ask question fact "answer q2" "open f1"; do
   ho note $k "it is $s"; [ "$rc" = 2 ] && [[ "$o" == *"privacy scan"* && "$o" != *"$s"* ]]; ok "scan-of-${k% *}-${s:0:4}" $?; done; done
 ho note answer "$K" x; [ "$rc" = 2 ] && [[ "$o" != *"$K"* ]]; ok a-key-as-the-number-is-not-shown $?
-# shown <arm> <words of a call>: a call of no known form is refused, and what was typed is not shown.
-shown() { local a=$1; shift; ho "$@"; [ "$rc" = 2 ] && [[ "$o" == "Stopped: "*"--help lists them." && "$o" != *"$K"* ]]; ok "$a" $?; }
-shown a-key-as-the-verb "$K"; shown a-key-as-the-kind note "the key is $K"; shown a-key-as-an-option note fact x "--key=$K"; shown no-words
-ho note fact "it is in /home/""someone/x"; want a-home-path-is-refused 2 "privacy scan did not"
+# hidden <arm> <words the output holds> <words of a call>: the call is refused, and a key typed in it is not shown.
+hidden() { local a=$1 w=$2; shift 2; ho "$@"; [ "$rc" = 2 ] && [[ "$o" == "Stopped: "*"$w"* && "$o" != *"$K"* ]]; ok "$a" $?; }
+H="--help lists them."; hidden a-key-as-the-verb "$H" "$K"; hidden a-key-as-the-kind "$H" note "the key is $K"; hidden a-key-as-an-option "$H" note fact x "--key=$K"; hidden no-words "$H"
+for k in ask question fact "answer q2" "open f1"; do
+  hidden "blank-${k% *}" "one line, not blank" note $k " "; hidden "tab-${k% *}" "one line, not blank" note $k "$K"$'\tb'; hidden "two-texts-${k% *}" "one text, in quotes" note $k "$K" "$K"; done
+ho note fact "it is in /home/""someone/x"; want a-home-path-is-refused 2 "privacy scan did not"; ho note fact $'a\xffb'; want a-text-not-utf-8 2 "Stopped:"
 mv "$HOME/bridlework/bin" "$T/off"; ho note fact more; want no-engine 2 "privacy scan did not"; mv "$T/off" "$HOME/bridlework/bin"
 (ulimit -f 4; python3 "$P" note fact "$(printf '%09000d' 0)" >"$T/o" 2>&1 </dev/null); rc=$? o=$(cat "$T/o"); want a-full-disk 2 "Stopped:"
 mv "$N/.git" "$T/git"; echo x >"$N/.git"; ho note fact more; want git-cannot-make-the-repo 2 "git could not make the notes repo"; rm "$N/.git"; mv "$T/git" "$N/.git"
@@ -64,8 +67,11 @@ echo "2026-1-01T00:00:00Z fact f3 x" >>"$N/log.md"; damaged a-short-time "line 1
 echo "$S note f3 x" >>"$N/log.md"; damaged a-wrong-kind "line 10 of"
 echo "$S fact f3  " >>"$N/log.md"; damaged a-blank-text "line 10 of"
 printf '%s fact f3 x\r\n' $S >>"$N/log.md"; damaged windows-line-ends "line 10 of"
+printf '%s fact f3 a\tb\n' $S >>"$N/log.md"; damaged a-tab-in-the-log "line 10 of"
+echo "$S answer q1 x" >>"$N/log.md"; damaged a-second-answer-in-the-log "line 10 of"
+echo "$S open f9 x" >>"$N/log.md"; damaged an-open-of-no-fact-in-the-log "line 10 of"
 printf '%s fact f3 x\0\n' $S >>"$N/log.md"; damaged a-zero-byte "line 10 of"
-printf '%s fact f3 \xff\n' $S >>"$N/log.md"; damaged not-utf-8 "utf-8"
+printf '%s fact f3 \xff\n' $S >>"$N/log.md"; damaged not-utf-8 "log.md is not utf-8"
 mv "$N/log.md" "$T/real"; ho note fact more; want a-log-that-is-gone 2 "is gone"; [ ! -e "$N/log.md" ]; ok a-lost-log-is-not-begun-again $?
 ln -s "$T/real" "$N/log.md"; ho note fact more; want a-log-that-is-a-link 2 "is a link"; rm "$N/log.md"
 mkdir "$N/log.md"; ho note fact more; want a-log-that-is-a-folder 2 "no file"; rmdir "$N/log.md"; mv "$T/real" "$N/log.md"
@@ -73,7 +79,7 @@ mv "$N" "$T/notes"; ln -s "$T/nowhere" "$N"; ho note fact more; want notes-that-
 echo x >"$N"; ho note fact more; want notes-that-are-a-file 2 "Stopped:"; rm "$N"; mv "$T/notes" "$N"
 # Another call holds the folder and adds f3 after two seconds: this one waits for it.
 python3 -c 'import fcntl, os, sys, time
-d = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(d, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(2)
+d = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(d, fcntl.LOCK_SH); open(sys.argv[2], "w").close(); time.sleep(2)
 with open(sys.argv[1] + "/log.md", "a") as f: f.write(sys.argv[3] + " fact f3 theirs\n")' "$N" "$T/held" $S &
 until [ -e "$T/held" ] || ! kill -0 $! 2>/dev/null; do sleep 0.1; done
 ho note fact mine; want two-calls-at-once 0 "Noted fact f4."; wait

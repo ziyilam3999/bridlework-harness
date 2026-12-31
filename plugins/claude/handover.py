@@ -6,6 +6,7 @@
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
+This program commits nothing: do that yourself, or git cannot give a lost log.md back.
 Exit 0: done. 2: refused, or it could not run.
 """
 import argparse, fcntl, os, re, subprocess, sys, time
@@ -55,9 +56,10 @@ def hold():
 
 def make_notes():
     """log.md comes before the repo: a repo with no log.md has lost it."""
-    for name in ("log.md", "notes.md"):
-        open(os.path.join(NOTES, name), "a").close()  # adds nothing to a file that is there
-    r = run(["git", "init", "-q", NOTES])  # changes nothing in a repo that is there
+    for path in (LOG, os.path.join(NOTES, "notes.md")):
+        if not os.path.lexists(path):
+            open(path, "w").close()
+    r = run(["git", "init", "-q", NOTES])  # in a repo that is there: at most puts back missing template files, such as sample hooks
     if r.returncode != 0:
         raise No("git could not make the notes repo: " + r.stdout.decode("utf-8", "replace").strip())
 
@@ -69,7 +71,7 @@ def fits(log, kind, ident):
 
 
 def replay(log):
-    """Reads log.md into log: for each kind a dict of number, such as f1, and text. What stands before a bad line is in it."""
+    """Reads log.md into log: for each kind a dict of number, such as f1, and text. When it refuses a line by its number, the lines before are in log."""
     names = os.listdir(NOTES) if os.path.lexists(NOTES) else []
     if "log.md" not in names:
         if ".git" in names:
@@ -78,7 +80,10 @@ def replay(log):
     if os.path.islink(LOG) or not os.path.isfile(LOG):
         raise No("%s is a link or no file." % LOG)
     with open(LOG, encoding="utf-8", newline="") as f:
-        lines = f.read().split("\n")
+        try:
+            lines = f.read().split("\n")
+        except UnicodeDecodeError:
+            raise No("%s is not utf-8 text. Mend it by hand." % LOG)
     end = lines.pop()
     for n, line in enumerate(lines, 1):
         try:
@@ -99,7 +104,7 @@ def note(args):
     if len(args.words) != (2 if second else 1):
         raise No("answer and open take a number and one text; the other kinds take one text, in quotes.")
     if not text.strip() or CONTROL.search(text):
-        raise No("the text must be one line, not blank, with no tab.")
+        raise No("the text must be one line, not blank, with no tab or other control character.")
     scan(text)
     hold()
     log = {k: {} for k in KINDS}
@@ -120,7 +125,7 @@ def note(args):
 def main():
     p = Parser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
     sub = p.add_subparsers(dest="verb", required=True, metavar="note")
-    s = sub.add_parser("note", allow_abbrev=False)
+    s = sub.add_parser("note", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
     s.add_argument("kind", choices=KINDS)
     s.add_argument("words", nargs="+")
     s.set_defaults(do=note)
