@@ -21,6 +21,9 @@ leave `.<session-id>.json.<pid>.tmp` in the folder; a file without the packet's 
 
 ## Resume
 
+`packet-resume` does not take the packet of `plugins/claude/handover.py`: its `git_state` is `none`, and the verb needs the
+`head=` and `tree=` words.
+
 `harness session packet-resume --packet <abs file> --repo <abs dir> [--gate <id>]...` tests the repo against a whole packet, then gives the next
 action. The packet names the repo in single words: `git_state` holds `head=<40 hex>` and `tree=clean`; `verification` holds
 `at=<40 hex>` (the commit the checks ran at) and `result=pass` or `result=fail`. The repo is the top of a work tree (a linked tree
