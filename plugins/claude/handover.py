@@ -4,18 +4,27 @@
   python3 handover.py note ask|question|fact "<one line>"     keep it, with a number and the time
   python3 handover.py note answer <question> "<one line>"     answer an open question, such as q1, and close it
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
+  python3 handover.py write [--late]                          write the handover, ~/bridlework-notes/handover.json
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
-A text is refused when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
+note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
+A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
+write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
 Exit 0: done. 2: refused, or it could not run.
 """
-import argparse, fcntl, os, re, subprocess, sys, time
+import fcntl, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ENGINE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "bin", "harness")
-NOTES = os.path.join(os.path.expanduser("~"), "bridlework-notes")
+HOME = os.path.expanduser("~")
+NOTES = os.path.join(HOME, "bridlework-notes")
+JOBS = os.path.join(HOME, "bridlework-jobs")
 LOG = os.path.join(NOTES, "log.md")
+PACKET = os.path.join(NOTES, "handover.json")
+FIELDS = ("objective focus_groups active_tickets acceptance_criteria completed_work decisions constraints blockers "
+          "do_not_repeat wiki_pages controls git_state verification review_status main_plan next_action").split()
+CUT = 3000  # characters of a field; so the engine's limit of 65536 bytes holds
 # Left out: the caller's variables that start with GIT_ or HARNESS_.
 ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "HARNESS_"))}
 KINDS = ("ask", "question", "answer", "fact", "open")
@@ -27,16 +36,11 @@ class No(Exception):
     pass
 
 
-class Parser(argparse.ArgumentParser):
-    def error(self, message):  # argparse's own message shows what was typed, and that was not scanned
-        raise No("this is no call of handover.py; --help lists them.")
-
-
 def run(args, env=ENV, **kw):
     if "input" not in kw:
         kw["stdin"] = subprocess.DEVNULL
     try:
-        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **kw)
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=kw.pop("stderr", subprocess.STDOUT), env=env, **kw)
     except OSError as e:
         return subprocess.CompletedProcess(args, 127, str(e).encode("utf-8", "replace"))
 
@@ -99,18 +103,18 @@ def replay(log):
         raise No("%s does not end with a line end. Mend its last line by hand." % LOG)
 
 
-def note(args):
-    kind, second = args.kind, args.kind in ("answer", "open")
-    if len(args.words) != (2 if second else 1):
+def note(kind, words):
+    second = kind in ("answer", "open")
+    if len(words) != (2 if second else 1):
         raise No("answer and open take a number and one text; the other kinds take one text, in quotes.")
-    text = args.words[-1]
+    text = words[-1]
     if not text.strip() or CONTROL.search(text):
         raise No("the text must be one line, not blank, with no tab or other control character.")
     scan(text)
     hold()
     log = {k: {} for k in KINDS}
     replay(log)
-    ident = args.words[0] if second else kind[0] + str(len(log[kind]) + 1)
+    ident = words[0] if second else kind[0] + str(len(log[kind]) + 1)
     if not fits(log, kind, ident):  # what was typed is not shown: it was not scanned
         raise No("the number after %s must be that of %s." % (kind, {"answer": "an open question, such as q1", "open": "a fact, such as f1"}[kind]))
     make_notes()
@@ -123,16 +127,129 @@ def note(args):
     print("Noted %s %s." % (kind, ident))
 
 
-def main():
-    p = Parser(prog="handover.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
-    sub = p.add_subparsers(dest="verb", required=True, metavar="note")
-    s = sub.add_parser("note", add_help=False, allow_abbrev=False)  # with -h known here, a text such as "-host is down" would print the help or be refused, by the Python version
-    s.add_argument("kind", choices=KINDS)
-    s.add_argument("words", nargs="+")
-    s.set_defaults(do=note)
+def read_job(name):
+    """The line of a job of job.py, or that the scan stopped it; None when its work copy holds the mark of a passed job."""
+    d = os.path.join(JOBS, name)
     try:
-        args = p.parse_args(["--help"] if sys.argv[1:] in (["note", "-h"], ["note", "--help"]) else None)
-        return args.do(args) or 0
+        if not os.path.isfile(os.path.join(d, "job.json")):  # a pipe would hold the call
+            raise ValueError
+        with open(os.path.join(d, "job.json"), encoding="utf-8") as f:
+            line = CONTROL.sub(" ", json.load(f)["job"])
+        (name + line).encode("utf-8")  # half a character is refused
+        if not line.strip() or CONTROL.search(name):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise No("%r is no job that can be read: its name or its job.json is not as job.py makes it. Mend it or move it away." % d)
+    git = os.path.join(d, "work", ".git")
+    r = run(["git", "--git-dir", git, "show-ref", "--verify", "-q", "refs/heads/bridlework-result"])
+    if r.returncode not in (0, 1) or r.returncode == 1 and os.path.lexists(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
+        raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
+    if r.returncode == 0:
+        return None
+    try:
+        scan(line)
+    except No:
+        return "(its line did not pass the privacy scan)"
+    return line
+
+
+def placed(log):
+    """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
+    if not any(log.values()) and not os.path.lexists(os.path.join(NOTES, ".git")):
+        return []
+    git = ["git", "-C", NOTES, "--git-dir", ".git"]
+    if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
+        return []
+    r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
+    if r.returncode not in (0, 1) or r.stderr:
+        raise No("git cannot read a last commit of %s." % NOTES)
+    return [f for f in log["fact"] if ("[%s]" % f).encode() in r.stdout]
+
+
+def state():
+    """What is open now, from the log, the last commit and the job folders; what could not be read is in "damaged"."""
+    log, jobs, damaged = {k: {} for k in KINDS}, {}, []
+
+    def part(do):
+        try:
+            return do()
+        except (No, OSError) as e:
+            damaged.append(str(e).replace(HOME, "~"))
+
+    part(lambda: replay(log))
+    on = part(lambda: placed(log)) or []
+    for name in part(lambda: sorted(os.listdir(JOBS)) if os.path.lexists(JOBS) else []) or []:
+        line = None if name.startswith(".") else part(lambda: read_job(name))
+        if line is not None:
+            jobs[name] = line
+    facts = {n: t for n, t in log["fact"].items() if n not in on}
+    return {"asks": log["ask"], "questions": {n: t for n, t in log["question"].items() if n not in log["answer"]}, "jobs": jobs, "damaged": damaged,
+            "nowhere": [n for n in facts if n not in log["open"]], "facts": len(log["fact"]),
+            "open": {n: "%s (%s)" % (t, "left open: " + log["open"][n] if n in log["open"] else "not seen on a page of the last commit") for n, t in facts.items()}}
+
+
+def fields(s):
+    """The engine's handover packet: v and 16 text fields."""
+    def cut(rows):
+        text = "; ".join(rows) or "none"
+        return text if len(text) <= CUT else "%s ... cut here, %d characters in all" % (text[:CUT], len(text))
+
+    d = dict.fromkeys(FIELDS, "none")
+    d["v"] = 1
+    d["objective"] = "asks noted in log.md: %d" % len(s["asks"])
+    d["active_tickets"] = cut("%s: %s" % j for j in s["jobs"].items())
+    d["blockers"] = cut("%s: %s" % q for q in s["questions"].items())
+    counts = "facts=%d placed=%d open=%d" % (s["facts"], s["facts"] - len(s["open"]), len(s["open"]) - len(s["nowhere"]))
+    d["wiki_pages"] = cut([counts + (" nowhere=%d" % len(s["nowhere"]) if s["nowhere"] else "")] + ["%s: %s" % f for f in s["open"].items()])
+    d["verification"] = cut("could not be read: " + t for t in s["damaged"])
+    d["next_action"] = "look at the open jobs, questions and facts, and at what could not be read"
+    return d
+
+
+def check(path):
+    r = run([ENGINE, "session", "packet-check", "--packet", path])
+    if r.returncode != 0:
+        raise No("%s did not pass packet-check: %s" % (path, r.stdout.decode("utf-8", "replace").strip()))
+
+
+def write(late):
+    hold()
+    s = state()
+    if s["damaged"] and not late:
+        raise No("\n".join(s["damaged"]) + "\nNo handover was written. Mend this, or use write --late.")
+    if s["nowhere"] and not late:
+        raise No("facts on no page of the last commit: %s. Write each on a page with its number, such as [%s], and commit it, or say with note open why it is left open. Then run this again, or use write --late."
+                 % (", ".join(s["nowhere"]), s["nowhere"][0]))
+    d = fields(s)
+    if late:
+        d["review_status"] = "late: written with --late"
+    if os.path.lexists(PACKET + ".new"):  # of a call that was killed or refused
+        os.unlink(PACKET + ".new")
+    with open(PACKET + ".new", "x", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+    check(PACKET + ".new")
+    os.replace(PACKET + ".new", PACKET)
+    print("Handover written%s: %s" % (" LATE" if late else "", PACKET))
+    print("  open jobs: %d, open questions: %d, %s" % (len(s["jobs"]), len(s["questions"]), d["wiki_pages"].split(";")[0]))
+    for t in s["damaged"]:
+        print("  could not be read: " + t)
+
+
+def main():
+    args = sys.argv[1:]
+    if sys.stdout:  # None when the caller closed it
+        sys.stdout.reconfigure(encoding="utf-8")
+    if args[-1:] in (["-h"], ["--help"]) and args[:-1] in ([], ["note"], ["write"]):
+        print(__doc__.strip())
+        return 0
+    try:
+        if args in (["write"], ["write", "--late"]):
+            write(len(args) == 2)
+        elif len(args) > 2 and args[0] == "note" and args[1] in KINDS and args[-1] not in ("-h", "--help"):
+            note(args[1], args[2:])
+        else:  # what was typed is not shown: it was not scanned
+            raise No("this is no call of handover.py; --help lists them.")
+        return 0
     except (No, OSError, ValueError) as e:
         print("Stopped: %s" % e, file=sys.stderr)
         return 2
