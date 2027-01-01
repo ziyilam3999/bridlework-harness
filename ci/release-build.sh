@@ -5,6 +5,14 @@
 # reproducible tarball named from the engine's own header (ELF or Mach-O), not from the host; each extra engine path given after
 # the dist folder is packed the same way.
 # Exit 0 clean, 1 on any refusal (fail closed). Prints dist_files=<count> and the file names.
+# It refuses when SECURITY.md is missing or does not name, in backticks, each guard that a .json file of the bundle switches
+# on (a hook's script name, a permissions.deny entry; no other setting is looked at). It looks only that the name stands in the
+# page, not that the sentence about it is true. It also refuses when hooks/hooks.json or managed-settings.template.json switches
+# on no guard (paths in plugins/claude), if a hook command is not one script of the bundle or such a .json file cannot be read.
+# It reads a page of these lines and refuses one with any other line: an empty line; a text line after "# ", "## ", "- " or at
+# most two blanks. A text line starts with a letter, a ", a (, a code word or a link. It holds ASCII letters, digits, blanks,
+# signs . , ; : ' " ( ) / ? - and code words (printable ASCII between single backticks) and links [text](path), where text and
+# path are letters, digits and . / - (in the text blanks too). No line holds // or www. (a web address).
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 root="$here/.."
 eng="$root/core/rust/target/release/harness"
@@ -133,6 +141,54 @@ def glibc_need(data):
     return max(found)
 
 
+PAGE_LINE = re.compile(
+    r"(?!.*(?://|www\.))(?:##? |- | {0,2})(?=[A-Za-z\"(`\[])"  # no web address; how a line may start
+    r"(?:[A-Za-z0-9 .,;:'\"()/?-]|`[ -_a-~]+`(?!`)|\[[A-Za-z0-9 ./-]+\]\([A-Za-z0-9./-]+\))+")
+
+
+def guards_of(path, paths):
+    """The guards one committed .json file of the bundle switches on: hook script names and permissions.deny entries."""
+    try:
+        doc = json.loads(git("cat-file", "blob", "HEAD:" + path, raw=True).decode("utf-8-sig"))
+        if not isinstance(doc, dict):
+            return []
+        found = doc.get("permissions", {}).get("deny", [])
+        if not isinstance(found, list) or not all(isinstance(n, str) for n in found):
+            raise TypeError
+        for groups in doc.get("hooks", {}).values():
+            if not isinstance(groups, list) or not all(isinstance(g["hooks"], list) for g in groups):
+                raise TypeError
+            for hook in [h for g in groups for h in g["hooks"]]:
+                script = re.fullmatch(r'bash "\$\{CLAUDE_PLUGIN_ROOT\}/([A-Za-z0-9_-]+)\.sh"', hook["command"])
+                if not script or "%s/%s.sh" % (os.path.dirname(os.path.dirname(path)), script.group(1)) not in paths:
+                    die("%s has a hook command that is not one script of the bundle" % path)
+                found.append(script.group(1))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        die("%s cannot be read for its guards" % path)
+    return found
+
+
+def check_security_page():
+    """Each guard is a code word of a page that holds only lines this check can read."""
+    if not git("ls-tree", "HEAD", "SECURITY.md"):
+        die("SECURITY.md is missing")
+    text = re.sub(r"\r\n?", "\n", git("cat-file", "blob", "HEAD:SECURITY.md"))
+    for number, line in enumerate(text.split("\n"), 1):
+        if line and not PAGE_LINE.fullmatch(line):
+            die("SECURITY.md has on line %d a form which this check cannot read" % number)
+    named = re.findall(r"`([^`]+)`", text)
+    paths = git("ls-tree", "-r", "-z", "--name-only", "HEAD", "plugins/claude").split("\0")
+    found = {p: guards_of(p, paths) for p in paths if p.endswith(".json")}
+    for path in ("plugins/claude/hooks/hooks.json", "plugins/claude/managed-settings.template.json"):
+        if not found.get(path):
+            die("%s switches on no guard" % path)
+    for path in sorted(found):
+        for name in found[path]:
+            if name not in named:
+                die("SECURITY.md does not name the guard `%s` of %s" % (name, path))
+
+
+check_security_page()
 try:
     edata = open(eng, "rb").read(MAX_ENGINE + 1)
 except OSError:

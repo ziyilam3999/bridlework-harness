@@ -1,13 +1,13 @@
 #!/bin/sh
 # Smoke for the release job (tickets 3676, 3695). Usage: ci/release-smoke.sh <arm>
-# Arms: static lint planted clean failclosed realbundle glibc all
+# Arms: static lint planted clean failclosed realbundle glibc page all
 # The driver builds scratch git repos in a temp folder and RUNS THE WORKFLOW FILE'S OWN `run:` TEXT, extracted by step name with
 # the step's own `env:` values. The job graph (which job waits for which) is READ FROM .github/workflows/release.yml; the driver
 # never hard-codes "publish after scan". Checkout, Build engine, Upload and Download are stood in for (scratch repo, a copy of the
 # built engine, the artifacts copied across). `gh` is a stub on PATH that records its argv to a marker file.
 # Job `mac` is stood in for too: its check runs on a script engine under a `codesign` stub, and it hands on a stand-in for the
 # engine the host does not build. The smoke therefore runs on Linux x86_64 or an Apple chip Mac.
-# The extra-engine checks call ci/release-build.sh directly, with stand-in engines.
+# The extra-engine, glibc and page checks call ci/release-build.sh directly, the first two with stand-in engines.
 # The deny list is the dummy sentinel list, never the real secret; a home path is assembled at run time from pieces.
 # Prints "ok <id>" / "FAIL <id>" per check, then "N ok, M failed". Exit 0 only if every check of the arm holds, 1 otherwise,
 # 2 on a setup error.
@@ -570,6 +570,61 @@ def engine_tar(path, t):
 
 
 # ------------------------------------------------------------------ arms
+def page_cases():
+    """The security page check of ci/release-build.sh: pages and .json files it refuses or takes; one commit per case."""
+    page = open(os.path.join(ROOT, "SECURITY.md"), encoding="utf-8").read()
+    hooks, deny = "plugins/claude/hooks/hooks.json", "plugins/claude/managed-settings.template.json"
+    gone = lambda n: "SECURITY.md does not name the guard `%s` of " % n
+    form = "SECURITY.md has on line %d a form which this check cannot read"
+    odd = hooks + " has a hook command that is not one script of the bundle"
+    command = lambda text: {hooks: json.dumps({"hooks": {"Stop": [{"hooks": [{"command": 'bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh"'}, {"command": text}]}]}})}
+    name, unread = "`path-restriction-hook`", deny + " cannot be read for its guards"
+    without = page.replace(name, "one hook")
+    cases = [("word", page.replace(name, "`my-path-restriction-hook`"), {}, gone(name[1:-1]) + hooks),
+             ("deny", page.replace("`mcp__computer`", "a computer"), {}, gone("mcp__computer") + deny),
+             ("second-file", page, {"plugins/claude/more.json": '{"permissions": {"deny": ["WebFetch"]}}'}, gone("WebFetch") + "plugins/claude/more.json"),
+             ("no-guard", page, {hooks: '{"hooks": {}}'}, hooks + " switches on no guard"),
+             ("no-deny", page, {deny: '{"permissions": {"deny": []}}'}, deny + " switches on no guard"),
+             ("no-script", page, command("true"), odd),
+             ("second-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh" && node more.js'), odd),
+             ("other-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/no-hook.sh"'), odd), ("other-plugin", page, {hooks.replace("claude/", "claude/orchestrator/"): command('bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh"')[hooks]}, odd.replace("claude/", "claude/orchestrator/")),
+             ("second-hook", page.replace("`gh-text-hook`", "one"), {}, gone("gh-text-hook") + hooks), ("second-event", page.replace("`session-start-hook`", "one"), {}, gone("session-start-hook") + hooks),
+             ("first-line", "    %s\n" % name + without, {}, form % 1), ("byte-order-mark", "\ufeff" + page, {}, form % 1),
+             ("glued", without + "`a`%s`b`\n" % name[1:-1], {}, gone(name[1:-1]) + hooks),
+             ("code-signs", page + "`%s`\n" % "".join(chr(n) for n in range(32, 127) if n != 96).replace("//", "/"), {}, ""),
+             ("no-page", None, {}, "SECURITY.md is missing"), ("list-json", page, {"plugins/claude/more.json": "\ufeff[]"}, ""),
+             ("crlf", page.replace("\n", "\r\n"), {}, ""),
+             ("crlf-line", (page + "\t").replace("\n", "\r\n"), {}, form % (page.count("\n") + 1)), ("old-mac", page.replace("\n", "\r"), {}, "")]
+    for n, start in enumerate(["# ", "## ", "- ", "", " ", "  ", "(", '"', "[a-b/c.d 1](a-b/c.d1)"]):
+        cases.append(("taken-%d" % n, without + start + "%s Az.,;:'\"()/?-09 [a](b)" % name, {}, ""))
+    bodies = {"bad-json": "{", "deny-text": '{"permissions": {"deny": "mcp__github"}}', "deny-number": '{"permissions": {"deny": [1]}}',
+              "list-permissions": '{"permissions": []}', "no-hooks": '{"hooks": {"Stop": [{}]}}',
+              "event-object": '{"hooks": {"Stop": {}}}', "hooks-text": '{"hooks": {"Stop": [{"hooks": ""}]}}'}
+    cases += [(label, page, {deny: body}, unread) for label, body in bodies.items()]
+    forms = {"fence": "```\n%s\n```", "indent": "    %s", "three-blanks": "   a %s", "tab": "\t%s", "blanks": " \n%s", "list-indent": "-     %s",
+             "nested-list": "- - %s", "deep-heading": "### %s", "sign-start": "#%s", "item-start": "-%s", "item-mark": "+ %s", "table": "| a |\n|---|\n| b | %s |",
+             "underline": "---\n%s", "columns": ":-\n%s", "footnote": "x[^%s] y", "formula": "$%s$", "html": "<b title='%s'>", "comment": "<!-- %s -->",
+             "web": "https://a.b/%s", "web-www": "www.a.b/%s", "split": "`a\nb` %s", "double": "`%s`", "pair": "`a`%s", "empty-code": "`` %s",
+             "code-tab": "`\t` %s", "code-delete": "`\x7f` %s", "code-letter": "`\u00e9` %s", "link-name": "[%s](a)", "link-empty": "[](a) %s",
+             "link-no-path": "[a]() %s", "link-title": "[a](b 'c') %s", "link-colon": "[a](b:c) %s", "link-sign": "[a:b](c) %s", "definition": "[a]: %s"}
+    forms.update({"start-%d" % ord(c): c + "a %s" for c in "0.,;:')/?-"})
+    forms.update({"sign-%d" % ord(c): "a" + c + "b %s" for c in "!#$%&*+<=>@[\\]^_`{|}~\t\x0c\u00a0\u00e9\ufeff"})
+    cases += [(label, without + "\n" + text.replace("%s", name) + "\n", {}, form % (without.count("\n") + 2)) for label, text in forms.items()]
+    for label, text, files, want in cases:
+        repo = scratch()
+        if text is None:
+            os.remove(os.path.join(repo, "SECURITY.md"))
+        else:
+            files = dict(files, **{"SECURITY.md": text})
+        for path, body in files.items():
+            open(os.path.join(repo, path), "w", encoding="utf-8", newline="").write(body)
+        commit(repo)
+        git(repo, "tag", "-f", TAG)
+        rc, o, e, d = build_with(repo, [])
+        good = (rc == 1 and e == "release-build: %s\n" % want and not os.path.exists(d)) if want else rc == 0
+        check("failclosed-page-%s" % label, good)
+
+
 def arm_static():
     try:
         wf = read_wf(WF)
@@ -1361,10 +1416,10 @@ def arm_glibc():
 
 
 ARMS = {"static": [arm_static], "lint": [arm_lint], "planted": [arm_planted], "clean": [arm_clean],
-        "failclosed": [arm_failclosed], "realbundle": [arm_realbundle], "glibc": [arm_glibc]}
-ARMS["all"] = [f for k in ["static", "lint", "planted", "clean", "failclosed", "realbundle", "glibc"] for f in ARMS[k]]
+        "failclosed": [arm_failclosed], "page": [page_cases], "realbundle": [arm_realbundle], "glibc": [arm_glibc]}
+ARMS["all"] = [f for k in ["static", "lint", "planted", "clean", "failclosed", "realbundle", "glibc", "page"] for f in ARMS[k]]
 if ARM not in ARMS:
-    sys.stderr.write("usage: release-smoke.sh static|lint|planted|clean|failclosed|realbundle|glibc|all\n")
+    sys.stderr.write("usage: release-smoke.sh static|lint|planted|clean|failclosed|realbundle|glibc|page|all\n")
     sys.exit(2)
 try:
     for fn in ARMS[ARM]:
