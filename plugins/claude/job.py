@@ -45,11 +45,11 @@ def stop(*_):
 def run(args, **kw):
     if "input" not in kw:
         kw["stdin"] = subprocess.DEVNULL
-    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=kw.pop("env", ENV), **kw)
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=kw.pop("stderr", subprocess.STDOUT), env=kw.pop("env", ENV), **kw)
 
 
-def git(where, *args, ok=True, **kw):
-    r = run(["git", "-C", where, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"] + list(args), **kw)
+def git(where, *args, ok=True, conf=(), **kw):
+    r = run(["git", "-C", where, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *conf, *args], **kw)
     text = r.stdout.decode("utf-8", "surrogateescape")
     if r.returncode != 0 and ok:
         raise No("git %s did not work in %s: %s" % (args[0], where, text.strip()[-300:]))
@@ -350,19 +350,23 @@ def remove(args):
     shut = [p for top, names, _ in os.walk(d) for p in (os.path.join(top, n) for n in names) if not os.path.islink(p) and not os.access(p, os.R_OK | os.W_OK | os.X_OK)]
     if shut:
         raise No(kept + "a folder in it cannot be read or changed: %s" % ", ".join(shut[:5]))
-    ignored = [n for n in git(work, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0") if n and in_scope(n, j["files"])]
-    if ignored:
-        raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
     tags = ["for-each-ref", "--format=%(objectname)", "refs/tags"]
     tags = set(git(work, *tags).split()) - set((git(j["repo"], *tags, ok=False) or "").split())
     if git(work, "rev-list", "-n", "1", "--ignore-missing", "--exclude=refs/tags/*", "--all", *tags, "--not", "HEAD", "refs/heads/bridlework-result"):
         raise No(kept + "a stash or another branch, tag or work tree of the work copy %s holds commits." % work)
+    if os.path.isdir(work + "/.git/worktrees"):
+        raise No(kept + "the work copy %s has a linked work tree; see git worktree list and git worktree remove." % work)
     # An index of its own: the work copy's stays as it is.
-    env = dict(ENV, GIT_INDEX_FILE=d + "/look-index")
+    env = dict(ENV, GIT_INDEX_FILE=d + "/look-index", GIT_WORK_TREE=work)
     shutil.copyfile(work + "/.git/index", d + "/look-index")
     staged = git(work, "write-tree", env=env).strip()
-    git(work, "read-tree", "HEAD", env=env)
-    git(work, "add", "-A", env=env)
+    # Filled anew: a flag in the index, a sparse checkout, core.fileMode or core.worktree can hide an edit from git.
+    conf = ("-c", "core.sparseCheckout=false", "-c", "core.fileMode=true")
+    git(work, "read-tree", staged, env=env, conf=conf)
+    ignored = [n for n in git(work, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env, stderr=subprocess.DEVNULL).split("\0") if n and in_scope(n, j["files"])]
+    if ignored:
+        raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
+    git(work, "add", "-A", env=env, conf=conf)
     result = (git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) or "").strip()
     held = ["HEAD"]  # the commits of the repo that may hold the work: also the result, once it is merged
     if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
@@ -373,6 +377,9 @@ def remove(args):
         names = sorted(n for n in set(base) | set(mine) if base.get(n) != mine.get(n))
         if names and not any(all(mine.get(n) == h.get(n) for n in names) for h in (files_in(j["repo"], c) for c in held)):
             raise No(kept + "taken together, %s is not as in the commit checked out in %s, nor as in a merged result. Take the work over, or, if the job has not passed, undo it in the files, the index and the commits of %s." % (", ".join(names[:5]), j["repo"], work))
+        subs = [n for n in names if (mine.get(n) or "").startswith("160000")]
+        if subs:  # a commit of the work copy holds only the pointer of a submodule
+            raise No(kept + "%s is a git submodule: edits in it do not show in the commits of the work copy, so they are not looked at from here. Look in it for work to take over, then remove %s by hand." % (", ".join(subs[:5]), d))
     wipe(d)
     print("Removed job %s. Nothing was changed in its repo %s; a branch bridlework-%s there, if any, stays." % (args.name, j["repo"], args.name))
     return 0
