@@ -354,8 +354,8 @@ def remove(args):
     tags = set(git(work, *tags).split()) - set((git(j["repo"], *tags, ok=False) or "").split())
     if git(work, "rev-list", "-n", "1", "--ignore-missing", "--exclude=refs/tags/*", "--all", *tags, "--not", "HEAD", "refs/heads/bridlework-result"):
         raise No(kept + "a stash or another branch, tag or work tree of the work copy %s holds commits." % work)
-    busy = [n for n in ("worktrees", "rebase-merge", "rebase-apply", "MERGE_AUTOSTASH") if os.path.lexists(work + "/.git/" + n)]
-    if busy:  # edits in a linked work tree, or put away by git for a rebase, am or merge
+    busy = [n for n in ("worktrees", "rebase-merge", "rebase-apply", "MERGE_AUTOSTASH", "MERGE_HEAD") if os.path.lexists(work + "/.git/" + n)]
+    if busy:  # there may be edits in a linked work tree, or put away by git for a rebase, am or merge
         raise No(kept + "the work copy %s has a linked work tree, or a rebase, am or merge under way: .git/%s is there. See git worktree list and git status." % (work, busy[0]))
     # An index of its own: the work copy's stays as it is.
     env = dict(ENV, GIT_INDEX_FILE=d + "/look-index", GIT_WORK_TREE=work)
