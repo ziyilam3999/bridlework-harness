@@ -4,15 +4,16 @@
   python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>" [--stays-green]
   python3 job.py open <name> [options]          open Claude Code on the job, with the guard on
   python3 job.py check <name>                   run the check; say passed or not
-  python3 job.py remove <name>                  remove a job; refused while it holds work that is not merged
-  python3 job.py remove-old                     list the old bridlework folders in your home folder
+  python3 job.py remove <name>                  remove a job; refused while its repo does not hold its work
+  python3 job.py remove-old                     list what is named bridlework.old... in your home folder
   python3 job.py remove-old <folder>            remove that one
 
 A path in --files counts from the top of the repo; a folder covers what is in it. new tries the check in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
+remove wants the work in the commit checked out in the repo, or the passed result merged there. Files that git ignores and --files does not list go with the job.
 A folder .new-... beside the jobs is of a call that still runs or could not clean up; with no call running, it can be removed.
 When the check has passed, your repo gets one new branch, bridlework-<name>. job.py itself changes no Claude settings.
-Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run. After open has started claude, the exit code is claude's.
+Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run or not finish. After open has started claude, the exit code is claude's.
 Options of open, handed on to claude: --model, --permission-mode, --output-format (each with a value), -p, --print, --verbose, -c, --continue.
 """
 import argparse, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile
@@ -371,14 +372,14 @@ def remove(args):
         mine = files_in(work, tree)
         names = sorted(n for n in set(base) | set(mine) if base.get(n) != mine.get(n))
         if names and not any(all(mine.get(n) == h.get(n) for n in names) for h in (files_in(j["repo"], c) for c in held)):
-            raise No(kept + "%s is not as in the commit checked out in %s. Take the work over, or put it back in %s." % (", ".join(names[:5]), j["repo"], work))
+            raise No(kept + "taken together, %s is not as in the commit checked out in %s, nor as in a merged result. Take the work over, or, if the job has not passed, undo it in the files, the index and the commits of %s." % (", ".join(names[:5]), j["repo"], work))
     wipe(d)
-    print("Removed job %s. Its repo %s is not changed; a branch bridlework-%s there stays." % (args.name, j["repo"], args.name))
+    print("Removed job %s. Nothing was changed in its repo %s; a branch bridlework-%s there, if any, stays." % (args.name, j["repo"], args.name))
     return 0
 
 
 def version(top):
-    """The exit code and first line of the --version of the engine in an install folder."""
+    """The exit code and first line of --version of the engine in an install folder; 1 and the error when it cannot be started."""
     try:
         r = run([os.path.join(top, "bin", "harness"), "--version"])
     except OSError as e:
@@ -403,17 +404,8 @@ def git_inside(top):
         return True
 
 
-def remove_old(args):
-    home = os.path.expanduser("~")
-    keep, path = os.path.join(home, "bridlework"), args.path
-
-    def no(why):
-        raise No(why + " Nothing was removed.")
-
-    if not home.startswith("/") or home == "/":
-        no("HOME names no home folder.")
-    if path is None:
-        for n in sorted(os.listdir(home)):
+def list_old(home, keep):
+    for n in sorted(os.listdir(home)):
             old = os.path.join(home, n)
             if not n.startswith("bridlework.old"):
                 continue
@@ -422,26 +414,43 @@ def remove_old(args):
             else:
                 size = run(["du", "-sh", old]).stdout.decode("utf-8", "replace").strip().split("\n")[-1].split("\t")[0]
                 print("%s: %s, %s" % (old, version(old)[1], size))
-        print(version(keep)[1])
-        return 0
+    print(version(keep)[1])
+    return 0
+
+
+def look_at_old(home, keep, path):
+    """Refuses a path that is not an old folder of this home, or one that may still be needed."""
     # The words as typed: a slash at the end, /../ or another folder does not match.
     if path not in [home + "/" + n for n in os.listdir(home) if re.fullmatch(r"bridlework\.old(-[0-9]{14})?", n)]:
-        no("%s is not an old bridlework folder in your home folder." % path)
+        raise No("%s is not the path of an old bridlework folder: ~/bridlework.old or ~/bridlework.old-<14 digits>, written out in full, with no slash at its end." % path)
     if os.path.islink(path) or not os.path.isfile(path + "/bin/harness"):
-        no("%s is a link or holds no engine." % path)
+        raise No("%s is a link or holds no engine." % path)
     if os.lstat(path).st_uid != os.geteuid():
-        no("%s belongs to another user." % path)
+        raise No("%s belongs to another user." % path)
     if link_near(keep):
-        no("%s is a link or holds one, so it may need %s." % (keep, path))
+        raise No("%s is a link or holds one, so it may need %s." % (keep, path))
     for n in os.listdir(home):
         if home + "/" + n != path and (os.path.realpath(home + "/" + n) + "/").startswith(os.path.realpath(path) + "/"):
-            no("%s/%s leads into %s." % (home, n, path))
+            raise No("%s/%s leads into %s." % (home, n, path))
     if version(keep)[0] != 0:
-        no("There is no working %s to keep." % keep)
+        raise No("There is no working %s to keep." % keep)
     if git_inside(path):
-        no("%s holds a git repo or cannot be read whole." % path)
-    wipe(path)
-    print("Removed %s\n%s" % (path, version(keep)[1]))
+        raise No("It may be that %s holds a git repo or cannot be read whole." % path)
+
+
+def remove_old(args):
+    home = os.path.expanduser("~")
+    keep = os.path.join(home, "bridlework")
+    try:
+        if not home.startswith("/") or home == "/":
+            raise No("HOME names no home folder.")
+        if args.path is None:
+            return list_old(home, keep)
+        look_at_old(home, keep, args.path)
+    except (No, OSError) as e:
+        raise No("%s. Nothing was removed." % str(e).rstrip("."))
+    wipe(args.path)
+    print("Removed %s\n%s" % (args.path, version(keep)[1]))
     return 0
 
 

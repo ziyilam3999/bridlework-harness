@@ -158,7 +158,7 @@ mkdir "$W/torn"; for s in x "{}" null; do echo "$s" >"$W/torn/job.json"; job che
 git config --global commit.cleanup strip; job new s1 --repo "$A" --job "#1 j" --files other.txt src/one.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
 grep -q '"both_ends": false' "$W/s1/work/gates/s1.json"; ok suite-runs-at-one-end $?
 for f in other.txt src/one.txt; do echo 2 >>"$W/s1/work/$f"; done; git -C "$W/s1/work" commit -q -a -m x; git -C "$W/s1/work" checkout -q HEAD~1 other.txt; job check s1; want suite-stays-green-and-a-file-put-back-is-not-named 0 "PASSED: job s1. Changed: src/one.txt"
-# remove: a job is kept while it holds work that is not merged
+# remove: a job is kept while neither the commit checked out in its repo nor a result merged there holds its work
 M="$T/m"; repo "$M"; echo '*.out' >"$M/.gitignore"; echo 1 >"$M/held.out"; git -C "$M" add -A; git -C "$M" add -f held.out; git -C "$M" commit -q -m more; git -C "$M" tag v "$(git -C "$M" commit-tree "HEAD^{tree}" -m v)"
 job new rm-1 --repo "$M" --job j --files src --check "$C"; want new-says-branch-and-commit 0 "It starts from branch main, commit $(git -C "$M" rev-parse HEAD | cut -c1-12)."
 K="$W/rm-1/work"
@@ -174,6 +174,7 @@ echo n >"$K/src/a.out"; kept remove-with-an-ignored-file "a listed file that git
 echo s >"$K/src/one.txt"; git -C "$K" stash -q; kept remove-with-a-stash "a stash or another branch"; git -C "$K" stash drop -q
 git -C "$K" checkout -q -b side; echo s >"$K/src/one.txt"; git -C "$K" commit -q -a -m s; git -C "$K" checkout -q main; kept remove-with-another-branch "a stash or another branch"; git -C "$K" branch -q -D side
 chmod +x "$K/src/one.txt"; kept remove-with-a-mode-change "src/one.txt is not as in"; mv "$K/src/one.txt" "$T/n5f"; kept remove-with-a-deleted-file "src/one.txt is not as in"; chmod -x "$T/n5f"; mv "$T/n5f" "$K/src/one.txt"
+git -C "$K" update-index --assume-unchanged src/one.txt; echo s >"$K/src/one.txt"; kept remove-with-an-edit-git-was-told-to-skip "src/one.txt is not as in"; git -C "$K" update-index --no-assume-unchanged src/one.txt
 echo s >"$K/src/one.txt"; git -C "$K" add -A; echo one >"$K/src/one.txt"; kept remove-with-a-staged-edit "src/one.txt is not as in"; git -C "$K" reset -q
 git -C "$K" checkout -q --detach; echo s >"$K/src/one.txt"; git -C "$K" commit -q -a -m s; git -C "$K" tag t1; git -C "$K" checkout -q main; kept remove-with-a-tag "a stash or another branch, tag or work tree"; git -C "$K" tag -d t1 >/dev/null
 git -C "$K" worktree add -q --detach "$T/wt"; git -C "$T/wt" commit -q --allow-empty -m s; kept remove-with-another-work-tree "a stash or another branch, tag or work tree"; git -C "$K" worktree remove "$T/wt"
@@ -193,7 +194,7 @@ git -C "$M" checkout -q main; mv "$W/rm-2" "$T/rm-2"; ln -s "$T/rm-2" "$W/rm-2";
 mv "$M" "$M.away"; job remove rm-2; want remove-an-unused-job-with-its-repo-gone 0 "Removed job rm-2."; [ ! -e "$W/rm-2" ]; ok the-unused-job-is-gone $?
 job remove rm-2; want remove-no-such-job 2 "there is no job named rm-2"
 job remove ../x; want remove-bad-name 2 "a job name is"
-# remove-old, each case in a made-up HOME with the new version, jobs, work of the user and one old folder
+# remove-old: old makes a home folder with the new version, jobs, work of the user and one old folder; some arms change it
 OLD=bridlework.old-20270101000000 TWO=bridlework.old-20280913145600
 # eng <folder> <version>: a stand-in engine
 eng() { mkdir -p "$1/bin" && printf '#!/bin/sh\necho harness %s\n' "$2" >"$1/bin/harness" && chmod 755 "$1/bin/harness"; }
@@ -214,7 +215,7 @@ old plain; gone plain "$OLD"
 old two; eng "$H/$TWO" 0.0.2; eng "$H/bridlework.old" 0.0.3; ln -s "$H/bridlework-mine" "$H/bridlework.old-3"; before=$(snap); remove_old
 [ "$rc" = 0 ] && [[ "$o" == "$H/bridlework.old: harness 0.0.3, "*$'\n'"$H/$OLD: harness 0.0.1, "*$'\n'"$H/$TWO: harness 0.0.2, "*$'\n'"$H/bridlework.old-3: a link or a file. Leave it."$'\n'"harness 9.9.9" ]] && [ "$(snap)" = "$before" ]; ok old-list $?
 gone one-of-three "$TWO"; gone by-hand bridlework.old
-N="is not an old bridlework folder in your home folder."
+N="is not the path of an old bridlework folder: ~/bridlework.old or ~/bridlework.old-<14 digits>, written out in full, with no slash at its end."
 for n in bridlework bridlework-jobs "$OLD/../bridlework-jobs" "$OLD/" "/$OLD" "${OLD%0}" "${OLD}0" "${OLD%0}x" bridlework-old bridlework.older "$OLD-mine" "$OLD mine" 'bridlework.old*' "bridlework-mine/$OLD"; do eng "$H/$n" 0.0.4; stays "[$n]" "$H/$n" "$N"; done
 stays empty-path "" "$N"; stays path-from-here "$OLD" "$N"
 before=$(snap); remove_old "$H/$OLD" "$H/$TWO"; [ "$rc" = 2 ] && [ "$(snap)" = "$before" ]; ok old-two-paths $?
@@ -241,6 +242,7 @@ old swap; printf 'mv "%s" "%s"; ln -s "%s" "%s"\n' "$H/$OLD" "$H/real" "$H/real"
 # root reads and removes all
 [ "$(id -u)" = 0 ] || {
   old closed; mkdir -m 0 "$H/$OLD/x"; stays closed-folder-inside "$H/$OLD" "holds a git repo or cannot be read whole."
+  old shut; mkdir -m 0 "$H/bridlework/x"; stays new-version-that-cannot-be-read "$H/$OLD" "Permission denied: '$H/bridlework/x'."
   old stuck; mkdir "$H/$OLD/x"; : >"$H/$OLD/x/f"; chmod 555 "$H/$OLD/x"; remove_old "$H/$OLD"; [ "$rc" = 2 ] && [[ "$o" == *"did not finish, part of it may still be there"* ]] && [ -e "$H/$OLD/x/f" ]; ok old-a-removal-that-fails-says-so $?
 }
 echo "job-test: PASS=$pass FAIL=$fail"
