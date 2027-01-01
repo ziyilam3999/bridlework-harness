@@ -22,6 +22,8 @@ With the plugin loaded, Claude Code's edit tools are refused outside the files y
 `TaskUpdate` tool before the check has passed. A shell command can still change other files; the limits are in
 [Security](../SECURITY.md).
 
+Some of the checks here grew from ideas in public posts.
+
 ## How to get it
 
 Copy the steps of the [install guide](install.md), up to its Upgrade part, into a terminal, the window where you type

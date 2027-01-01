@@ -5,6 +5,16 @@
 # reproducible tarball named from the engine's own header (ELF or Mach-O), not from the host; each extra engine path given after
 # the dist folder is packed the same way.
 # Exit 0 clean, 1 on any refusal (fail closed). Prints dist_files=<count> and the file names.
+# It refuses when SECURITY.md is missing or does not name, in backticks, each guard that a .json file of the bundle switches
+# on (a hook's script name, a permissions.deny entry; no other setting is looked at). It looks only that the name stands in the
+# page, not that the sentence about it is true. A name in a fenced code block, in a line indented by four blanks or in a comment
+# alone on its line does not count. It also refuses when hooks/hooks.json or managed-settings.template.json switches on no guard,
+# when a hook command is not one script of the bundle, and when such a .json file cannot be read.
+# It refuses a page with a form it cannot read: a code block that starts on the line of a quote or list sign, an indented fence,
+# a < right before a letter or one of / ? ! (HTML, a link in angle brackets; a comment alone on its line is left out), an image,
+# a link with a title or with a blank, a ( or a backtick in its target, the signs ]: (a link definition), a first line that
+# starts with ---, an indented line with a [ or a <, and a backtick with no partner before the next blank line, indented line
+# or line that starts with a digit or one of # > * + - <.
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 root="$here/.."
 eng="$root/core/rust/target/release/harness"
@@ -133,6 +143,59 @@ def glibc_need(data):
     return max(found)
 
 
+MARK = r"(?:[>*+-]|[0-9]+[.)])"  # of a quote or a list item
+PAGE_PARTS = re.compile(
+    r"^(([`~])\2{2,})(?:(?<=~)|(?![^\n]*`)).*?(?:^ {0,3}\1\2* *$|\Z)"  # a fenced code block
+    r"|^ {0,3}<!--[^\n]*--> *$"  # a comment alone on its line
+    r"|(?P<tick>`+)(?!`)(?P<code>(?:[^\n]|\n(?! {4}| *(?:[#>*+<\n-]|[0-9]|```|~~~)))+?)(?<!`)(?P=tick)(?!`)"
+    r"|(?P<odd>\A---|^(?:" + MARK + r"| )+(?:```|~~~)|^ *" + MARK + r"(?:" + MARK + r"| )* {5}"
+    r"|^ {4}[^\n]*[\[<]|(?:^[^\n]*)?\]:|\]\((?![^\s()`]*\))|!\[|<[A-Za-z/?!]|`)"
+    r"|^ {4}[^\n]*|\\[^\n]", re.M | re.S)  # an indented line, an escaped sign
+
+
+def guards_of(path, paths):
+    """The guards one committed .json file of the bundle switches on: hook script names and permissions.deny entries."""
+    try:
+        doc = json.loads(git("cat-file", "blob", "HEAD:" + path, raw=True).decode("utf-8-sig"))
+        if not isinstance(doc, dict):
+            return []
+        found = doc.get("permissions", {}).get("deny", [])
+        if not isinstance(found, list) or not all(isinstance(n, str) for n in found):
+            raise TypeError
+        for groups in doc.get("hooks", {}).values():
+            for hook in [h for g in groups for h in g["hooks"]]:
+                script = re.fullmatch(r'bash "\$\{CLAUDE_PLUGIN_ROOT\}/([A-Za-z0-9_-]+)\.sh"', hook["command"])
+                if not script or "%s/%s.sh" % (os.path.dirname(os.path.dirname(path)), script.group(1)) not in paths:
+                    die("%s has a hook command that is not one script of the bundle" % path)
+                found.append(script.group(1))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        die("%s cannot be read for its guards" % path)
+    return found
+
+
+def check_security_page():
+    """Each guard is a code word of the page's own text: a comment, a code block or an indented line does not count."""
+    if not git("ls-tree", "HEAD", "SECURITY.md"):
+        die("SECURITY.md is missing")
+    text = re.sub(r"\r\n?", "\n", git("cat-file", "blob", "HEAD:SECURITY.md")).expandtabs(4)
+    parts = list(PAGE_PARTS.finditer(text))
+    for part in parts:
+        if part.group("odd"):
+            die("SECURITY.md has on line %d a code block in a quote or a list, or another form which this check cannot read"
+                % (text.count("\n", 0, part.start()) + 1))
+    named = {part.group("code") for part in parts}
+    paths = git("ls-tree", "-r", "-z", "--name-only", "HEAD", "plugins/claude").split("\0")
+    found = {p: guards_of(p, paths) for p in paths if p.endswith(".json")}
+    for path in ("plugins/claude/hooks/hooks.json", "plugins/claude/managed-settings.template.json"):
+        if not found.get(path):
+            die("%s switches on no guard" % path)
+    for path in sorted(found):
+        for name in found[path]:
+            if name not in named:
+                die("SECURITY.md does not name the guard `%s` of %s" % (name, path))
+
+
+check_security_page()
 try:
     edata = open(eng, "rb").read(MAX_ENGINE + 1)
 except OSError:

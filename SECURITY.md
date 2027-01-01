@@ -7,15 +7,21 @@ check a "gate".
 
 With the plugin loaded in Claude Code and the settings of [docs/install.md](docs/install.md) made:
 
-- The edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) are refused outside the files listed for the job. They
-  are refused in the repository's `.git` and `.claude` folders too. A symbolic link is followed first, so an edit through
-  a link that leads out of the repository is refused.
+- The edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) are refused outside the files listed for the job, by
+  the hook `path-restriction-hook`. They are refused in the repository's `.git` and `.claude` folders too. A symbolic link
+  is followed first, so an edit through a link that leads out of the repository is refused.
 - The `TaskUpdate` tool cannot mark a task completed until the job's last check result is a pass for the current commit
-  and `git status` is clean.
+  and `git status` is clean. This is the hook `pre-completion-hook`.
 - Text typed into a `gh` command of the `Bash` tool, to publish a title, a body, a comment or release notes to the public
   repository you name, is scanned first, against your list of private words and some known shapes of private values. A hit
-  is refused.
+  is refused. This is the hook `gh-text-hook`.
 - When one of these three hooks runs and cannot decide, it refuses.
+
+A fourth hook, `session-start-hook`, records the session's id in the event log you name and guards nothing.
+
+The plugin folder also holds `managed-settings.template.json`, which you may install yourself as Claude Code's managed
+settings. Once installed, it denies the tools of four MCP servers, by name: `mcp__github`, `mcp__playwright`,
+`mcp__puppeteer` and `mcp__computer`.
 
 The engine's `ticket gate` command runs the job's checks. It gives no pass when the repository has uncommitted or
 untracked files, when the commit is another one at the end of the run, or when a check runs out of time.
