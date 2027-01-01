@@ -28,7 +28,7 @@ Before you hand over, look back once from the start of your session for asks, qu
 them. Then write each fact on a page: `~/bridlework-notes/notes.md`, or another `.md` file in that folder, not `log.md`.
 Write the fact in plain words with its number in square brackets, such as `[f1]`. It counts only when that number stands on a
 page of the last commit. The program commits nothing: commit the pages and `log.md` yourself, not `handover.json`.
-No `~/bridlework-notes/.git`: nothing was noted yet, skip the next block.
+No `~/bridlework-notes/.git`, and `log.md` empty or not there: nothing was noted yet, skip the next block.
 
 ```sh
 printf '%s\n' '- The greeting is in src/greeting.txt [f1]' '- The user wants small commits [f2]' >> ~/bridlework-notes/notes.md
