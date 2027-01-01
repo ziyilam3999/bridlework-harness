@@ -406,14 +406,14 @@ def git_inside(top):
 
 def list_old(home, keep):
     for n in sorted(os.listdir(home)):
-            old = os.path.join(home, n)
-            if not n.startswith("bridlework.old"):
-                continue
-            if os.path.islink(old) or not os.path.isdir(old):
-                print("%s: a link or a file. Leave it." % old)
-            else:
-                size = run(["du", "-sh", old]).stdout.decode("utf-8", "replace").strip().split("\n")[-1].split("\t")[0]
-                print("%s: %s, %s" % (old, version(old)[1], size))
+        old = os.path.join(home, n)
+        if not n.startswith("bridlework.old"):
+            continue
+        if os.path.islink(old) or not os.path.isdir(old):
+            print("%s: a link or a file. Leave it." % old)
+        else:
+            size = run(["du", "-sh", old]).stdout.decode("utf-8", "replace").strip().split("\n")[-1].split("\t")[0]
+            print("%s: %s, %s" % (old, version(old)[1], size))
     print(version(keep)[1])
     return 0
 
