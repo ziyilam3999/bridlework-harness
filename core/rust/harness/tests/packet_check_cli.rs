@@ -196,9 +196,11 @@ fn a_closed_stdout_leaves_the_exit_code_and_stderr_as_they_are() {
     let s = S::new();
     for (body, code) in [(packet(&[], &[]), 0), (packet(&["blockers"], &[]), 10)] {
         let p = s.put("p.json", body.as_bytes());
-        let (r, w) = std::io::pipe().unwrap();
-        drop(r);
-        let o = Command::new(BIN).args(["session", "packet-check", "--packet", &p]).stdout(Stdio::from(w)).output().unwrap();
+        // Not a pipe: a process that another test is starting can hold a copy of its read end.
+        let (w, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        w.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(std::io::Write::write(&mut &w, b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let o = Command::new(BIN).args(["session", "packet-check", "--packet", &p]).stdout(Stdio::from(std::os::fd::OwnedFd::from(w))).output().unwrap();
         assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned()), (Some(code), String::new()));
     }
 }

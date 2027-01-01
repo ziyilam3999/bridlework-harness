@@ -143,7 +143,7 @@ refusal, a usage error, a setup error and a pass each keep their exit code.
   After exit 0 nothing tells unchanged from changed-approved. At `--write` the lock is made whole.
 - stderr closed: the refusal line, the usage line and an error line are lost, and each exit code stays.
 
-A stream that exists but cannot be written to (in the tests: a pipe whose read end is gone before the
+A stream that exists but cannot be written to (in the tests: a socket shut down for writing before the
 verb starts) is another matter.
 
 - The stdout line cannot be written or flushed: exit 2 with `harness: error: stdout cannot be written`.

@@ -14,6 +14,7 @@
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1246,17 +1247,19 @@ fn run_closed(args: &[&str], stdout_closed: bool, stderr_closed: bool) -> Out {
     finish(c.spawn().unwrap(), &format!("{args:?} with a closed standard stream"))
 }
 
-/// Runs `harness ticket ac-lock <args>` with the standard streams named in the two flags set to a pipe
-/// whose read end is gone before the verb starts, so a write to it fails. No clock and no race: the read
-/// end is dropped before the spawn. A broken stream is no pipe to the test, so its text is empty.
+/// Runs `harness ticket ac-lock <args>` with the standard streams named in the two flags set to a
+/// socket shut down for writing, so a write to it fails as on a pipe with no reader (EPIPE). Not a pipe: a
+/// process that another test is starting can hold a copy of the read end, and the write then succeeds. The
+/// shutdown counts for all copies. A broken stream is no pipe to the test, so its text is empty.
 fn run_broken(args: &[&str], stdout_broken: bool, stderr_broken: bool) -> Out {
     fn stream(broken: bool) -> Stdio {
         if !broken {
             return Stdio::piped();
         }
-        let (read_end, write_end) = std::io::pipe().unwrap();
-        drop(read_end);
-        Stdio::from(write_end)
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(std::io::Write::write(&mut &stream, b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        Stdio::from(std::os::fd::OwnedFd::from(stream))
     }
     let (out, err) = (stream(stdout_broken), stream(stderr_broken));
     let child = command(args).stdout(out).stderr(err).spawn().unwrap();
@@ -1447,8 +1450,8 @@ fn ac_lock_a_closed_stderr_keeps_the_exit_code() {
     assert_eq!((o.code, o.stdout.as_str(), o.stderr.as_str()), (0, "ac-lock: unchanged ticket=ac-t1\n", ""), "--check with stderr closed");
 }
 
-/// Round 5, B1: a standard stream that exists but cannot be written to, a pipe whose read end is gone
-/// before the verb starts. A stdout line that cannot be written is a setup error: exit 2, `harness:
+/// Round 5, B1: a standard stream that exists but cannot be written to, a socket shut down for
+/// writing before the verb starts. A stdout line that cannot be written is a setup error: exit 2, `harness:
 /// error: stdout cannot be written`; the verdict was made before its line, so at `--write` the lock is
 /// made and the part removed, and at `--check` nothing was written. A stderr line that cannot be written
 /// ends the process with the exit 101 of a Rust panic, for a refusal, a usage error and a setup error
