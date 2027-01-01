@@ -1,6 +1,6 @@
 #!/bin/bash
-# handover-page-test.sh <engine>: the command lines of plugins/claude/HANDOVER.md, as written, in a made-up HOME laid out as the download; `claude` is a stand-in.
-# The last line is handover-page-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
+# handover-page-test.sh <engine>: the command lines of plugins/claude/HANDOVER.md, as written (one with f3 for f2), in a made-up HOME laid out as the download; `claude` is a stand-in.
+# A run to the end closes with handover-page-test: PASS=<n> FAIL=<n>; exit 0 only with FAIL=0.
 set -u
 R=$(cd "$(dirname "$0")/../../../../../../" && pwd) || exit 2
 T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
@@ -24,7 +24,7 @@ H='python3 ~/bridlework/plugins/claude/handover.py' J='python3 ~/bridlework/plug
 inline=$(sed -n 's/^[^`]*`\(python3 [^`]*\)`$/\1/p' "$PAGE")
 
 [ "$(grep -c '^```sh$' "$PAGE")" = 5 ] && [ "$(wc -l <"$PAGE")" -lt 80 ]; ok five-blocks-and-under-80-lines $?
-run "$(block 1)"; has the-four-notes 0 $'Noted ask a1.\nNoted question q1.\nNoted fact f1.\nNoted fact f2.'
+git -C "$HOME" init -q; git -C "$HOME" add .gitconfig; mkdir "$HOME/bridlework-notes"; run "set +e; $(block 3)"; [ "$(git -C "$HOME" status --porcelain -uno)" = 'A  .gitconfig' ]; ok a-repo-around-the-notes-is-left-alone $?; run "$(block 1)"; has the-four-notes 0 $'Noted ask a1.\nNoted question q1.\nNoted fact f1.\nNoted fact f2.'
 run "$(block 3 | sed -n 1p)"; run "$H write"; has refused-while-the-page-is-not-committed 2 'Stopped: facts on no page of the last commit: f1, f2.'
 run "$H read"; has read-with-no-handover 0 'There is no handover.json'
 run "$(block 3 | sed 1d)"; has pages-and-log-are-committed 0 ''
@@ -49,7 +49,7 @@ run "$J new second --repo $T/repo --job 'Say it' --files src/a --check false; ec
 echo x >"$HOME/bridlework-jobs/fix-greeting/job.json"; run "$H write"; has no-write-when-a-part-cannot-be-read 2 'No handover was written'
 run "$(block 5)"; has could-not-be-read 2 'COULD NOT BE READ: '
 mv "$HOME/bridlework/bin/harness" "$T/away"; run "$H write --late"; has late-can-stop-too 2 'Stopped: '
-for w in 'Handover written' 'Stopped:' 'facts on no page' 'COULD NOT BE READ' 'DIFFERS' 'Facts not seen on a page' 'write --late' 'written late' 'There is no handover.json'; do
+for w in 'Handover written' 'Stopped:' 'facts on no page' 'COULD NOT BE READ' 'DIFFERS' 'Facts not seen on a page' '`write --late` writes' 'written late' 'There is no handover.json'; do
   grep -qF -- "$w" "$PAGE"; ok "page-says-$w" $?
 done
 grep -qF '`~/bridlework/plugins/claude/HANDOVER.md`' "$R/plugins/claude/AI-SETUP.md"; ok the-setup-page-leads-here $?

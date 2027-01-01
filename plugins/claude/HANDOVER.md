@@ -5,9 +5,9 @@ are in `~/bridlework-notes`. No `~/bridlework/plugins/claude/handover.py`: this 
 
 ## The old session
 Note each of these when it happens, in one line of your own words. The first `note` makes the folder and its git repo. Jobs of
-`job.py` are listed by themselves; note the ask behind a job all the same.
+`job.py` are listed until they pass. Note the ask, and a pass as a fact.
 - ask: a thing your user asked for. It stays listed; when it is done, note a fact that says so.
-- question: something you asked your user that has no answer yet. answer: the answer; it closes that question.
+- question: asked of your user, not answered yet. answer: what your user said, no guess; it closes the question.
 - fact: something you learned that the next session needs.
 
 ```sh
@@ -26,13 +26,13 @@ python3 ~/bridlework/plugins/claude/handover.py note answer q1 'No, only the gre
 
 Before you hand over, look back once from the start of your session for asks, questions and facts you did not note, and note
 them. Then write each fact on a page: `~/bridlework-notes/notes.md`, or another `.md` file in that folder, not `log.md`.
-Write the fact in plain words with its number in square brackets, such as `[f1]`. It counts only when that number stand on a
+Write the fact in plain words with its number in square brackets, such as `[f1]`. It counts only when that number stands on a
 page of the last commit. The program commits nothing: commit the pages and `log.md` yourself, not `handover.json`.
 
 ```sh
 printf '%s\n' '- The greeting is in src/greeting.txt [f1]' '- The user wants small commits [f2]' >> ~/bridlework-notes/notes.md
-git -C ~/bridlework-notes add -- '*.md'
-git -C ~/bridlework-notes commit -m 'notes for the handover'
+git -C ~/bridlework-notes --git-dir .git add -- '*.md'
+git -C ~/bridlework-notes --git-dir .git commit -m 'notes for the handover'
 ```
 
 If git does not know your name or email, ask your user; do not make them up. If your rules refuse a command, give it to your
@@ -60,15 +60,15 @@ The old session has to be finished: if in doubt, ask your user. Run `read`, then
 python3 ~/bridlework/plugins/claude/handover.py read
 ```
 
-- `COULD NOT BE READ`: a part is missing, so the lists may be wrong. Mend it or tell your user, then read again.
+- `COULD NOT BE READ`: lists may be wrong. Mend it, then read again. An empty `log.md` drops the notes: ask your user first.
 - `DIFFERS`: something changed after `write`; the line gives both sides. `objective` means the asks, `active_tickets` the jobs,
-  `blockers` the questions, `wiki_pages` the facts. In your first `read`, find out what: a late note, a job that passed, or
-  something lost. Later your own notes and commits show up so too: no fault, and the next `write` ends it.
+  `blockers` the questions, `wiki_pages` the facts. In your first `read`, find out what: a late note, a passed job, a part
+  not read, or something lost. Later your own notes and commits show up so too: no fault; the next `write` ends it.
 - `written late`: the handover was made with `write --late`, so facts may be on no page or a part unread.
-- `There is no handover.json`: none was written. The lists come from `log.md`, the pages and the jobs: go on with them.
+- `There is no handover.json`: none written, or it is gone. The lists come from `log.md`, the pages and the jobs: go on.
 
-Tell your user the open jobs, the open questions and the facts. Then, noting and committing from now on as the old session did:
-1. Facts not seen on a page: put each on a page with its number and commit, as above. Leave one off only for a reason.
+Tell your user the asks not done, the open jobs and questions, and the facts. Then, noting and committing as the old session did:
+1. Facts not seen on a page: one `left open` stays off. Put the others on a page with their number and commit, as above.
 2. Open questions: ask your user, and note the answer with `note answer`.
 3. Open jobs, made with `job.py` (one that passed is not listed): tell your user the line they type to go on, with its name:
    `python3 ~/bridlework/plugins/claude/job.py open fix-greeting`
