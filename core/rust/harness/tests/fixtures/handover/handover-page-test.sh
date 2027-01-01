@@ -32,17 +32,18 @@ run "$H read"; has read-with-no-handover 0 'There is no handover.json'
 run "$(block 3 | sed 1d)"; has pages-and-log-are-committed 0 ''
 [ "$(git -C "$HOME/bridlework-notes" ls-files | tr '\n' ' ')" = "log.md notes.md " ]; ok the-commit-holds-log-and-page $?
 run "$(block 4)"; has write 0 'Handover written: '
-run "$(block 5)"; has read 0 $'Facts not seen on a page: 0\nOpen jobs: 1\n  fix-greeting: Say hello\nOpen questions: 1'
+run "$(block 5)"; has read 0 $'Facts not seen on a page: 0\nOpen jobs: 1\n  fix-greeting: Say hello\nOpen questions: 1'; has read-tells-the-words-of-the-facts-on-the-page 0 $'Facts on a page: 2\n  f1: The greeting is in src/greeting.txt (on notes.md)\n  f2: The user wants small commits (on notes.md)'
 [[ "$o" != *DIFFERS* ]]; ok no-differs-right-after-write $?
 o=$("$HOME/bridlework/bin/harness" session packet-resume --packet "$HOME/bridlework-notes/handover.json" --repo "$T/repo" --gate x 2>&1); rc=$?; has packet-resume-does-not-take-it 3 'git_state'
 run "$(block 2)"; has the-answer 0 'Noted answer q1.'
-run "$(block 5)"; has the-answer-closes-it-and-differs-shows 0 $'Open questions: 0\nAsks: 1\n  a1: Make the greeting say hello\nDIFFERS blockers'
+run "$(block 5)"; has the-answer-closes-it-and-differs-shows 0 $'Open questions: 0\nAsks: 1\n  a1: Make the greeting say hello\nFacts on a page: 2\n  f1: The greeting is in src/greeting.txt (on notes.md)\n  f2: The user wants small commits (on notes.md)\nDIFFERS blockers'
 run "$H note fact 'third'; echo '- third [f3]' >>~/bridlework-notes/notes.md"; run "$H write --late"; has late-with-a-fact-on-no-page 0 'Handover written LATE'; [[ "$o" == *'nowhere=1'* ]]; ok a-page-not-committed-again-does-not-count $?
 run "$H read"; has read-says-late 0 'The handover was written late.'; [[ "$o" != *DIFFERS* ]]; ok the-next-write-ends-differs $?
 run "$(sed -n 1p <<<"$inline" | sed 's/f2/f3/')"; has the-open-line 0 'Noted open f3.'
 run "$H write"; has a-fact-left-open-is-no-stop 0 'Handover written: '
 run "$(sed -n 2p <<<"$inline")"; has the-job-open-line 0 "opened in $HOME/bridlework-jobs/fix-greeting/work"
 [ "$(grep -c . <<<"$inline")" = 2 ]; ok two-lines-outside-the-blocks $?
+grep -qF 'put your user'\''s own facts and' "$PAGE" && grep -qF 'those on a page last' "$PAGE" && grep -qF 'cuts no row' "$PAGE"; ok the-page-says-whose-facts-and-what-read-gives $?
 run "$H note fact 'see /ho""me/somebody/notes'"; has a-home-path-is-refused 2 'nothing was kept'
 echo hello >"$HOME/bridlework-jobs/fix-greeting/work/src/greeting.txt"; run "$J check fix-greeting; $H note ask more; $H note fact more; $H read"; has a-passed-job-is-not-listed 0 'Open jobs: 0'
 [[ "$o" == *'DIFFERS objective'*'DIFFERS active_tickets'*'DIFFERS wiki_pages'* ]]; ok differs-names-the-asks-the-jobs-and-the-facts $?

@@ -5,14 +5,15 @@
   python3 handover.py note answer <question> "<one line>"     answer an open question, such as q1, and close it
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
   python3 handover.py write [--late]                          write the handover, ~/bridlework-notes/handover.json
-  python3 handover.py read                                    print the asks and what is open now, with or without a handover
+  python3 handover.py read                                    print the asks, what is open now and the facts on a page, with or without a handover
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
 note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
-read changes no file. It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks, and the questions, jobs and facts as they are cut in the handover.
+read changes no file. It prints each fact with its words, the placed ones last and with their pages; it cuts no row.
+It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks and of facts, and the questions, jobs and facts on no page as they are cut in the handover.
 Exit 0: done. 2: refused, or it could not run, or read could not print or could not read a part; each such part is then named first.
 """
 import fcntl, json, os, re, subprocess, sys, time
@@ -168,21 +169,28 @@ def read_job(name):
 
 
 def placed(log):
-    """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
+    """The facts of the log whose [number] stands on a page of the last commit of the notes repo, each with the names of those pages."""
     if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet, or a folder that may not be looked at, which replay names
-        return []
+        return {}
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     # No commit yet: no ref, and git can name the branch. For a branch file that git cannot read show-ref prints a line; a branch that may not be looked at git does not name.
     if not run(git + ["show-ref", "--head"]).stdout and run(git + ["symbolic-ref", "-q", "HEAD"]).returncode == 0:
-        return []
-    r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
+        return {}
+    r = run(git + ["grep", "-a", "-z", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
     if r.returncode not in (0, 1) or r.stderr:
         raise No("git cannot read a last commit of %s." % NOTES)
-    return [f for f in log["fact"] if ("[%s]" % f).encode() in r.stdout]
+    pages, out = {}, r.stdout  # HEAD:<page>, a zero byte, <line>, a line end; the user's git settings can put numbers, each with a zero byte, before <line>; a page name may hold a line end, a line a zero byte
+    while out:
+        name, _, out = out.partition(b"\0")
+        line, _, out = out.partition(b"\n")
+        name = CONTROL.sub(" ", name.partition(b":")[2].decode("utf-8", "replace"))
+        pages[name] = pages.get(name, b"") + line + b"\n"
+    on = {f: [n for n, text in pages.items() if ("[%s]" % f).encode() in text] for f in log["fact"]}
+    return {f: names for f, names in on.items() if names}
 
 
 def state():
-    """What is open now, from the log, the last commit and the job folders; what could not be read is in "damaged"."""
+    """The asks, the facts on a page and what is open now, from the log, the last commit and the job folders; what could not be read is in "damaged"."""
     log, jobs, damaged = {k: {} for k in KINDS}, {}, []
 
     def part(do):
@@ -192,13 +200,14 @@ def state():
             damaged.append(str(e).replace(HOME, "~"))
 
     part(lambda: replay(log))
-    on = part(lambda: placed(log)) or []
+    on = part(lambda: placed(log)) or {}
     for name in part(lambda: sorted(os.listdir(JOBS)) if os.path.lexists(JOBS) else []) or []:
         line = None if name.startswith(".") else part(lambda: read_job(name))
         if line is not None:
             jobs[name] = line
     facts = {n: t for n, t in log["fact"].items() if n not in on}
     return {"asks": log["ask"], "questions": {n: t for n, t in log["question"].items() if n not in log["answer"]}, "jobs": jobs, "damaged": damaged,
+            "placed": {n: "%s (on %s)" % (t, ", ".join(on[n])) for n, t in log["fact"].items() if n in on},
             "nowhere": [n for n in facts if n not in log["open"]], "facts": len(log["fact"]),
             "open": {n: "%s (%s)" % (t, "left open: " + log["open"][n] if n in log["open"] else "not seen on a page of the last commit") for n, t in facts.items()}}
 
@@ -253,7 +262,7 @@ def write(late):
 
 
 def read():
-    """Prints the asks, what is open now, and where the handover says otherwise."""
+    """Prints the asks, what is open now, the facts on a page, and where the handover says otherwise."""
     if not sys.stdout:
         raise No("the output is closed, so nothing can be printed.")
     s, old, end = state(), None, []
@@ -268,7 +277,7 @@ def read():
     except (No, OSError) as e:
         s["damaged"].append(str(e).replace(HOME, "~"))
     out = ["COULD NOT BE READ: " + t for t in s["damaged"]] + ["Where a list rests on that, it can lack something, show as open what is not, or differ for that reason alone."] * bool(s["damaged"])
-    for title, rows in (("Facts not seen on a page", s["open"]), ("Open jobs", s["jobs"]), ("Open questions", s["questions"]), ("Asks", s["asks"])):
+    for title, rows in (("Facts not seen on a page", s["open"]), ("Open jobs", s["jobs"]), ("Open questions", s["questions"]), ("Asks", s["asks"]), ("Facts on a page", s["placed"])):  # that one last: it can be long
         out += ["%s: %d" % (title, len(rows))] + ["  %s: %s" % row for row in rows.items()]
     if old and old["review_status"].startswith("late:"):
         end.append("The handover was written late.")
