@@ -206,6 +206,7 @@ fn rule(r: &Repo, t: &Path, from: &str, to: &str) -> String {
 fn run_shut(args: &[String]) -> Out {
     let (write, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
     write.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(std::io::Write::write(&mut &write, b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     let mut c = Command::new(BIN);
     c.args(["plan", "size"]).args(args).stdin(Stdio::null()).stdout(Stdio::from(std::os::fd::OwnedFd::from(write)));
     let o = c.output().unwrap();
