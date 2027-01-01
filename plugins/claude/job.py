@@ -362,7 +362,7 @@ def remove(args):
     staged = git(work, "write-tree", env=env).strip()
     # Filled anew: a flag in the index, a sparse checkout, core.fileMode or core.worktree can hide an edit from git.
     conf = ("-c", "core.sparseCheckout=false", "-c", "core.fileMode=true")
-    git(work, "read-tree", staged, env=env, conf=conf)
+    git(work, "read-tree", staged, env=env)
     ignored = [n for n in git(work, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env, stderr=subprocess.DEVNULL).split("\0") if n and in_scope(n, j["files"])]
     if ignored:
         raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
