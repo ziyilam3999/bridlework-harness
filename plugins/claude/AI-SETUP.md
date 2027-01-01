@@ -3,6 +3,7 @@
 You are an AI and your user asked you to set up bridlework. Read this page whole, then do the steps in order. Each command
 works in a new shell: nothing is kept from one to the next. After the install a copy is also on the machine, at
 `~/bridlework/plugins/claude/AI-SETUP.md`; the copy of 0.1.1 has no section 7.
+To hand a running session over to a new one, read `~/bridlework/plugins/claude/HANDOVER.md` (not in the download of 0.1.1).
 
 What it does: a job is one change in one git repo, with a list of files that may be edited and a check, a command that says
 whether the job is done. Claude Code opened on a job cannot use its edit tools on another file.
