@@ -151,6 +151,7 @@ mv "$B" "$T/jobs"; ln -s "$T/nowhere" "$B"; bad a-job-folder-that-is-a-broken-li
 echo x >>"$N/log.md"; bad a-damaged-log "line 15 of"; [[ "$(field blockers)" == "q2: "* ]]; ok what-stands-before-the-bad-line-is-kept $?; cp "$T/log" "$N/log.md"
 mv "$N/.git" "$T/git"; mkdir "$N/.git"; git init -q "$HOME"; bad a-damaged-repo "git cannot read"; rm -r "$N/.git" "$HOME/.git"; bad a-repo-that-is-gone "git cannot read"; mv "$T/git" "$N/.git"
 b=$(git -C "$N" rev-parse "HEAD:more/[f3].md"); b="$N/.git/objects/${b:0:2}/${b:2}"; mv "$b" "$T/b"; bad a-page-git-has-lost "git cannot read"; mv "$T/b" "$b"
+printf '#!/bin/sh\necho no git\nexit 127\n' >"$T/bin/git"; PATH="$T/bin:$PATH" ho write; want a-write-with-a-failing-git 2 "git cannot read"
 b="$N/.git/$(git -C "$N" symbolic-ref HEAD)"; cp "$b" "$T/b"; : >"$b"; bad an-empty-branch-file "git cannot read"; cp "$T/b" "$b"
 sed "s/Do say-hello/Mail $M/" "$B/say-hello/job.json" >"$T/j"; cp "$B/say-hello/job.json" "$T/j0"; cp "$T/j" "$B/say-hello/job.json"; ho write; is a-job-line-with-a-mail-address active_tickets "say-hello: (its line did not pass the privacy scan)"; cp "$T/j0" "$B/say-hello/job.json"
 # A stand-in for a note holds the folder and adds q4 after two seconds; then eight writes at once.
