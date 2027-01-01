@@ -373,14 +373,15 @@ def remove(args):
     if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
         held.append(result)
     base = files_in(work, j["base"])
+    subs = set()  # a commit of the work copy holds only the pointer of a submodule
     for tree in ["HEAD", staged, git(work, "write-tree", env=env).strip()] + [result] * bool(result):
         mine = files_in(work, tree)
         names = sorted(n for n in set(base) | set(mine) if base.get(n) != mine.get(n))
         if names and not any(all(mine.get(n) == h.get(n) for n in names) for h in (files_in(j["repo"], c) for c in held)):
             raise No(kept + "taken together, %s is not as in the commit checked out in %s, nor as in a merged result. Take the work over, or, if the job has not passed, undo it in the files, the index and the commits of %s." % (", ".join(names[:5]), j["repo"], work))
-        subs = [n for n in names if (mine.get(n) or "").startswith("160000")]
-        if subs:  # a commit of the work copy holds only the pointer of a submodule
-            raise No(kept + "%s is a git submodule: edits in it do not show in the commits of the work copy, so they are not looked at from here. Look in it for work to take over, then remove %s by hand." % (", ".join(subs[:5]), d))
+        subs.update(n for n in names if (mine.get(n) or "").startswith("160000"))
+    if subs:
+        raise No(kept + "%s is a git submodule: edits in it do not show in the commits of the work copy, so they are not looked at from here. Look in it for work to take over, then remove %s by hand." % (", ".join(sorted(subs)[:5]), d))
     wipe(d)
     print("Removed job %s. Nothing was changed in its repo %s; a branch bridlework-%s there, if any, stays." % (args.name, j["repo"], args.name))
     return 0
