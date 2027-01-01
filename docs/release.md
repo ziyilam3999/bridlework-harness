@@ -41,11 +41,11 @@ The `scan` job refuses (and nothing is published) when any of these holds:
 
 - the tag is not strict semver, or differs from the Cargo package version or the `plugin.json` version;
 - `harness plugin check` fails;
-- `SECURITY.md` is missing, has a form that this check cannot read (the first lines of `ci/release-build.sh` name them) or does
-  not name a guard that the bundle switches on (a hook's script, a `permissions.deny` entry; no other setting is looked at);
-  the check looks only that the name stands there, not that the sentence about it is true. It also refuses when
-  `hooks/hooks.json` or `managed-settings.template.json` switches on no guard, a hook command is not one script of the
-  bundle, or such a `.json` file cannot be read;
+- `SECURITY.md` is missing, has a line in a form that this check cannot read (the first lines of `ci/release-build.sh` name the
+  forms it reads) or does not name a guard that the bundle switches on (a hook's script, a `permissions.deny` entry; no other
+  setting is looked at); the check looks only that the name stands there, not that the sentence about it is true. It also
+  refuses when `hooks/hooks.json` or `managed-settings.template.json` of `plugins/claude` switches on no guard, a hook command
+  is not one script of the bundle, or a `.json` file of the bundle cannot be read;
 - the Mac engine does not match its checksum, or its file header names the same target as the Linux engine or an unknown one;
 - a Linux engine needs a newer glibc than the one `docs/install.md` names (a weak version need is not counted), its needs are
   missing, unreadable or over 1000, or the guide does not name one such number;

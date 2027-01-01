@@ -7,15 +7,12 @@
 # Exit 0 clean, 1 on any refusal (fail closed). Prints dist_files=<count> and the file names.
 # It refuses when SECURITY.md is missing or does not name, in backticks, each guard that a .json file of the bundle switches
 # on (a hook's script name, a permissions.deny entry; no other setting is looked at). It looks only that the name stands in the
-# page, not that the sentence about it is true. A name in a fenced code block, in a line indented by four blanks or in a comment
-# alone on its line does not count. It also refuses when hooks/hooks.json or managed-settings.template.json switches on no guard,
-# when a hook command is not one script of the bundle, and when such a .json file cannot be read.
-# It refuses a page with a form it cannot read: a code block that starts on the line of a quote or list sign, an indented fence,
-# a < right before a letter or one of / ? ! (HTML, a link in angle brackets; a comment alone on its line is left out), an image,
-# a link with a title or with a blank, a ( or a backtick in its target, the signs ]: (a link definition), a first line that
-# starts with ---, an indented line with a [ or a <, and a backtick with no partner before the next blank line, indented line
-# or line that starts with a digit, a fence or one of # > * + - <. A fenced code block may hold these forms; so may a code word in
-# a line that is not indented (the signs ]: can be refused there too).
+# page, not that the sentence about it is true. It also refuses when hooks/hooks.json or managed-settings.template.json switches
+# on no guard (paths in plugins/claude), if a hook command is not one script of the bundle or such a .json file cannot be read.
+# It reads a page of these lines and refuses one with any other line: an empty line; a text line after "# ", "## ", "- " or at
+# most two blanks. A text line starts with a letter, a ", a (, a code word or a link. It holds ASCII letters, digits, blanks,
+# signs . , ; : ' " ( ) / ? - and code words (printable ASCII between single backticks) and links [text](path), where text and
+# path are letters, digits and . / - (in the text blanks too). No line holds // or www. (a web address).
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 root="$here/.."
 eng="$root/core/rust/target/release/harness"
@@ -144,14 +141,9 @@ def glibc_need(data):
     return max(found)
 
 
-MARK = r"(?:[>*+-]|[0-9]+[.)])"  # of a quote or a list item
-PAGE_PARTS = re.compile(
-    r"^(([`~])\2{2,})(?:(?<=~)|(?![^\n]*`)).*?(?:^ {0,3}\1\2* *$|\Z)"  # a fenced code block
-    r"|^ {0,3}<!--[^\n]*--> *$"  # a comment alone on its line
-    r"|(?P<tick>`+)(?!`)(?P<code>(?:[^\n]|\n(?! {4}| *(?:[#>*+<\n-]|[0-9]|```|~~~)))+?)(?<!`)(?P=tick)(?!`)"
-    r"|(?P<odd>\A---|^(?:" + MARK + r"| )+(?:```|~~~)|^ *" + MARK + r"(?:" + MARK + r"| )* {5}"
-    r"|^ {4}[^\n]*[\[<]|(?:^[^\n]*)?\]:|\]\((?![^\s()`]*\))|!\[|<[A-Za-z/?!]|`)"
-    r"|^ {4}[^\n]*|\\[^\n]", re.M | re.S)  # an indented line, an escaped sign
+PAGE_LINE = re.compile(
+    r"(?!.*(?://|www\.))(?:##? |- | {0,2})(?=[A-Za-z\"(`\[])"  # no web address; how a line may start
+    r"(?:[A-Za-z0-9 .,;:'\"()/?-]|`[ -_a-~]+`(?!`)|\[[A-Za-z0-9 ./-]+\]\([A-Za-z0-9./-]+\))+")
 
 
 def guards_of(path, paths):
@@ -164,6 +156,8 @@ def guards_of(path, paths):
         if not isinstance(found, list) or not all(isinstance(n, str) for n in found):
             raise TypeError
         for groups in doc.get("hooks", {}).values():
+            if not isinstance(groups, list) or not all(isinstance(g["hooks"], list) for g in groups):
+                raise TypeError
             for hook in [h for g in groups for h in g["hooks"]]:
                 script = re.fullmatch(r'bash "\$\{CLAUDE_PLUGIN_ROOT\}/([A-Za-z0-9_-]+)\.sh"', hook["command"])
                 if not script or "%s/%s.sh" % (os.path.dirname(os.path.dirname(path)), script.group(1)) not in paths:
@@ -175,16 +169,14 @@ def guards_of(path, paths):
 
 
 def check_security_page():
-    """Each guard is a code word of the page's own text: a comment, a code block or an indented line does not count."""
+    """Each guard is a code word of a page that holds only lines this check can read."""
     if not git("ls-tree", "HEAD", "SECURITY.md"):
         die("SECURITY.md is missing")
-    text = re.sub(r"\r\n?", "\n", git("cat-file", "blob", "HEAD:SECURITY.md")).expandtabs(4)
-    parts = list(PAGE_PARTS.finditer(text))
-    for part in parts:
-        if part.group("odd"):
-            die("SECURITY.md has on line %d a code block in a quote or a list, or another form which this check cannot read"
-                % (text.count("\n", 0, part.start()) + 1))
-    named = {part.group("code") for part in parts}
+    text = re.sub(r"\r\n?", "\n", git("cat-file", "blob", "HEAD:SECURITY.md"))
+    for number, line in enumerate(text.split("\n"), 1):
+        if line and not PAGE_LINE.fullmatch(line):
+            die("SECURITY.md has on line %d a form which this check cannot read" % number)
+    named = re.findall(r"`([^`]+)`", text)
     paths = git("ls-tree", "-r", "-z", "--name-only", "HEAD", "plugins/claude").split("\0")
     found = {p: guards_of(p, paths) for p in paths if p.endswith(".json")}
     for path in ("plugins/claude/hooks/hooks.json", "plugins/claude/managed-settings.template.json"):
