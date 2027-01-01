@@ -587,7 +587,7 @@ def page_cases():
              ("no-deny", page, {deny: '{"permissions": {"deny": []}}'}, deny + " switches on no guard"),
              ("no-script", page, command("true"), odd),
              ("second-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh" && node more.js'), odd),
-             ("other-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/no-hook.sh"'), odd),
+             ("other-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/no-hook.sh"'), odd), ("other-plugin", page, {hooks.replace("claude/", "claude/orchestrator/"): command('bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh"')[hooks]}, odd.replace("claude/", "claude/orchestrator/")),
              ("second-hook", page.replace("`gh-text-hook`", "one"), {}, gone("gh-text-hook") + hooks), ("second-event", page.replace("`session-start-hook`", "one"), {}, gone("session-start-hook") + hooks),
              ("first-line", "    %s\n" % name + without, {}, form % 1), ("byte-order-mark", "\ufeff" + page, {}, form % 1),
              ("glued", without + "`a`%s`b`\n" % name[1:-1], {}, gone(name[1:-1]) + hooks),
