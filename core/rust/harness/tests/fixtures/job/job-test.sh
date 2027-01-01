@@ -166,7 +166,7 @@ K="$W/rm-1/work"
 kept() { job remove rm-1; want "$1" 2 "$2"; [ -f "$W/rm-1/job.json" ] && [ -d "$K/src" ]; ok "$1-job-is-there" $?; }
 echo two >"$K/src/one.txt"; kept remove-with-an-edit "src/one.txt is not as in the commit checked out"; git -C "$K" diff --cached --quiet; ok remove-leaves-the-index $?
 git -C "$K" commit -q -a -m w; kept remove-with-a-commit "src/one.txt is not as in"
-echo one >"$K/src/one.txt"; kept remove-with-a-commit-undone-in-the-files "src/one.txt is not as in"
+git -C "$K" checkout -q HEAD~1 src/one.txt; kept remove-with-a-commit-undone-in-the-files "src/one.txt is not as in"
 git -C "$K" reset -q --mixed HEAD~1; echo n >"$K/src/new"; kept remove-with-a-new-file "src/new is not as in"; mv "$K/src/new" "$T/n1f"
 echo n >"$K/stray"; kept remove-with-a-file-outside-the-list "stray is not as in"; mv "$K/stray" "$T/n2f"
 mkdir "$K/:"; echo n >"$K/:/src"; kept remove-with-an-odd-name ":/src is not as in"; mv "$K/:" "$T/n4f"
