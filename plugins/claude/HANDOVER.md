@@ -53,7 +53,7 @@ Only in an emergency, such as a session about to end: `write --late` writes in s
 stops too, commit the pages and `log.md` and tell your user the same sentence: `read` also works with no handover.
 
 ## The new session
-The old session has to be finished: if in doubt, ask your user. Run `read`, then open the pages, which hold the facts: the
+The old session has to be finished: if in doubt, ask your user. Run `read`, then open the pages, which hold facts: the
 `.md` files in `~/bridlework-notes` but `log.md`.
 
 ```sh
@@ -63,7 +63,7 @@ python3 ~/bridlework/plugins/claude/handover.py read
 - `COULD NOT BE READ`: lists may be wrong. Mend it, then read again. An empty `log.md` drops the notes: ask your user first.
 - `DIFFERS`: something changed after `write`; the line gives both sides. `objective` means the asks, `active_tickets` the jobs,
   `blockers` the questions, `wiki_pages` the facts. In your first `read`, find out what: a late note, a passed job, a part
-  not read, or something lost. Later your own notes and commits show up so too: no fault; the next `write` ends it.
+  not read, a new job, a loss. Later your notes and commits can show so too: no fault; the next `write` ends it.
 - `written late`: the handover was made with `write --late`, so facts may be on no page or a part unread.
 - `There is no handover.json`: none written, or it is gone. The lists come from `log.md`, the pages and the jobs: go on.
 
