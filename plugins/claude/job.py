@@ -4,6 +4,9 @@
   python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>" [--stays-green]
   python3 job.py open <name> [options]          open Claude Code on the job, with the guard on
   python3 job.py check <name>                   run the check; say passed or not
+  python3 job.py remove <name>                  remove a job; refused while it holds work that is not merged
+  python3 job.py remove-old                     list the old bridlework folders in your home folder
+  python3 job.py remove-old <folder>            remove that one
 
 A path in --files counts from the top of the repo; a folder covers what is in it. new tries the check in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
@@ -213,6 +216,7 @@ def new(args):
     files = scope_of(repo, args.files)
     if os.path.lexists(d) or git(repo, "rev-parse", "-q", "--verify", "refs/heads/bridlework-" + args.name, ok=False):
         raise No(used)
+    branch = git(repo, "symbolic-ref", "-q", "--short", "HEAD", ok=False)  # a clone of a detached HEAD can stand on a branch
     os.makedirs(JOBS, exist_ok=True)
     for s in STOP:
         signal.signal(s, stop)
@@ -230,6 +234,7 @@ def new(args):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     shown = ", ".join(p + ("" if os.path.exists(os.path.join(repo, p)) else " (new)") for p in files)
+    print("It starts from %s, commit %s." % ("branch " + branch.strip() if branch else "no branch (detached HEAD)", load(args.name)["start"][:12]))
     print("Job %s is ready. Its repo: %s\n  Files that may be edited: %s\n  Work copy: %s/work" % (args.name, repo, shown, d))
     print("  The check %s before the change:\n%s" % ("passes" if args.stays_green else "fails, as it should,", text), end="")
     print("  Path hook tried on two paths: the listed one goes through, the other one is refused.\n")
@@ -322,10 +327,113 @@ def check(args):
     return 0
 
 
+def wipe(top):
+    try:
+        shutil.rmtree(top)  # refuses a link
+    except OSError as e:
+        raise No("removing %s did not finish, part of it may still be there: %s" % (top, e))
+
+
+def remove(args):
+    j, d = load(args.name), folder(args.name)
+    work, kept = d + "/work", "job %s is kept: " % args.name
+    if os.path.islink(d):
+        raise No(kept + "%s is a link." % d)
+    lock = open(d + "/lock", "w")  # not while a check of the job runs
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    ignored = [n for n in git(work, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0") if n and in_scope(n, j["files"])]
+    if ignored:
+        raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
+    if git(work, "rev-list", "-n", "1", "--ignore-missing", "--branches", "refs/stash", "--not", "HEAD", "refs/heads/bridlework-result"):
+        raise No(kept + "a stash or another branch of the work copy %s holds commits." % work)
+    # An index of its own: the work copy's stays as it is.
+    env = dict(ENV, GIT_INDEX_FILE=d + "/look-index")
+    git(work, "read-tree", "HEAD", env=env)
+    git(work, "add", "-A", env=env)
+    result = (git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) or "").strip()
+    held = ["HEAD"]  # the commits of the repo that may hold the work: also the result, once it is merged
+    if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
+        held.append(result)
+    for tree in ["HEAD", git(work, "write-tree", env=env).strip()] + [result] * bool(result):
+        names = [n for n in git(work, "diff-tree", "-r", "--name-only", "-z", j["base"], tree).split("\0") if n]
+        ask = ["--literal-pathspecs", "ls-tree", "-r", "-z"]
+        if names and git(work, *ask, tree, "--", *names) not in [git(j["repo"], *ask, c, "--", *names) for c in held]:
+            raise No(kept + "%s is not as in the commit checked out in %s. Take the work over, or put it back in %s." % (", ".join(names[:5]), j["repo"], work))
+    wipe(d)
+    print("Removed job %s. Its repo %s is not changed; a branch bridlework-%s there stays." % (args.name, j["repo"], args.name))
+    return 0
+
+
+def version(top):
+    """The exit code and first line of the --version of the engine in an install folder."""
+    try:
+        r = run([os.path.join(top, "bin", "harness"), "--version"])
+    except OSError as e:
+        return 1, str(e)
+    return r.returncode, r.stdout.decode("utf-8", "replace").strip().split("\n")[0]
+
+
+def link_near(top):
+    """Whether top, an entry in it or an entry of a folder in it is a link."""
+    if os.path.islink(top):
+        return True
+    return any(e.is_symlink() or e.is_dir() and any(x.is_symlink() for x in os.scandir(e.path)) for e in os.scandir(top))
+
+
+def git_inside(top):
+    """Whether something named .git is under top; so too when a folder there cannot be read."""
+    def fail(e):
+        raise e
+    try:
+        return any(n == ".git" for _, folders, files in os.walk(top, onerror=fail) for n in folders + files)
+    except OSError:
+        return True
+
+
+def remove_old(args):
+    home = os.path.expanduser("~")
+    keep, path = os.path.join(home, "bridlework"), args.path
+
+    def no(why):
+        raise No(why + " Nothing was removed.")
+
+    if not home.startswith("/") or home == "/":
+        no("HOME names no home folder.")
+    if path is None:
+        for n in sorted(os.listdir(home)):
+            old = os.path.join(home, n)
+            if not n.startswith("bridlework.old"):
+                continue
+            if os.path.islink(old) or not os.path.isdir(old):
+                print("%s: a link or a file. Leave it." % old)
+            else:
+                size = run(["du", "-sh", old]).stdout.decode("utf-8", "replace").strip().split("\n")[-1].split("\t")[0]
+                print("%s: %s, %s" % (old, version(old)[1], size))
+        print(version(keep)[1])
+        return 0
+    # The words as typed: a slash at the end, /../ or another folder does not match.
+    if path not in [home + "/" + n for n in os.listdir(home) if re.fullmatch(r"bridlework\.old(-[0-9]{14})?", n)]:
+        no("%s is not an old bridlework folder in your home folder." % path)
+    if os.path.islink(path) or not os.path.isfile(path + "/bin/harness"):
+        no("%s is a link or holds no engine." % path)
+    if os.lstat(path).st_uid != os.geteuid():
+        no("%s belongs to another user." % path)
+    if os.path.lexists(keep) and link_near(keep):
+        no("%s is a link or holds one, so it may need %s." % (keep, path))
+    if version(keep)[0] != 0:
+        no("There is no working %s to keep." % keep)
+    if git_inside(path):
+        no("%s holds a git repo or cannot be read whole." % path)
+    wipe(path)
+    print("Removed %s\n%s" % (path, version(keep)[1]))
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(prog="job.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS, allow_abbrev=False)
-    sub = p.add_subparsers(dest="verb", required=True, metavar="new | open | check")
-    for verb in ("new", "open", "check"):
+    sub = p.add_subparsers(dest="verb", required=True, metavar="new | open | check | remove | remove-old")
+    sub.add_parser("remove-old").add_argument("path", nargs="?")
+    for verb in ("new", "open", "check", "remove"):
         s = sub.add_parser(verb, allow_abbrev=False)
         s.add_argument("name")
         if verb == "new":
@@ -337,7 +445,9 @@ def main():
     if more and args.verb != "open":
         p.error("not known: " + " ".join(more))
     try:
-        return new(args) or 0 if args.verb == "new" else open_job(args, more) if args.verb == "open" else check(args)
+        if args.verb == "open":
+            return open_job(args, more)
+        return {"new": new, "check": check, "remove": remove, "remove-old": remove_old}[args.verb](args) or 0
     except (No, OSError, UnicodeError) as e:
         print("Stopped: %s" % e, file=sys.stderr)
         return 2
