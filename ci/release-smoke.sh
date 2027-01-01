@@ -602,6 +602,7 @@ def page_cases():
               "fence-after-inline": "```x``` y\n\n```\n%s\n```", "split": "`path-restriction-\nhook`%.0s", "ticks": "`a`%s"}
     forms = {"html": "<b title='%s'>", "html-end": "</b>%s", "comment-open": "<!--\n%s\n-->", "comment-more": "<!-- a --> <!--\n%s -->",
              "comment-inside": "a <!-- %s -->", "image": "![%s](a)", "title": "[a](b '%s')", "definition": "[a]: b '%s'", "escaped": "\\%s",
+             "target": "[a](%s)", "target-round": "[a](b_(c)) %s", "angle": "<https://a.b> %s", "html-mark": "<? %s ?>",
              "nested-list": "- 1. ~~~\n%s", "indent-fence": "  ```a\nb```\n%s\n  ```", "indent-open": "    ![\n%s](a)", "list-indent": "  -     %s"}
     forms.update({"fence-at-%d" % n: sign + " ~~~\n%s" for n, sign in enumerate([">", "*", "+", "-", "1.", "1)"])})
     forms.update({"over-line-%d" % n: "`a\n" + start + "b%s`" for n, start in enumerate(["#", ">", "*", "+", "<", "-", "1", "\n", "    ", "```", "~~~"])})

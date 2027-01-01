@@ -14,7 +14,8 @@
 # a < right before a letter or one of / ? ! (HTML, a link in angle brackets; a comment alone on its line is left out), an image,
 # a link with a title or with a blank, a ( or a backtick in its target, the signs ]: (a link definition), a first line that
 # starts with ---, an indented line with a [ or a <, and a backtick with no partner before the next blank line, indented line
-# or line that starts with a digit or one of # > * + - <.
+# or line that starts with a digit, a fence or one of # > * + - <. A fenced code block may hold these forms; so may a code word in
+# a line that is not indented (the signs ]: can be refused there too).
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
 root="$here/.."
 eng="$root/core/rust/target/release/harness"
