@@ -5,15 +5,15 @@
   python3 handover.py note answer <question> "<one line>"     answer an open question, such as q1, and close it
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
   python3 handover.py write [--late]                          write the handover, ~/bridlework-notes/handover.json
-  python3 handover.py read                                    print what is open now, with or without a handover
+  python3 handover.py read                                    print the asks and what is open now, with or without a handover
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
 note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
-read changes no file. It lays the handover, if there is one, beside the log, the jobs and the pages as they are now: the number of asks, and the other fields as they are cut in the handover.
-Exit 0: done. 2: refused, or it could not run, or read could not read a part; that part is then named first.
+read changes no file. It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks, and the questions, jobs and facts as they are cut in the handover.
+Exit 0: done. 2: refused, or it could not run or print, or read could not read a part; each such part is then named first.
 """
 import fcntl, json, os, re, subprocess, sys, time
 
@@ -64,7 +64,7 @@ def scan(text):
 
 
 def hold():
-    """Makes the notes folder and keeps the other calls waiting until this one ends or is killed."""
+    """Makes the notes folder and keeps other note and write calls waiting until this one ends or is killed."""
     os.makedirs(NOTES, exist_ok=True)
     fcntl.flock(os.open(NOTES, os.O_RDONLY), fcntl.LOCK_EX)
 
@@ -90,7 +90,7 @@ def replay(log):
     names = os.listdir(NOTES) if os.path.lexists(NOTES) else []
     if "log.md" not in names:
         if ".git" in names or "handover.json" in names:
-            raise No("%s is gone. Put it back from git, or make an empty one to begin again." % LOG)
+            raise No("%s is gone. Put it back from git if you can, or make an empty one to begin again." % LOG)
         return
     if os.path.islink(LOG) or not os.path.isfile(LOG):
         raise No("%s is a link or no file." % LOG)
@@ -154,19 +154,22 @@ def read_job(name):
     r = run(["git", "--git-dir", git, "show-ref", "--verify", "-q", "refs/heads/bridlework-result"])
     if r.returncode not in (0, 1) or r.returncode == 1 and there(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
         raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
-    # A job begun on a branch of that name works on it: its commits hold the job's gates folder, which the mark does not.
-    if r.returncode == 0 and run(["git", "--git-dir", git, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result:gates"]).returncode != 0:
-        return None
+    if r.returncode == 0:  # a job begun on a branch of that name works on it: its commits hold the job's gates folder, which the mark does not
+        r = run(["git", "--git-dir", git, "ls-tree", "--name-only", "refs/heads/bridlework-result", "gates"])
+        if r.returncode != 0:
+            raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
+        if not r.stdout:
+            return None
     try:
         scan(line)
     except No:
-        return "(its line did not pass the privacy scan)"
+        return "(the privacy scan did not pass its line, or could not run)"
     return line
 
 
 def placed(log):
     """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
-    if not there(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if there(LOG) else there(PACKET)):  # nothing noted yet
+    if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
@@ -249,19 +252,21 @@ def write(late):
 
 
 def read():
-    """Prints what is open now and where the handover says otherwise."""
+    """Prints the asks, what is open now, and where the handover says otherwise."""
+    if not sys.stdout:
+        raise No("the output is closed, so nothing can be printed.")
     s, old, end = state(), None, []
     now = fields(s)
     try:
         if not there(PACKET):
-            end.append("There is no handover.json: this is from the log, the job folders and the last commit.")
+            end.append("There is no handover.json; the lists above do not need one.")
         else:
             check(PACKET)
             with open(PACKET, encoding="utf-8") as f:
                 old = json.load(f)
-    except (No, OSError, ValueError) as e:
-        s["damaged"].append(str(e))
-    out = ["COULD NOT BE READ: " + t for t in s["damaged"]]
+    except (No, OSError) as e:
+        s["damaged"].append(str(e).replace(HOME, "~"))
+    out = ["COULD NOT BE READ: " + t for t in s["damaged"]] + ["Where a list rests on that, it can lack something, show as open what is not, or differ for that reason alone."] * bool(s["damaged"])
     for title, rows in (("Facts not seen on a page", s["open"]), ("Open jobs", s["jobs"]), ("Open questions", s["questions"]), ("Asks", s["asks"])):
         out += ["%s: %d" % (title, len(rows))] + ["  %s: %s" % row for row in rows.items()]
     if old and old["review_status"].startswith("late:"):
