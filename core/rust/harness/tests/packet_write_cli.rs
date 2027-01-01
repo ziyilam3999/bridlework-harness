@@ -180,6 +180,7 @@ fn a_bad_call_is_exit_2() {
 fn shut() -> std::process::Stdio {
     let (w, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
     w.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(std::io::Write::write(&mut &w, b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
     std::os::fd::OwnedFd::from(w).into()
 }
 

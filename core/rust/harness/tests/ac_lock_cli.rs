@@ -1258,6 +1258,7 @@ fn run_broken(args: &[&str], stdout_broken: bool, stderr_broken: bool) -> Out {
         }
         let (stream, _peer) = UnixStream::pair().unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(std::io::Write::write(&mut &stream, b"x").unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
         Stdio::from(std::os::fd::OwnedFd::from(stream))
     }
     let (out, err) = (stream(stdout_broken), stream(stderr_broken));
