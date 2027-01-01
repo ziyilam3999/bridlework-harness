@@ -5,13 +5,15 @@
   python3 handover.py note answer <question> "<one line>"     answer an open question, such as q1, and close it
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
   python3 handover.py write [--late]                          write the handover, ~/bridlework-notes/handover.json
+  python3 handover.py read                                    print what is open now, with or without a handover
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
 note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
-Exit 0: done. 2: refused, or it could not run.
+read changes no file. It lays the handover, if there is one, beside the log, the jobs and the pages as they are now: the number of asks, and the other fields as they are cut in the handover.
+Exit 0: done. 2: refused, or it could not run, or read could not read a part; that part is then named first.
 """
 import fcntl, json, os, re, subprocess, sys, time
 
@@ -43,6 +45,14 @@ def run(args, env=ENV, **kw):
         return subprocess.run(args, stdout=subprocess.PIPE, stderr=kw.pop("stderr", subprocess.STDOUT), env=env, **kw)
     except OSError as e:
         return subprocess.CompletedProcess(args, 127, str(e).encode("utf-8", "replace"))
+
+
+def there(path):
+    """As os.path.lexists, but a path that may not be looked at is an error, not a no."""
+    try:
+        return bool(os.lstat(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def scan(text):
@@ -79,7 +89,7 @@ def replay(log):
     """Reads log.md into log: for each kind a dict of number, such as f1, and text. When it refuses a line by its number, the lines before are in log."""
     names = os.listdir(NOTES) if os.path.lexists(NOTES) else []
     if "log.md" not in names:
-        if ".git" in names:
+        if ".git" in names or "handover.json" in names:
             raise No("%s is gone. Put it back from git, or make an empty one to begin again." % LOG)
         return
     if os.path.islink(LOG) or not os.path.isfile(LOG):
@@ -142,9 +152,10 @@ def read_job(name):
         raise No("%r is no job that can be read: its name or its job.json is not as job.py makes it. Mend it or move it away." % d)
     git = os.path.join(d, "work", ".git")
     r = run(["git", "--git-dir", git, "show-ref", "--verify", "-q", "refs/heads/bridlework-result"])
-    if r.returncode not in (0, 1) or r.returncode == 1 and os.path.lexists(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
+    if r.returncode not in (0, 1) or r.returncode == 1 and there(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
         raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
-    if r.returncode == 0:
+    # A job begun on a branch of that name works on it: its commits hold the job's gates folder, which the mark does not.
+    if r.returncode == 0 and run(["git", "--git-dir", git, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result:gates"]).returncode != 0:
         return None
     try:
         scan(line)
@@ -155,7 +166,7 @@ def read_job(name):
 
 def placed(log):
     """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
-    if not any(log.values()) and not os.path.lexists(os.path.join(NOTES, ".git")):
+    if not there(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if there(LOG) else there(PACKET)):  # nothing noted yet
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
@@ -202,7 +213,7 @@ def fields(s):
     counts = "facts=%d placed=%d open=%d" % (s["facts"], s["facts"] - len(s["open"]), len(s["open"]) - len(s["nowhere"]))
     d["wiki_pages"] = cut([counts + (" nowhere=%d" % len(s["nowhere"]) if s["nowhere"] else "")] + ["%s: %s" % f for f in s["open"].items()])
     d["verification"] = cut("could not be read: " + t for t in s["damaged"])
-    d["next_action"] = "look at the open jobs, questions and facts, and at what could not be read"
+    d["next_action"] = "run handover.py read; look at the open jobs, questions and facts, and at what could not be read"
     return d
 
 
@@ -214,6 +225,8 @@ def check(path):
 
 def write(late):
     hold()
+    if not {"log.md", ".git", "handover.json"} & set(os.listdir(NOTES)):  # so that a handover with no log beside it has lost it
+        open(LOG, "w").close()
     s = state()
     if s["damaged"] and not late:
         raise No("\n".join(s["damaged"]) + "\nNo handover was written. Mend this, or use write --late.")
@@ -235,16 +248,49 @@ def write(late):
         print("  could not be read: " + t)
 
 
+def read():
+    """Prints what is open now and where the handover says otherwise."""
+    s, old, end = state(), None, []
+    now = fields(s)
+    try:
+        if not there(PACKET):
+            end.append("There is no handover.json: this is from the log, the job folders and the last commit.")
+        else:
+            check(PACKET)
+            with open(PACKET, encoding="utf-8") as f:
+                old = json.load(f)
+    except (No, OSError, ValueError) as e:
+        s["damaged"].append(str(e))
+    out = ["COULD NOT BE READ: " + t for t in s["damaged"]]
+    for title, rows in (("Facts not seen on a page", s["open"]), ("Open jobs", s["jobs"]), ("Open questions", s["questions"]), ("Asks", s["asks"])):
+        out += ["%s: %d" % (title, len(rows))] + ["  %s: %s" % row for row in rows.items()]
+    if old and old["review_status"].startswith("late:"):
+        end.append("The handover was written late.")
+    for key in ("objective", "active_tickets", "blockers", "wiki_pages") if old else ():
+        if old[key] != now[key]:
+            end.append("DIFFERS %s: the handover says %r, this call reads %r." % (key, old[key], now[key]))
+    try:
+        print("\n".join(out + end), flush=True)
+    except OSError as e:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # or the end of the program tries once more to print, and exits with 120
+        if not isinstance(e, BrokenPipeError):  # as in read | head
+            raise
+        return 2
+    return 2 if s["damaged"] else 0
+
+
 def main():
     args = sys.argv[1:]
     if sys.stdout:  # None when the caller closed it
         sys.stdout.reconfigure(encoding="utf-8")
-    if args[-1:] in (["-h"], ["--help"]) and args[:-1] in ([], ["note"], ["write"]):
+    if args[-1:] in (["-h"], ["--help"]) and args[:-1] in ([], ["note"], ["write"], ["read"]):
         print(__doc__.strip())
         return 0
     try:
         if args in (["write"], ["write", "--late"]):
             write(len(args) == 2)
+        elif args == ["read"]:
+            return read()
         elif len(args) > 2 and args[0] == "note" and args[1] in KINDS and args[-1] not in ("-h", "--help"):
             note(args[1], args[2:])
         else:  # what was typed is not shown: it was not scanned

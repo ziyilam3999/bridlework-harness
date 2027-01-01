@@ -162,6 +162,47 @@ until [ -e "$T/held" ] || ! kill -0 $! 2>/dev/null; do sleep 0.1; done
 ho write; want a-write-waits-for-a-note 0 "open questions: 3"; wait; cp "$T/log" "$N/log.md"
 for i in 1 2 3 4 5 6 7 8; do python3 "$P" write >"$T/w$i" 2>&1 </dev/null & done; wait; o=$(cat "$T"/w[1-8]); [ "$(command grep -c "^Handover written: " <<<"$o")" = 8 ]; ok eight-writes-at-once $?
 mv "$N" "$T/notes"; mv "$B" "$T/jobs"; ho write; want nothing-noted-yet 0 "open jobs: 0, open questions: 0, facts=0 placed=0 open=0"; mv "$N" "$T/empty"; mv "$T/notes" "$N"; mv "$T/jobs" "$B"
+# A branch bridlework-result that the repo stood on when a job began is no mark of a passed job; a mark that may not be looked at is damage.
+git -C "$A" checkout -q -b bridlework-result; python3 "$J" new second --repo "$A" --job "Do second" --files a.txt --check true --stays-green >/dev/null 2>&1; git -C "$A" checkout -q main
+ho write; is a-job-begun-on-a-branch-named-result active_tickets "say-hello: Do say-hello, höflich; second: Do second"; rm -rf "$B/second"
+m="$B/passed-one/work/.git/refs/heads"; chmod 000 "$m"; bad a-mark-that-may-not-be-looked-at "Permission denied"; chmod 755 "$m"
+mv "$N/log.md" "$T/log"; mv "$N/.git" "$T/git"; bad a-log-and-a-repo-that-are-gone "log.md is gone"; [[ "$o" == *"git cannot read"* ]]; ok both-are-named $?
+echo x >"$N/log.md"; bad a-bad-first-line-and-no-repo "line 1 of"; [[ "$o" == *"git cannot read"* ]]; ok both-are-named-too $?; cp "$T/log" "$N/log.md"; mv "$T/git" "$N/.git"
+mv "$N" "$T/notes"; ho write; ho write; want a-second-write-with-nothing-noted 0 "facts=0"; ho note ask x; want a-note-after-a-write-with-nothing-noted 0 "Noted ask a1."
+rm -rf "$N/.git" "$H"; cp "$N/log.md" "$T/l"; ho write --late; cmp -s "$T/l" "$N/log.md"; ok a-log-alone-is-kept $?; git init -q "$N"; rm "$N/log.md" "$H"; ho write; want a-write-with-a-repo-and-no-log 2 "log.md is gone"
+rm -rf "$N"; echo x >"$N"; ho read; want notes-that-are-a-file-read 2 "There is no handover.json"; rm "$N"; mv "$T/notes" "$N"
+
+ho write; is the-next-action-names-read next_action "run handover.py read; look at the open jobs, questions and facts, and at what could not be read"
+L="Facts not seen on a page: 1
+  f2: The tests take a minute (left open: still not sure)
+Open jobs: 1
+  say-hello: Do say-hello, höflich
+Open questions: 2
+  q2: And the file?
+  q3: Ship it, as [f3] says?
+Asks: 2
+  a1: Make the greeting right
+  a2: Keep the text"
+ho read; [ "$rc" = 0 ] && [ "$o" = "$L" ]; ok read-of-a-handover-that-still-holds $?
+o=$(PYTHONIOENCODING=ascii python3 -X warn_default_encoding -W error::EncodingWarning "$P" read 2>&1); rc=$?; [ "$rc" = 0 ] && [[ "$o" == *"$L" ]]; ok read-with-another-text-encoding $?
+hidden a-word-behind-read "--help lists them." read "$K"; hidden read-takes-no-late "--help lists them." read --late; for k in "read -h" "read --help"; do ho $k; want "help-by-[$k]" 0 "handover.py read "; done
+python3 -c 'import os, subprocess, sys; r, w = os.pipe(); os.close(r); sys.exit(subprocess.call(["python3", sys.argv[1], "read"], stdout=w, stderr=w))' "$P"; rc=$?; [ "$rc" = 2 ]; ok read-with-no-one-to-print-to $?
+o=$( (ulimit -f 0; exec python3 "$P" read 2>&1 >"$T/out") ); rc=$?; want read-with-a-full-disk 2 "Stopped: "
+ho note fact "A later fact"; ho note answer q3 "-yes"; ho read; want read-gives-a-fact-on-no-page 0 "  f5: A later fact (not seen on a page of the last commit)"
+want read-says-what-the-handover-held 0 "DIFFERS wiki_pages: the handover says 'facts=4 placed=3 open=1; f2"; want read-says-what-it-reads-now 0 "this call reads 'facts=5 placed=3 open=1 nowhere=1; f2"
+want read-names-a-question-that-changed 0 "DIFFERS blockers:"; [[ "$o" != *"DIFFERS objective"* && "$o" != *"DIFFERS active"* ]]; ok read-names-no-other-part $?
+ho note ask "One more"; mv "$B" "$T/jobs"; ho read; want read-names-an-ask-that-is-new 0 "DIFFERS objective:"; want read-names-jobs-that-are-gone 0 "DIFFERS active_tickets: the handover says 'say-hello"; mv "$T/jobs" "$B"
+[[ "$o" != *"written late"* ]]; ok read-says-late-of-a-late-one-only $?; ho write --late; ho read; want read-says-late 0 "The handover was written late."; [[ "$o" != *DIFFERS* ]]; ok late-alone-is-no-difference $?; cp "$H" "$T/good"
+# torn <arm>: read names the handover first, exits 2, still gives the lists and leaves it; then the good one is put back.
+torn() { ho read; [ "$rc" = 2 ] && [[ "$o" == "COULD NOT BE READ: $H did not pass"*"  f5: A later fact"* && "$o" != *"There is no"* ]] && [ -e "$H" -o -L "$H" ]; ok "$1" $?; rm -rf "$H"; cp "$T/good" "$H"; }
+for s in '' '{' '[]' '{"v":1}'; do echo "$s" >"$H"; torn "a-damaged-handover-[$s]"; done
+sed 's/"v": 1/"v": 2/' "$T/good" >"$H"; torn a-handover-of-another-version; chmod 000 "$H"; torn a-handover-that-may-not-be-read
+rm "$H"; ln -s "$T/nowhere" "$H"; torn a-handover-that-is-a-broken-link; rm "$H"; mkdir "$H"; torn a-handover-that-is-a-folder; rm "$H"; mkfifo "$H"; torn a-handover-that-is-a-pipe
+mkdir "$B/torn"; echo x >>"$N/log.md"; echo '{' >"$H"; ho read; [ "$rc" = 2 ] && [[ "$o" == "COULD NOT BE READ: line "*"COULD NOT BE READ: "*"/torn' is no job"*"COULD NOT BE READ: $H did"*"  f5: A later fact"*"  say-hello: "* ]]; ok read-names-each-damaged-part $?; rmdir "$B/torn"; sed -i.bak '$d' "$N/log.md"
+mv "$N/log.md" "$T/log"; cp "$T/good" "$H"; ho read; want read-with-a-log-that-is-gone 2 "log.md is gone"; cp "$T/log" "$N/log.md"
+rm "$H"; ho read; want read-with-no-handover 0 "  f5: A later fact"; want read-says-there-is-none 0 "There is no handover.json"; [ ! -e "$H" ] && cmp -s "$T/log" "$N/log.md"; ok read-writes-none $?
+mv "$N" "$T/notes"; ho read; want read-with-no-notes 0 "Facts not seen on a page: 0"; [ ! -e "$N" ]; ok read-makes-no-notes $?
+ln -s "$T/nowhere" "$N"; ho read; want read-with-notes-that-are-a-broken-link 2 "COULD NOT BE READ"; rm "$N"; mv "$T/notes" "$N"
 
 echo "handover-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
