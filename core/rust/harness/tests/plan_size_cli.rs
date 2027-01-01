@@ -201,13 +201,13 @@ fn rule(r: &Repo, t: &Path, from: &str, to: &str) -> String {
     first
 }
 
-/// A run whose stdout cannot be written: a pipe whose reading end is closed before the child starts, so the
-/// write of the result fails.
+/// A run whose stdout cannot be written: a socket shut down for writing, so the write of the
+/// result fails. Not a pipe: a process that another test is starting can hold a copy of its reading end.
 fn run_shut(args: &[String]) -> Out {
-    let (read, write) = std::io::pipe().unwrap();
-    drop(read);
+    let (write, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    write.shutdown(std::net::Shutdown::Write).unwrap();
     let mut c = Command::new(BIN);
-    c.args(["plan", "size"]).args(args).stdin(Stdio::null()).stdout(Stdio::from(write));
+    c.args(["plan", "size"]).args(args).stdin(Stdio::null()).stdout(Stdio::from(std::os::fd::OwnedFd::from(write)));
     let o = c.output().unwrap();
     Out { code: o.status.code().unwrap_or(-1), stdout: String::from_utf8_lossy(&o.stdout).into_owned(), stderr: String::from_utf8_lossy(&o.stderr).into_owned() }
 }

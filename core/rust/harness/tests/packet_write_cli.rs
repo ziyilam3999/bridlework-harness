@@ -176,21 +176,24 @@ fn a_bad_call_is_exit_2() {
     assert!(answer(Command::new(BIN).arg("session")).2.contains(&USAGE["usage: harness ".len()..]));
 }
 
+/// A socket shut down for writing. Not a pipe: a process that another test is starting can hold a copy of its read end.
+fn shut() -> std::process::Stdio {
+    let (w, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    w.shutdown(std::net::Shutdown::Write).unwrap();
+    std::os::fd::OwnedFd::from(w).into()
+}
+
 #[test]
 fn a_closed_stdout_still_writes_the_packet_and_exits_10() {
     let c = Case::new("closed");
-    let (r, w) = std::io::pipe().unwrap();
-    drop(r);
-    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(NEXT_DAY, "draft", "out")).stdout(std::process::Stdio::from(w)).output().unwrap();
+    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(NEXT_DAY, "draft", "out")).stdout(shut()).output().unwrap();
     assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), c.names()), (Some(10), String::new(), vec![NAME.to_string()]));
 }
 
 #[test]
 fn a_closed_stdout_leaves_a_not_due_run_at_exit_0() {
     let c = Case::new("closed-idle");
-    let (r, w) = std::io::pipe().unwrap();
-    drop(r);
-    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(START, "draft", "out")).stdout(std::process::Stdio::from(w)).output().unwrap();
+    let o = Command::new(BIN).args(["session", "packet-write"]).args(c.args(START, "draft", "out")).stdout(shut()).output().unwrap();
     assert_eq!((o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), c.names()), (Some(0), String::new(), Vec::<String>::new()));
 }
 
