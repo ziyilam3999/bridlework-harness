@@ -578,39 +578,35 @@ def page_cases():
     form = "SECURITY.md has on line %d a code block in a quote or a list, or another form which this check cannot read"
     odd = hooks + " has a hook command that is not one script of the bundle"
     command = lambda text: {hooks: json.dumps({"hooks": {"Stop": [{"hooks": [{"command": text}]}]}})}
-    name = "`path-restriction-hook`"
+    name, unread = "`path-restriction-hook`", deny + " cannot be read for its guards"
     without = page.replace(name, "one hook")
-    nested = form % (without.count("\n") + 2)
     cases = [("word", page.replace(name, "`my-path-restriction-hook`"), {}, gone(name[1:-1]) + hooks),
-             ("comment", without + "<!-- %s -->\n" % name, {}, gone(name[1:-1]) + hooks),
-             ("fence", without + "````\n```\n%s\n````\n" % name, {}, gone(name[1:-1]) + hooks),
-             ("indent", without + "\n    %s\n" % name, {}, gone(name[1:-1]) + hooks),
-             ("indent-tab", without + "\n \t%s\n" % name, {}, gone(name[1:-1]) + hooks),
-             ("fence-after-inline", without + "\n```x``` y\n\n```\n%s\n```\n" % name, {}, gone(name[1:-1]) + hooks),
-             ("quote-fence", without + "\n> ```\n> %s\n> ```\n" % name, {}, nested),
-             ("list-fence", without + "\n1. ~~~\n   %s\n   ~~~\n" % name, {}, nested),
-             ("list-indent", without + "\n-     %s\n" % name, {}, nested),
              ("deny", page.replace("`mcp__computer`", "a computer"), {}, gone("mcp__computer") + deny),
              ("second-file", page, {"plugins/claude/more.json": '{"permissions": {"deny": ["WebFetch"]}}'}, gone("WebFetch") + "plugins/claude/more.json"),
              ("no-guard", page, {hooks: '{"hooks": {}}'}, hooks + " switches on no guard"),
              ("no-deny", page, {deny: '{"permissions": {"deny": []}}'}, deny + " switches on no guard"),
              ("no-script", page, command("true"), odd),
              ("second-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/gh-text-hook.sh" && node more.js'), odd),
-             ("bad-json", page, {deny: "{"}, deny + " cannot be read for its guards"),
-             ("deny-text", page, {deny: '{"permissions": {"deny": "mcp__github"}}'}, deny + " cannot be read for its guards"),
-             ("deny-number", page, {deny: '{"permissions": {"deny": [1]}}'}, deny + " cannot be read for its guards"),
              ("other-script", page, command('bash "${CLAUDE_PLUGIN_ROOT}/no-hook.sh"'), odd),
-             ("glued", without + "`a`%s`b`\n" % name[1:-1], {}, gone(name[1:-1]) + hooks),
-             ("split", without + "`path-restriction-\nhook`\n", {}, gone(name[1:-1]) + hooks),
              ("front", "---\n# %s\n---\n" % name + without, {}, form % 1),
              ("double", without + "`%s`\n" % name, {}, ""),
              ("no-page", None, {}, "SECURITY.md is missing"),
-             ("list-json", page, {"plugins/claude/more.json": "[]"}, ""),
-             ("crlf", ("```\nx\n```\n" + page).replace("\n", "\r\n"), {}, "")]
-    forms = {"html": "<b title='%s'>", "comment-open": "<!--\n%s\n-->", "comment-more": "<!-- a --> <!--\n%s -->", "image": "![%s](a)",
-             "title": "[a](b '%s')", "definition": "[a]: b '%s'", "escaped": "\\%s", "nested-list": "- 1. ```\n%s",
-             "indent-fence": "  ```\n%s\n  ```", "list-in-span": "`a\n- b%s`", "indent-open": "    ![\n%s](a)"}
-    cases += [(label, without + "\n" + text % name + "\n", {}, nested) for label, text in forms.items()]
+             ("list-json", page, {"plugins/claude/more.json": "\ufeff[]"}, ""),
+             ("crlf", "~~~\rx\r~~~\r" + page.replace("\n", "\r\n"), {}, "")]
+    bodies = {"bad-json": "{", "deny-text": '{"permissions": {"deny": "mcp__github"}}', "deny-number": '{"permissions": {"deny": [1]}}',
+              "list-permissions": '{"permissions": []}', "no-hooks": '{"hooks": {"Stop": [{}]}}'}
+    cases += [(label, page, {deny: body}, unread) for label, body in bodies.items()]
+    hidden = {"comment": "<!-- %s -->", "comment-blank": "  <!-- %s -->", "fence": "````\n```\n%s\n````", "fence-tilde": "~~~ `a`\n%s\n~~~",
+              "fence-open": "```\n%s", "fence-text": "```\n``` a\n%s\n```", "fence-close": "```\na\n   ```\n```\n%s\n```",
+              "fence-far": "```\n    ```\n%s\n```", "indent": "    %s", "indent-tab": " \t%s", "glued": "`a`" + name[1:-1] + "`b`%.0s",
+              "fence-after-inline": "```x``` y\n\n```\n%s\n```", "split": "`path-restriction-\nhook`%.0s", "ticks": "`a`%s"}
+    forms = {"html": "<b title='%s'>", "html-end": "</b>%s", "comment-open": "<!--\n%s\n-->", "comment-more": "<!-- a --> <!--\n%s -->",
+             "comment-inside": "a <!-- %s -->", "image": "![%s](a)", "title": "[a](b '%s')", "definition": "[a]: b '%s'", "escaped": "\\%s",
+             "nested-list": "- 1. ~~~\n%s", "indent-fence": "  ```a\nb```\n%s\n  ```", "indent-open": "    ![\n%s](a)", "list-indent": "  -     %s"}
+    forms.update({"fence-at-%d" % n: sign + " ~~~\n%s" for n, sign in enumerate([">", "*", "+", "-", "1.", "1)"])})
+    forms.update({"over-line-%d" % n: "`a\n" + start + "b%s`" for n, start in enumerate(["#", ">", "*", "+", "<", "-", "1", "\n", "    ", "```", "~~~"])})
+    for want, table in ((gone(name[1:-1]) + hooks, hidden), (form % (without.count("\n") + 2), forms)):
+        cases += [(label, without + "\n" + text % name + "\n", {}, want) for label, text in table.items()]
     for label, text, files, want in cases:
         repo = scratch()
         if text is None:
