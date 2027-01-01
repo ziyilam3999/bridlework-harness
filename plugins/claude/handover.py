@@ -138,7 +138,7 @@ def note(kind, words):
 
 
 def read_job(name):
-    """The line of a job of job.py, or that the scan stopped it; None when its work copy holds the mark of a passed job."""
+    """The line of a job of job.py, or that the scan did not pass it or could not run; None when its work copy holds the mark of a passed job."""
     d = os.path.join(JOBS, name)
     try:
         if not os.path.isfile(os.path.join(d, "job.json")):  # a pipe would hold the call
@@ -169,7 +169,7 @@ def read_job(name):
 
 def placed(log):
     """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
-    if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet
+    if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet, or a folder that may not be looked at, which replay names
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
