@@ -153,9 +153,9 @@ def read_job(name):
     return line
 
 
-def placed(facts):
-    """Those of the facts whose [number] stands on a page of the last commit of the notes repo."""
-    if not facts and not os.path.lexists(os.path.join(NOTES, ".git")):
+def placed(log):
+    """Those facts of the log whose [number] stands on a page of the last commit of the notes repo."""
+    if not any(log.values()) and not os.path.lexists(os.path.join(NOTES, ".git")):
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
@@ -163,7 +163,7 @@ def placed(facts):
     r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
     if r.returncode not in (0, 1) or r.stderr:
         raise No("git cannot read a last commit of %s." % NOTES)
-    return [f for f in facts if ("[%s]" % f).encode() in r.stdout]
+    return [f for f in log["fact"] if ("[%s]" % f).encode() in r.stdout]
 
 
 def state():
@@ -177,7 +177,7 @@ def state():
             damaged.append(str(e).replace(HOME, "~"))
 
     part(lambda: replay(log))
-    on = part(lambda: placed(log["fact"])) or []
+    on = part(lambda: placed(log)) or []
     for name in part(lambda: sorted(os.listdir(JOBS)) if os.path.lexists(JOBS) else []) or []:
         line = None if name.startswith(".") else part(lambda: read_job(name))
         if line is not None:

@@ -132,7 +132,7 @@ cp "$T/log" "$N/log.md"; ho note question "$(printf "%0$((size + 1))d" 0)"; ho w
 w=$(printf '\360\237\230\200%.0s' {1..3000}); ho note question "$w"; ho note fact "$w"; ho write --late; want two-long-fields-of-wide-characters 0 "Handover written"; cp "$T/log" "$N/log.md"
 # From Python 3.10 on, a file opened with no encoding named is an error here.
 o=$(PYTHONIOENCODING=ascii python3 -X warn_default_encoding -W error::EncodingWarning "$P" write 2>&1); rc=$?; want write-with-another-text-encoding 0 "f hé"
-rm "$H"; o=$(python3 "$P" write 2>&1 >&-); rc=$?; want write-with-a-closed-output 0 ""; [ -f "$H" ]; ok the-handover-is-there $?
+rm "$H"; o=$(python3 "$P" write 2>&1 >&-); rc=$?; want write-with-a-closed-output 0 ""; [ -f "$H" ]; ok the-handover-is-there $?; mv "$H" "$T/swap"; ln -s "$T/swap" "$H"; ho write; [ ! -L "$H" ]; ok the-handover-is-swapped-whole $?
 cp "$H" "$T/good"; mv "$HOME/bridlework/bin/harness" "$T/off"; ln -s "$T/good" "$H.new"; ho write; want a-handover-that-is-not-judged 2 "did not pass packet-check"
 cmp -s "$T/good" "$H"; ok the-old-handover-stays $?; mv "$T/off" "$HOME/bridlework/bin/harness"
 # bad <arm> <words>: write refuses and names it, --late writes and says it in the handover, without the home folder's path.
@@ -149,7 +149,7 @@ echo '{"job":"-a\u2028b\u0085c"}' >"$B/-b/job.json"; ho write; is a-job-line-is-
 echo x >"$B/file"; bad a-file-among-the-jobs "file' is no job"; rm "$B/file"
 mv "$B" "$T/jobs"; ln -s "$T/nowhere" "$B"; bad a-job-folder-that-is-a-broken-link "bridlework-jobs"; rm "$B"; mv "$T/jobs" "$B"
 echo x >>"$N/log.md"; bad a-damaged-log "line 15 of"; [[ "$(field blockers)" == "q2: "* ]]; ok what-stands-before-the-bad-line-is-kept $?; cp "$T/log" "$N/log.md"
-mv "$N/.git" "$T/git"; mkdir "$N/.git"; git init -q "$HOME"; bad a-damaged-repo "git cannot read"; rm -r "$N/.git" "$HOME/.git"; bad a-repo-that-is-gone "git cannot read"; mv "$T/git" "$N/.git"
+mv "$N/.git" "$T/git"; mkdir "$N/.git"; git init -q "$HOME"; bad a-damaged-repo "git cannot read"; rm -r "$N/.git" "$HOME/.git"; bad a-repo-that-is-gone "git cannot read"; echo "$S question q1 why" >"$N/log.md"; bad a-repo-that-is-gone-with-a-question-alone "git cannot read"; cp "$T/log" "$N/log.md"; mv "$T/git" "$N/.git"
 b=$(git -C "$N" rev-parse "HEAD:more/[f3].md"); b="$N/.git/objects/${b:0:2}/${b:2}"; mv "$b" "$T/b"; bad a-page-git-has-lost "git cannot read"; mv "$T/b" "$b"
 printf '#!/bin/sh\necho no git\nexit 127\n' >"$T/bin/git"; PATH="$T/bin:$PATH" ho write; want a-write-with-a-failing-git 2 "git cannot read"
 b="$N/.git/$(git -C "$N" symbolic-ref HEAD)"; cp "$b" "$T/b"; : >"$b"; bad an-empty-branch-file "git cannot read"; cp "$T/b" "$b"
