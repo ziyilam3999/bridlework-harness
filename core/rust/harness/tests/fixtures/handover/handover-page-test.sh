@@ -24,6 +24,8 @@ H='python3 ~/bridlework/plugins/claude/handover.py' J='python3 ~/bridlework/plug
 inline=$(sed -n 's/^[^`]*`\(python3 [^`]*\)`$/\1/p' "$PAGE")
 
 [ "$(grep -c '^```sh$' "$PAGE")" = 5 ] && [ "$(wc -l <"$PAGE")" -lt 80 ]; ok five-blocks-and-under-80-lines $?
+run "$(block 4)"; [ "$rc" = 0 ] && [[ "$o" == *' facts=0 placed=0 open=0' ]]; ok write-with-nothing-noted $?
+[ ! -e "$HOME/bridlework-notes/.git" ] && grep -qxF 'No `~/bridlework-notes/.git`, and `log.md` empty or not there: nothing was noted yet, skip the next block.' "$PAGE"; ok nothing-noted-makes-no-repo-and-the-page-says-so $?; mv "$HOME/bridlework-notes" "$T/none"
 git -C "$HOME" init -q; git -C "$HOME" add .gitconfig; mkdir "$HOME/bridlework-notes"; run "set +e; $(block 3)"; [ "$(git -C "$HOME" status --porcelain -uno)" = 'A  .gitconfig' ]; ok a-repo-around-the-notes-is-left-alone $?; run "$(block 1)"; has the-four-notes 0 $'Noted ask a1.\nNoted question q1.\nNoted fact f1.\nNoted fact f2.'
 run "$(block 3 | sed -n 1p)"; run "$H write"; has refused-while-the-page-is-not-committed 2 'Stopped: facts on no page of the last commit: f1, f2.'
 run "$H read"; has read-with-no-handover 0 'There is no handover.json'

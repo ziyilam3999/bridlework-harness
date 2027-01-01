@@ -134,7 +134,7 @@ The first failing step gives one stderr line and stops.
 7. The log append of an accepted override: `--log` is a symlink, is not a plain file or cannot be written
    (exit 2, nothing on stdout).
 8. Stdout, exit 0. A stdout that cannot be written is exit 2, `stdout cannot be written`; a log line of
-   step 7 stays. The test closes the reading end of the stdout pipe before the verb starts.
+   step 7 stays. In the test, stdout is a socket shut down for writing before the verb starts.
 
 ## How git is read
 
