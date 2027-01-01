@@ -334,6 +334,11 @@ def wipe(top):
         raise No("removing %s did not finish, part of it may still be there: %s" % (top, e))
 
 
+def files_in(where, commit):
+    """The files of a commit or tree: path to mode and content id."""
+    return dict(e.split("\t", 1)[::-1] for e in git(where, "ls-tree", "-r", "-z", commit).split("\0") if e)
+
+
 def remove(args):
     j, d = load(args.name), folder(args.name)
     work, kept = d + "/work", "job %s is kept: " % args.name
@@ -341,23 +346,31 @@ def remove(args):
         raise No(kept + "%s is a link." % d)
     lock = open(d + "/lock", "w")  # not while a check of the job runs
     fcntl.flock(lock, fcntl.LOCK_EX)
+    shut = [p for top, names, _ in os.walk(d) for p in (os.path.join(top, n) for n in names) if not os.path.islink(p) and not os.access(p, os.R_OK | os.W_OK | os.X_OK)]
+    if shut:
+        raise No(kept + "a folder in it cannot be read or changed: %s" % ", ".join(shut[:5]))
     ignored = [n for n in git(work, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").split("\0") if n and in_scope(n, j["files"])]
     if ignored:
         raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
-    if git(work, "rev-list", "-n", "1", "--ignore-missing", "--branches", "refs/stash", "--not", "HEAD", "refs/heads/bridlework-result"):
-        raise No(kept + "a stash or another branch of the work copy %s holds commits." % work)
+    tags = ["for-each-ref", "--format=%(objectname)", "refs/tags"]
+    tags = set(git(work, *tags).split()) - set((git(j["repo"], *tags, ok=False) or "").split())
+    if git(work, "rev-list", "-n", "1", "--ignore-missing", "--exclude=refs/tags/*", "--all", *tags, "--not", "HEAD", "refs/heads/bridlework-result"):
+        raise No(kept + "a stash or another branch, tag or work tree of the work copy %s holds commits." % work)
     # An index of its own: the work copy's stays as it is.
     env = dict(ENV, GIT_INDEX_FILE=d + "/look-index")
+    shutil.copyfile(work + "/.git/index", d + "/look-index")
+    staged = git(work, "write-tree", env=env).strip()
     git(work, "read-tree", "HEAD", env=env)
     git(work, "add", "-A", env=env)
     result = (git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) or "").strip()
     held = ["HEAD"]  # the commits of the repo that may hold the work: also the result, once it is merged
     if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
         held.append(result)
-    for tree in ["HEAD", git(work, "write-tree", env=env).strip()] + [result] * bool(result):
-        names = [n for n in git(work, "diff-tree", "-r", "--name-only", "-z", j["base"], tree).split("\0") if n]
-        ask = ["--literal-pathspecs", "ls-tree", "-r", "-z"]
-        if names and git(work, *ask, tree, "--", *names) not in [git(j["repo"], *ask, c, "--", *names) for c in held]:
+    base = files_in(work, j["base"])
+    for tree in ["HEAD", staged, git(work, "write-tree", env=env).strip()] + [result] * bool(result):
+        mine = files_in(work, tree)
+        names = sorted(n for n in set(base) | set(mine) if base.get(n) != mine.get(n))
+        if names and not any(all(mine.get(n) == h.get(n) for n in names) for h in (files_in(j["repo"], c) for c in held)):
             raise No(kept + "%s is not as in the commit checked out in %s. Take the work over, or put it back in %s." % (", ".join(names[:5]), j["repo"], work))
     wipe(d)
     print("Removed job %s. Its repo %s is not changed; a branch bridlework-%s there stays." % (args.name, j["repo"], args.name))
@@ -375,17 +388,17 @@ def version(top):
 
 def link_near(top):
     """Whether top, an entry in it or an entry of a folder in it is a link."""
-    if os.path.islink(top):
-        return True
+    if os.path.islink(top) or not os.path.isdir(top):
+        return os.path.islink(top)
     return any(e.is_symlink() or e.is_dir() and any(x.is_symlink() for x in os.scandir(e.path)) for e in os.scandir(top))
 
 
 def git_inside(top):
-    """Whether something named .git is under top; so too when a folder there cannot be read."""
+    """Whether something whose name ends in .git is under top; so too when a folder there cannot be read."""
     def fail(e):
         raise e
     try:
-        return any(n == ".git" for _, folders, files in os.walk(top, onerror=fail) for n in folders + files)
+        return any(n.lower().endswith(".git") for _, folders, files in os.walk(top, onerror=fail) for n in folders + files)
     except OSError:
         return True
 
@@ -418,8 +431,11 @@ def remove_old(args):
         no("%s is a link or holds no engine." % path)
     if os.lstat(path).st_uid != os.geteuid():
         no("%s belongs to another user." % path)
-    if os.path.lexists(keep) and link_near(keep):
+    if link_near(keep):
         no("%s is a link or holds one, so it may need %s." % (keep, path))
+    for n in os.listdir(home):
+        if home + "/" + n != path and (os.path.realpath(home + "/" + n) + "/").startswith(os.path.realpath(path) + "/"):
+            no("%s/%s leads into %s." % (home, n, path))
     if version(keep)[0] != 0:
         no("There is no working %s to keep." % keep)
     if git_inside(path):
