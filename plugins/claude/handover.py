@@ -13,7 +13,7 @@ note refuses a text when the engine's privacy scan finds a known shape in it, su
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
 read changes no file. It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks, and the questions, jobs and facts as they are cut in the handover.
-Exit 0: done. 2: refused, or it could not run or print, or read could not read a part; each such part is then named first.
+Exit 0: done. 2: refused, or it could not run, or read could not print or could not read a part; each such part is then named first.
 """
 import fcntl, json, os, re, subprocess, sys, time
 
@@ -155,7 +155,7 @@ def read_job(name):
     if r.returncode not in (0, 1) or r.returncode == 1 and there(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
         raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
     if r.returncode == 0:  # a job begun on a branch of that name works on it: its commits hold the job's gates folder, which the mark does not
-        r = run(["git", "--git-dir", git, "ls-tree", "--name-only", "refs/heads/bridlework-result", "gates"])
+        r = run(["git", "--git-dir", git, "ls-tree", "--name-only", "refs/heads/bridlework-result", "gates"], stderr=subprocess.PIPE)  # git can complain and still answer
         if r.returncode != 0:
             raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
         if not r.stdout:
@@ -172,7 +172,8 @@ def placed(log):
     if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet, or a folder that may not be looked at, which replay names
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
-    if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
+    # No commit yet: no ref, and git can name the branch. For a branch file that git cannot read show-ref prints a line; a branch that may not be looked at git does not name.
+    if not run(git + ["show-ref", "--head"]).stdout and run(git + ["symbolic-ref", "-q", "HEAD"]).returncode == 0:
         return []
     r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
     if r.returncode not in (0, 1) or r.stderr:

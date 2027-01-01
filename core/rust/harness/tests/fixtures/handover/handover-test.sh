@@ -167,6 +167,9 @@ git -C "$A" checkout -q -b bridlework-result; python3 "$J" new second --repo "$A
 ho write; is a-job-begun-on-a-branch-named-result active_tickets "say-hello: Do say-hello, höflich; second: Do second"; rm -rf "$B/second"
 m="$B/passed-one/work/.git/refs/heads"; chmod 000 "$m"; bad a-mark-that-may-not-be-looked-at "Permission denied"; chmod 755 "$m"
 b=$(git -C "$B/passed-one/work" rev-parse "bridlework-result^{tree}"); b="$B/passed-one/work/.git/objects/${b:0:2}/${b:2}"; mv "$b" "$T/b"; bad a-mark-whose-files-git-has-lost "the work copy of"; mv "$T/b" "$b"
+b="$B/passed-one/work/.git/objects/info/alternates"; echo "$T/nowhere" >"$b"; ho write; want a-passed-job-where-git-complains 0 "open jobs: 1,"; rm "$b"
+m="$N/.git/refs/heads"; chmod 000 "$m"; bad branches-of-the-notes-that-may-not-be-looked-at "git cannot read"; chmod 755 "$m"
+ngit branch -q -D side; ngit branch -m deep/er; chmod 000 "$m/deep"; bad a-branch-in-a-folder-that-may-not-be-looked-at "git cannot read"; chmod 755 "$m/deep"; ngit branch -m main
 mv "$N/log.md" "$T/log"; mv "$N/.git" "$T/git"; bad a-log-and-a-repo-that-are-gone "log.md is gone"; [[ "$o" == *"git cannot read"* ]]; ok both-are-named $?
 echo x >"$N/log.md"; bad a-bad-first-line-and-no-repo "line 1 of"; [[ "$o" == *"git cannot read"* ]]; ok both-are-named-too $?; : >"$N/log.md"; echo x >"$N/.git"; bad an-empty-log-and-a-damaged-repo "git cannot read"; rm "$N/.git"; cp "$T/log" "$N/log.md"; mv "$T/git" "$N/.git"
 mv "$N" "$T/notes"; mkdir "$N"; echo page >"$N/notes.md"; ho read; want read-with-a-page-and-no-log-yet 0 "Asks: 0"; ho write; ho write; want a-second-write-with-nothing-noted 0 "facts=0"; ho note ask x; want a-note-after-a-write-with-nothing-noted 0 "Noted ask a1."
