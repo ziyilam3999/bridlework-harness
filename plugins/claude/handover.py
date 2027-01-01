@@ -5,7 +5,7 @@
   python3 handover.py note answer <question> "<one line>"     answer an open question, such as q1, and close it
   python3 handover.py note open <fact> "<one line>"           leave a fact, such as f1, open: say why it is on no page
   python3 handover.py write [--late]                          write the handover, ~/bridlework-notes/handover.json
-  python3 handover.py read                                    print the asks and what is open now, with or without a handover
+  python3 handover.py read                                    print the asks, what is open now and the facts on a page, with or without a handover
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
@@ -13,7 +13,7 @@ note refuses a text when the engine's privacy scan finds a known shape in it, su
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
 read changes no file. It prints each fact with its words, the placed ones last and with their pages; it cuts no row.
-It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks, and the questions, jobs and facts as they are cut in the handover.
+It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks and of facts, and the questions, jobs and facts on no page as they are cut in the handover.
 Exit 0: done. 2: refused, or it could not run, or read could not print or could not read a part; each such part is then named first.
 """
 import fcntl, json, os, re, subprocess, sys, time
@@ -179,7 +179,7 @@ def placed(log):
     r = run(git + ["grep", "-a", "-z", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
     if r.returncode not in (0, 1) or r.stderr:
         raise No("git cannot read a last commit of %s." % NOTES)
-    pages, out = {}, r.stdout  # HEAD:<page>, a zero byte, <line>, a line end; a page name may hold a line end, a line a zero byte
+    pages, out = {}, r.stdout  # HEAD:<page>, a zero byte, <line>, a line end; the user's git settings can put numbers, each with a zero byte, before <line>; a page name may hold a line end, a line a zero byte
     while out:
         name, _, out = out.partition(b"\0")
         line, _, out = out.partition(b"\n")
@@ -190,7 +190,7 @@ def placed(log):
 
 
 def state():
-    """What is open now, from the log, the last commit and the job folders; what could not be read is in "damaged"."""
+    """The asks, the facts on a page and what is open now, from the log, the last commit and the job folders; what could not be read is in "damaged"."""
     log, jobs, damaged = {k: {} for k in KINDS}, {}, []
 
     def part(do):
@@ -262,7 +262,7 @@ def write(late):
 
 
 def read():
-    """Prints the asks, what is open now, and where the handover says otherwise."""
+    """Prints the asks, what is open now, the facts on a page, and where the handover says otherwise."""
     if not sys.stdout:
         raise No("the output is closed, so nothing can be printed.")
     s, old, end = state(), None, []

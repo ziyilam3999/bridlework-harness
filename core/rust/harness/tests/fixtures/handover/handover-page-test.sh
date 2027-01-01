@@ -36,7 +36,7 @@ run "$(block 5)"; has read 0 $'Facts not seen on a page: 0\nOpen jobs: 1\n  fix-
 [[ "$o" != *DIFFERS* ]]; ok no-differs-right-after-write $?
 o=$("$HOME/bridlework/bin/harness" session packet-resume --packet "$HOME/bridlework-notes/handover.json" --repo "$T/repo" --gate x 2>&1); rc=$?; has packet-resume-does-not-take-it 3 'git_state'
 run "$(block 2)"; has the-answer 0 'Noted answer q1.'
-run "$(block 5)"; has the-answer-closes-it-and-differs-shows 0 $'Open questions: 0\nAsks: 1\n  a1: Make the greeting say hello\nFacts on a page: 2\n'; [[ "$o" == *$'\nDIFFERS blockers'* ]]; ok differs-names-the-questions $?
+run "$(block 5)"; has the-answer-closes-it-and-differs-shows 0 $'Open questions: 0\nAsks: 1\n  a1: Make the greeting say hello\nFacts on a page: 2\n  f1: The greeting is in src/greeting.txt (on notes.md)\n  f2: The user wants small commits (on notes.md)\nDIFFERS blockers'
 run "$H note fact 'third'; echo '- third [f3]' >>~/bridlework-notes/notes.md"; run "$H write --late"; has late-with-a-fact-on-no-page 0 'Handover written LATE'; [[ "$o" == *'nowhere=1'* ]]; ok a-page-not-committed-again-does-not-count $?
 run "$H read"; has read-says-late 0 'The handover was written late.'; [[ "$o" != *DIFFERS* ]]; ok the-next-write-ends-differs $?
 run "$(sed -n 1p <<<"$inline" | sed 's/f2/f3/')"; has the-open-line 0 'Noted open f3.'
