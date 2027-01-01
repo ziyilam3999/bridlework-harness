@@ -419,7 +419,7 @@ def list_old(home, keep):
 
 
 def look_at_old(home, keep, path):
-    """Refuses a path that is not an old folder of this home, or one that may still be needed."""
+    """Refuses a path that is not an old folder of this home, and an old folder that fails one of the looks below."""
     # The words as typed: a slash at the end, /../ or another folder does not match.
     if path not in [home + "/" + n for n in os.listdir(home) if re.fullmatch(r"bridlework\.old(-[0-9]{14})?", n)]:
         raise No("%s is not the path of an old bridlework folder: ~/bridlework.old or ~/bridlework.old-<14 digits>, written out in full, with no slash at its end." % path)
