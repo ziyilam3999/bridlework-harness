@@ -8,9 +8,9 @@
 
 The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by this program, the pages are yours.
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
-A text is refused when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
-A fact is placed when a page (*.md, but not log.md) of the last commit holds its number in square brackets, such as [f1].
-write is refused while a fact is neither placed nor left open, or a job, the log or the repo cannot be read; --late writes all the same and says so.
+note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
+A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
+write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
 Exit 0: done. 2: refused, or it could not run.
 """
 import fcntl, json, os, re, subprocess, sys, time
@@ -40,7 +40,7 @@ def run(args, env=ENV, **kw):
     if "input" not in kw:
         kw["stdin"] = subprocess.DEVNULL
     try:
-        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, **kw)
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=kw.pop("stderr", subprocess.STDOUT), env=env, **kw)
     except OSError as e:
         return subprocess.CompletedProcess(args, 127, str(e).encode("utf-8", "replace"))
 
@@ -128,7 +128,7 @@ def note(kind, words):
 
 
 def read_job(name):
-    """The line of a job of job.py; None when its work copy holds the mark of a passed job."""
+    """The line of a job of job.py, or that the scan stopped it; None when its work copy holds the mark of a passed job."""
     d = os.path.join(JOBS, name)
     try:
         if not os.path.isfile(os.path.join(d, "job.json")):  # a pipe would hold the call
@@ -138,10 +138,11 @@ def read_job(name):
         (name + line).encode("utf-8")  # half a character is refused
         if not line.strip() or CONTROL.search(name):
             raise ValueError
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise No("%r is no job that can be read: its name or its job.json is not as job.py makes it. Mend it or move it away." % d)
-    r = run(["git", "--git-dir", os.path.join(d, "work", ".git"), "show-ref", "--verify", "-q", "refs/heads/bridlework-result"])
-    if r.returncode not in (0, 1):
+    git = os.path.join(d, "work", ".git")
+    r = run(["git", "--git-dir", git, "show-ref", "--verify", "-q", "refs/heads/bridlework-result"])
+    if r.returncode not in (0, 1) or r.returncode == 1 and os.path.lexists(os.path.join(git, "refs", "heads", "bridlework-result")):  # git takes an empty or torn mark for none
         raise No("the work copy of %s cannot be read. Mend it or move the job away." % d)
     if r.returncode == 0:
         return None
@@ -153,15 +154,15 @@ def read_job(name):
 
 
 def placed(facts):
-    """Those of the facts whose number stands on a page of the last commit of the notes repo."""
-    if not os.path.lexists(os.path.join(NOTES, ".git")):
+    """Those of the facts whose [number] stands on a page of the last commit of the notes repo."""
+    if not facts and not os.path.lexists(os.path.join(NOTES, ".git")):
         return []
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
     if not run(git + ["show-ref", "--head"]).stdout:  # no commit yet; for a branch file that git cannot read it prints a line
         return []
-    r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"])
-    if r.returncode not in (0, 1):
-        raise No("git cannot read the last commit of %s." % NOTES)
+    r = run(git + ["grep", "-a", "-h", "--no-color", "-F", "-e", "[f", "HEAD", "--", "*.md", ":(exclude)log.md"], stderr=subprocess.PIPE)
+    if r.returncode not in (0, 1) or r.stderr:
+        raise No("git cannot read a last commit of %s." % NOTES)
     return [f for f in facts if ("[%s]" % f).encode() in r.stdout]
 
 
@@ -172,8 +173,8 @@ def state():
     def part(do):
         try:
             return do()
-        except (No, OSError, ValueError) as e:
-            damaged.append(" ".join(str(e).replace(HOME, "~").split()))
+        except (No, OSError) as e:
+            damaged.append(str(e).replace(HOME, "~"))
 
     part(lambda: replay(log))
     on = part(lambda: placed(log["fact"])) or []
@@ -184,11 +185,11 @@ def state():
     facts = {n: t for n, t in log["fact"].items() if n not in on}
     return {"asks": log["ask"], "questions": {n: t for n, t in log["question"].items() if n not in log["answer"]}, "jobs": jobs, "damaged": damaged,
             "nowhere": [n for n in facts if n not in log["open"]], "facts": len(log["fact"]),
-            "open": {n: "%s (%s)" % (t, "left open: " + log["open"][n] if n in log["open"] else "on no page of the last commit") for n, t in facts.items()}}
+            "open": {n: "%s (%s)" % (t, "left open: " + log["open"][n] if n in log["open"] else "not seen on a page of the last commit") for n, t in facts.items()}}
 
 
 def fields(s):
-    """The 16 text fields of the engine's handover packet."""
+    """The engine's handover packet: v and 16 text fields."""
     def cut(rows):
         text = "; ".join(rows) or "none"
         return text if len(text) <= CUT else "%s ... cut here, %d characters in all" % (text[:CUT], len(text))
@@ -201,14 +202,14 @@ def fields(s):
     counts = "facts=%d placed=%d open=%d" % (s["facts"], s["facts"] - len(s["open"]), len(s["open"]) - len(s["nowhere"]))
     d["wiki_pages"] = cut([counts + (" nowhere=%d" % len(s["nowhere"]) if s["nowhere"] else "")] + ["%s: %s" % f for f in s["open"].items()])
     d["verification"] = cut("could not be read: " + t for t in s["damaged"])
-    d["next_action"] = "look at the open jobs and questions, then put the open facts on a page and commit it"
+    d["next_action"] = "look at the open jobs, questions and facts, and at what could not be read"
     return d
 
 
 def check(path):
     r = run([ENGINE, "session", "packet-check", "--packet", path])
     if r.returncode != 0:
-        raise No("%s is not a whole handover: %s" % (path, r.stdout.decode("utf-8", "replace").strip()))
+        raise No("%s did not pass packet-check: %s" % (path, r.stdout.decode("utf-8", "replace").strip()))
 
 
 def write(late):
@@ -222,7 +223,7 @@ def write(late):
     d = fields(s)
     if late:
         d["review_status"] = "late: written with --late"
-    if os.path.lexists(PACKET + ".new"):  # of a call that was killed
+    if os.path.lexists(PACKET + ".new"):  # of a call that was killed or refused
         os.unlink(PACKET + ".new")
     with open(PACKET + ".new", "x", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=1)
@@ -236,7 +237,8 @@ def write(late):
 
 def main():
     args = sys.argv[1:]
-    sys.stdout.reconfigure(encoding="utf-8")
+    if sys.stdout:  # None when the caller closed it
+        sys.stdout.reconfigure(encoding="utf-8")
     if args[-1:] in (["-h"], ["--help"]) and args[:-1] in ([], ["note"], ["write"]):
         print(__doc__.strip())
         return 0

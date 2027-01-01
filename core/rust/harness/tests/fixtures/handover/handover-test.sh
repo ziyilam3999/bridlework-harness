@@ -46,7 +46,7 @@ ho note fact "mail $M"; want the-refusal-names-the-class 2 "text:email"
 ho note answer "$K" x; [ "$rc" = 2 ] && [[ "$o" != *"$K"* ]]; ok a-key-as-the-number-is-not-shown $?
 # hidden <arm> <words the output holds> <words of a call>: the call is refused, and a key typed in it is not shown.
 hidden() { local a=$1 w=$2; shift 2; ho "$@"; [ "$rc" = 2 ] && [[ "$o" == "Stopped: "*"$w"* && "$o" != *"$K"* ]]; ok "$a" $?; }
-H="--help lists them."; hidden a-key-as-the-verb "$H" "$K"; hidden a-key-as-the-kind "$H" note "the key is $K"; hidden a-key-as-an-option "one text, in quotes" note fact x "--key=$K"; hidden no-words "$H"; hidden no-text "$H" note fact; hidden a-wrong-verb "$H" "$K" fact x; hidden a-wrong-kind "$H" note "$K" x; hidden a-dash-text-alone "$H" "-host is down"; hidden a-word-behind-write "$H" write "$K"; hidden late-twice "$H" write --late --late; hidden help-as-the-text "$H" note fact --help
+H="--help lists them."; hidden a-key-as-the-verb "$H" "$K"; hidden a-key-as-the-kind "$H" note "the key is $K"; hidden a-key-as-an-option "one text, in quotes" note fact x "--key=$K"; hidden no-words "$H"; hidden no-text "$H" note fact; hidden a-wrong-verb "$H" "$K" fact x; hidden a-wrong-kind "$H" note "$K" x; hidden a-dash-text-alone "$H" "-host is down"; hidden a-word-behind-write "$H" write "$K"; hidden late-twice "$H" write --late --late; hidden help-as-the-text "$H" note fact --help; hidden h-as-the-text "$H" note fact -h
 for k in ask question fact "answer q2" "open f1"; do
   hidden "blank-${k% *}" "one line, not blank" note $k " "; hidden "tab-${k% *}" "one line, not blank" note $k "$K"$'\tb'; hidden "two-texts-${k% *}" "one text, in quotes" note $k "$K" "$K"; done
 ho note fact "it is in /home/""someone/x"; want a-home-path-is-refused 2 "privacy scan did not"; ho note fact $'a\xffb'; want a-text-not-utf-8 2 "Stopped:"
@@ -104,9 +104,10 @@ is() { o=$(field "$2"); [ "$o" = "$3" ]; ok "$1" $?; }
 ngit() { git -C "$N" "$@" >/dev/null; }
 ho write; want a-fact-on-no-page-is-refused 2 "commit: f1, f3, f4."; [ ! -e "$H" ]; ok a-refused-write-writes-nothing $?
 git config --global user.name tester; git config --global user.email tester; git config --global --unset commit.gpgsign; git config --global --unset core.excludesFile
-printf '[f1] greeting\nf3 bare, [f31] and [f42] longer\n' >"$N/notes.md"; mkdir "$N/more"; echo "[f4] more" >"$N/more/page.md"; echo "[f3]" >"$N/more/page.txt"
+echo plain >"$N/notes.md"; ngit add notes.md; ngit commit -m plain
+printf '[f1] greeting\nf3 bare, [f31] and [f42] longer\n' >"$N/notes.md"; mkdir "$N/more"; echo "[f4] more" >"$N/more/log.md"; echo "[f3]" >"$N/more/page.txt"; echo "[f" >"$N/more/[f3].md"; git config --global color.ui always
 ho write; want an-uncommitted-page-does-not-count 2 "commit: f1, f3, f4."
-ho note question "Ship it, as [f3] says?"; ngit add log.md notes.md more/page.txt; ngit commit -m pages
+ho note question "Ship it, as [f3] says?"; ngit add log.md notes.md more/page.txt "more/[f3].md"; ngit commit -m pages
 ho write; want only-a-page-of-the-commit-counts 2 "commit: f3, f4."
 echo "[f3]" >>"$N/notes.md"; ngit add notes.md; ho write; want a-staged-change-does-not-count 2 "commit: f3, f4."; ngit checkout -q HEAD -- notes.md
 ngit checkout -q -b side; ngit add more; ngit commit -m side; ngit checkout -q -; ho write; want a-page-of-another-branch-does-not-count 2 "commit: f3, f4."; ngit merge -q side
@@ -117,24 +118,29 @@ echo two >"$B/passed-one/work/a.txt"; python3 "$J" check passed-one >/dev/null 2
 mkdir "$B/.new-x"; ho write --late; want late-writes-and-says-so 0 "Handover written LATE"
 is the-open-job-alone-is-named active_tickets "say-hello: Do say-hello, höflich"
 is the-open-questions-alone-are-named blockers "q2: And the file?; q3: Ship it, as [f3] says?"
-is the-facts-are-counted wiki_pages "facts=4 placed=2 open=1 nowhere=1; f2: The tests take a minute (left open: still not sure); f3: theirs (on no page of the last commit)"
-is late-is-said-in-the-handover review_status "late: written with --late"; is nothing-was-damaged verification none
+is the-facts-are-counted wiki_pages "facts=4 placed=2 open=1 nowhere=1; f2: The tests take a minute (left open: still not sure); f3: theirs (not seen on a page of the last commit)"
+is the-asks-are-counted objective "asks noted in log.md: 2"; is late-is-said-in-the-handover review_status "late: written with --late"; is nothing-was-damaged verification none
 o=$("$HOME/bridlework/bin/harness" session packet-check --packet "$H" 2>&1); rc=$?; want the-handover-passes-packet-check 0 "of=16"
 ho note open f3 "too early"; ho note open f3 "not mine to say"; ho write; want placed-and-left-open-writes 0 "facts=4 placed=2 open=2"
-is not-late review_status none; [[ "$(field wiki_pages)" == *"left open: not mine to say)" ]]; ok the-last-reason-counts $?
+is not-late review_status none; [[ "$(field wiki_pages)" == "facts=4 placed=2 open=2; "*"left open: not mine to say)" ]]; ok the-last-reason-counts $?
 printf '[f3] \xff\0\n' >>"$N/notes.md"; ngit add notes.md; ngit commit -m f3; ho write; want a-placed-fact-is-not-open 0 "facts=4 placed=3 open=1"
 # A field of 3000 characters is whole, one more is cut.
 size=$((3000 - $(field blockers | wc -c) - 6)); cp "$N/log.md" "$T/log"
 ho note question "$(printf "%0${size}d" 0)"; ho write; [ "$(field blockers | wc -c | tr -d ' ')" = 3000 ] && [[ "$(field blockers)" != *cut* ]]; ok a-field-of-3000-is-whole $?
 cp "$T/log" "$N/log.md"; ho note question "$(printf "%0$((size + 1))d" 0)"; ho write; want a-long-field-is-no-refusal 0 "Handover written"
-[[ "$(field blockers)" == *"0 ... cut here, 3001 characters in all" ]]; ok a-field-of-3001-is-cut $?; cp "$T/log" "$N/log.md"
-o=$(PYTHONIOENCODING=ascii python3 "$P" write 2>&1); rc=$?; want write-with-another-text-encoding 0 "f hé"
-cp "$H" "$T/good"; mv "$HOME/bridlework/bin/harness" "$T/off"; ln -s "$T/good" "$H.new"; ho write; want a-handover-that-is-not-judged 2 "is not a whole handover"
+[[ "$(field blockers)" == *"0 ... cut here, 3001 characters in all" && "$(field blockers | wc -c)" -eq 3037 ]]; ok a-field-of-3001-is-cut $?; cp "$T/log" "$N/log.md"
+w=$(printf '\360\237\230\200%.0s' {1..3000}); ho note question "$w"; ho note fact "$w"; ho write --late; want two-long-fields-of-wide-characters 0 "Handover written"; cp "$T/log" "$N/log.md"
+# From Python 3.10 on, a file opened with no encoding named is an error here.
+o=$(PYTHONIOENCODING=ascii python3 -X warn_default_encoding -W error::EncodingWarning "$P" write 2>&1); rc=$?; want write-with-another-text-encoding 0 "f hé"
+rm "$H"; o=$(python3 "$P" write 2>&1 >&-); rc=$?; want write-with-a-closed-output 0 ""; [ -f "$H" ]; ok the-handover-is-there $?
+cp "$H" "$T/good"; mv "$HOME/bridlework/bin/harness" "$T/off"; ln -s "$T/good" "$H.new"; ho write; want a-handover-that-is-not-judged 2 "did not pass packet-check"
 cmp -s "$T/good" "$H"; ok the-old-handover-stays $?; mv "$T/off" "$HOME/bridlework/bin/harness"
 # bad <arm> <words>: write refuses and names it, --late writes and says it in the handover, without the home folder's path.
 bad() { cp "$H" "$T/h"; ho write; want "$1" 2 "$2"; cmp -s "$T/h" "$H"; ok "$1-leaves-the-old-one" $?; ho write --late; o="$o $(field verification)"; [ "$rc" = 0 ] && [[ "$o" == *"could not be read: "*"$2"*"$2"* && "$(field verification)" != *"$HOME"* ]]; ok "$1-late" $?; }
+m="$B/passed-one/work/.git/refs/heads/bridlework-result"; cp "$m" "$T/m"; : >"$m"; bad an-empty-mark-of-a-passed-job "the work copy of"; cp "$T/m" "$m"
 mkdir "$B/torn"; bad a-job-folder-with-no-job "bridlework-jobs/torn' is no job"
 for s in '' '{' '[]' '{}' '{"job":7}' '{"job":" "}' '{"job":"\ud800"}'; do echo "$s" >"$B/torn/job.json"; bad "a-damaged-job-[$s]" "bridlework-jobs/torn' is no job"; done
+printf '%01000000d' 0 | tr 0 '[' >"$B/torn/job.json"; bad a-job-json-of-many-brackets "bridlework-jobs/torn' is no job"
 echo '{"job":"x"}' >"$B/torn/job.json"; bad a-job-with-no-work-copy "the work copy of"
 rm "$B/torn/job.json"; mkfifo "$B/torn/job.json"; bad a-pipe-as-job-json "bridlework-jobs/torn' is no job"
 is the-other-job-is-still-named active_tickets "say-hello: Do say-hello, höflich"; rm -r "$B/torn"
@@ -143,7 +149,8 @@ echo '{"job":"-a\u2028b\u0085c"}' >"$B/-b/job.json"; ho write; is a-job-line-is-
 echo x >"$B/file"; bad a-file-among-the-jobs "file' is no job"; rm "$B/file"
 mv "$B" "$T/jobs"; ln -s "$T/nowhere" "$B"; bad a-job-folder-that-is-a-broken-link "bridlework-jobs"; rm "$B"; mv "$T/jobs" "$B"
 echo x >>"$N/log.md"; bad a-damaged-log "line 15 of"; [[ "$(field blockers)" == "q2: "* ]]; ok what-stands-before-the-bad-line-is-kept $?; cp "$T/log" "$N/log.md"
-mv "$N/.git" "$T/git"; mkdir "$N/.git"; git init -q "$HOME"; bad a-damaged-repo "git cannot read"; rm -r "$N/.git" "$HOME/.git"; mv "$T/git" "$N/.git"
+mv "$N/.git" "$T/git"; mkdir "$N/.git"; git init -q "$HOME"; bad a-damaged-repo "git cannot read"; rm -r "$N/.git" "$HOME/.git"; bad a-repo-that-is-gone "git cannot read"; mv "$T/git" "$N/.git"
+b=$(git -C "$N" rev-parse "HEAD:more/[f3].md"); b="$N/.git/objects/${b:0:2}/${b:2}"; mv "$b" "$T/b"; bad a-page-git-has-lost "git cannot read"; mv "$T/b" "$b"
 b="$N/.git/$(git -C "$N" symbolic-ref HEAD)"; cp "$b" "$T/b"; : >"$b"; bad an-empty-branch-file "git cannot read"; cp "$T/b" "$b"
 sed "s/Do say-hello/Mail $M/" "$B/say-hello/job.json" >"$T/j"; cp "$B/say-hello/job.json" "$T/j0"; cp "$T/j" "$B/say-hello/job.json"; ho write; is a-job-line-with-a-mail-address active_tickets "say-hello: (its line did not pass the privacy scan)"; cp "$T/j0" "$B/say-hello/job.json"
 # A stand-in for a note holds the folder and adds q4 after two seconds; then eight writes at once.
