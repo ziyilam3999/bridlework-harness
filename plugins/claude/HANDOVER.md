@@ -26,8 +26,8 @@ python3 ~/bridlework/plugins/claude/handover.py note answer q1 'No, only the gre
 
 Before you hand over, look back once from the start of your session for asks, questions and facts you did not note, and note
 them. Then write each fact on a page: `~/bridlework-notes/notes.md`, or another `.md` file in that folder, not `log.md`.
-Write the fact in plain words with its number in square brackets, such as `[f1]`. It counts only when that number stands on a
-page of the last commit. The program commits nothing: commit the pages and `log.md` yourself, not `handover.json`.
+Write it in plain words with its number in square brackets, such as `[f1]`. In the block below put your user's own facts and
+numbers, not these two. A fact counts when its number is on a page of the last commit. Commit pages and `log.md`, not `handover.json`.
 No `~/bridlework-notes/.git`, and `log.md` empty or not there: nothing was noted yet, skip the next block.
 
 ```sh
@@ -54,8 +54,8 @@ Only in an emergency, such as a session about to end: `write --late` writes in s
 stops too, commit the pages and `log.md` and tell your user the same sentence: `read` also works with no handover.
 
 ## The new session
-The old session has to be finished: if in doubt, ask your user. Run `read`, then open the pages, which hold facts: the
-`.md` files in `~/bridlework-notes` but `log.md`.
+The old session has to be finished: if in doubt, ask your user. Run `read`: it gives each fact, those on a page last and with
+the page's name, and cuts no row (send long output to a file). Then open the pages: the `.md` files in `~/bridlework-notes` but `log.md`.
 
 ```sh
 python3 ~/bridlework/plugins/claude/handover.py read

@@ -186,7 +186,11 @@ Open questions: 2
   q3: Ship it, as [f3] says?
 Asks: 2
   a1: Make the greeting right
-  a2: Keep the text"
+  a2: Keep the text
+Facts on a page: 3
+  f1: The greeting file is a.txt (on notes.md)
+  f3: theirs (on notes.md)
+  f4: mine (on more/log.md)"
 all() { find "$HOME" -exec ls -dlTi {} + 2>/dev/null || find "$HOME" -exec ls -dli --time-style=full-iso {} +; }
 a=$(all); ho read; [ "$rc" = 0 ] && [ "$o" = "$L" ]; ok read-of-a-handover-that-still-holds $?; [ "$a" = "$(all)" ]; ok read-changes-no-file $?
 o=$(PYTHONIOENCODING=ascii python3 -X warn_default_encoding -W error::EncodingWarning "$P" read 2>&1); rc=$?; [ "$rc" = 0 ] && [[ "$o" == *"$L" ]]; ok read-with-another-text-encoding $?
@@ -210,6 +214,26 @@ rm "$H"; ho read; want read-with-no-handover 0 "  f5: A later fact"; want read-s
 chmod 000 "$N"; ho read; want read-with-notes-that-may-not-be-looked-at 2 "denied: '~/bridlework-notes/handover.json'"; chmod 755 "$N"
 mv "$N" "$T/notes"; ho read; want read-with-no-notes 0 "Facts not seen on a page: 0"; [ ! -e "$N" ]; ok read-makes-no-notes $?
 ln -s "$T/nowhere" "$N"; ho read; want read-with-notes-that-are-a-broken-link 2 "COULD NOT BE READ"; rm "$N"; mv "$T/notes" "$N"
+
+# The facts on a page: each with its words and every page of the last commit that holds its number.
+rm -rf "$N" "$B"; ho read; want read-with-no-fact 0 "Facts on a page: 0"
+for i in 1 2 3 4 5 6 7 8 9 10 11; do ho note fact "words $i"; done; ho note question "f11?"; ho note answer q1 "[f11] words 11"
+echo '[f11]' >>"$N/log.md.bak"; printf '[f1] [f1]\n[f1]\n' >"$N/notes.md"; printf '[f1] [f10]\0\n' >"$N/Grüße \"a b\".md"; echo '[f2]' >"$N/gone.md"; echo '[f10]' >"$N/t:en.md"; echo '[f3]' >"$N/"$'line\nend.md'
+ngit add -- '*.md'; ngit update-index --add --cacheinfo "100644,$(git -C "$N" rev-parse :gone.md),"$'\xff.md'; ngit commit -m facts; rm "$N/gone.md"; git config --global grep.lineNumber true
+ho read; [ "$rc" = 0 ] && [[ "$o" == *'Facts on a page: 4
+  f1: words 1 (on Grüße "a b".md, notes.md)
+  f2: words 2 (on gone.md, �.md)
+  f3: words 3 (on line end.md)
+  f10: words 10 (on Grüße "a b".md, t:en.md)
+There is no'* ]]; ok read-names-each-fact-on-a-page-and-its-pages $?
+want a-number-in-the-log-alone-is-no-page 0 "  f11: words 11 (not seen on a page"
+ngit rm -q --cached gone.md $'\xff.md'; ngit commit -m gone; ho read; want a-page-deleted-and-committed-holds-no-fact 0 "  f2: words 2 (not seen"
+long=$(printf '%04000d' 7); for i in 12 13; do ho note fact "$long"; echo "[f$i]" >>"$N/notes.md"; done; for ((i = 14; i <= 200; i++)); do echo "$S fact f$i x" >>"$N/log.md"; echo "[f$i]" >>"$N/notes.md"; done; ngit add notes.md; ngit commit -m long
+ho read; [[ "$o" == *"  f12: $long (on notes.md)"*"  f13: $long (on notes.md)"* && "$o" != *"cut here"* && "$o" == *"Facts on a page: 192"* && "$(grep -c '^  f[0-9]*: .* (on ' <<<"$o")" = 192 ]]; ok read-cuts-no-fact $?
+# A handover.json as 0.1.2 wrote it, of two facts, one placed and one left open.
+rm -rf "$N"; mkdir "$N"; git init -q "$N"; printf '%s %s\n' $S 'fact f1 kept on a page' $S 'fact f2 kept off' $S 'open f2 not mine' >"$N/log.md"; echo '[f1] kept' >"$N/notes.md"; ngit add log.md notes.md; ngit commit -m old
+echo '{"objective": "asks noted in log.md: 0", "focus_groups": "none", "active_tickets": "none", "acceptance_criteria": "none", "completed_work": "none", "decisions": "none", "constraints": "none", "blockers": "none", "do_not_repeat": "none", "wiki_pages": "facts=2 placed=1 open=1; f2: kept off (left open: not mine)", "controls": "none", "git_state": "none", "verification": "none", "review_status": "none", "main_plan": "none", "next_action": "run handover.py read; look at the open jobs, questions and facts, and at what could not be read", "v": 1}' >"$H"
+ho read; [ "$rc" = 0 ] && [[ "$o" == *"  f1: kept on a page (on notes.md)"* && "$o" != *DIFFERS* && "$o" != *COULD* ]]; ok a-handover-of-0.1.2-is-read $?
 
 echo "handover-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
