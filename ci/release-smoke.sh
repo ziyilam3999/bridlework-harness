@@ -29,7 +29,7 @@ FIXTURE_CLASSES = {"credential", "session-link", "synthetic-test"}
 DEBUG_PROGRAM_CLASSES = {"session-link", "synthetic-test"}
 TOKEN = "zzfixturetoken"
 LIST = TOKEN + "\n# sentinel-release-smoke-q9\n"
-TAG = "v0.1.1"
+TAG = "v0.1.2"
 PUSH_ONLY = "github.event_name == 'push'"      # the one job condition the driver models
 LINUX = "x86_64-unknown-linux-gnu"
 MAC = "aarch64-apple-darwin"
@@ -221,7 +221,7 @@ def engine_triple(path):
 
 
 def engine_tar_name():
-    return "bridlework-harness-engine-0.1.1-%s.tar.gz" % engine_triple(ENGINE)
+    return "bridlework-harness-engine-0.1.2-%s.tar.gz" % engine_triple(ENGINE)
 
 
 def scan_dist(repo, dist):
@@ -290,7 +290,7 @@ def other_target():
     return LINUX if host == MAC else MAC
 
 
-def script_engine(version="0.1.1", rc=0, signed=True):
+def script_engine(version="0.1.2", rc=0, signed=True):
     return ("#!/bin/sh\n%secho harness %s\nexit %d\n" % ("" if signed else "# unsigned\n", version, rc)).encode()
 
 
@@ -553,7 +553,7 @@ def build_with(repo, extras):
 
 
 def tar_name(t):
-    return "bridlework-harness-engine-0.1.1-%s.tar.gz" % t
+    return "bridlework-harness-engine-0.1.2-%s.tar.gz" % t
 
 
 def engine_tar(path, t):
@@ -936,7 +936,7 @@ def arm_planted():
 
 
 def arm_planted_mac():
-    for label, kw in (("wrong-version", {"mac": script_engine("0.1.2")}), ("version-longer", {"mac": script_engine("0.1.1-dev")}),
+    for label, kw in (("wrong-version", {"mac": script_engine("0.1.3")}), ("version-longer", {"mac": script_engine("0.1.2-dev")}),
                       ("does-not-run", {"mac": script_engine(rc=137)}), ("bad-signature", {"mac": script_engine(signed=False)}),
                       ("nothing-built", {"mac": b""})):
         ctx = run_graph(WF, scratch(), **kw)
@@ -952,7 +952,7 @@ def arm_planted_mac():
     ctx = run_graph(WF, scratch(), handed=standin(other) + b"\x00 " + TOKEN.encode() + b" \x00")
     so, se, rc = ctx["out"].get("scan", {}).get("Scan", ("", "", None))
     check("planted-mac-engine-marker-fails-the-scan", rc == 1 and "publish" not in ctx["ran"] and not os.path.exists(ctx["marker"])
-          and TOKEN not in so + se and "engine-0.1.1-%s" % other in se)
+          and TOKEN not in so + se and "engine-0.1.2-%s" % other in se)
 
 
 def arm_rehearsal():
@@ -963,7 +963,7 @@ def arm_rehearsal():
         ctx = rehearse(ref)
         check("planted-rehearsal-%s-scans-and-publishes-nothing" % label, ctx["rc"] == {"mac": 0, "scan": 0} and ctx["ran"] == ["mac", "scan"]
               and not os.path.exists(ctx["marker"]))
-    ctx = rehearse(mac=script_engine("0.1.2"))
+    ctx = rehearse(mac=script_engine("0.1.3"))
     check("planted-rehearsal-wrong-mac-version-fails", ctx["rc"] == {"mac": 1})
     # the skip is read from the file: without the condition the same run reaches the publish step
     p = os.path.join(tempfile.mkdtemp(dir=TMP), "release.yml")
@@ -1001,16 +1001,16 @@ def arm_clean():
     mk = [x for x in mk if x]
     ename = engine_tar_name()
     both = [tar_name(LINUX), tar_name(MAC)]
-    want = "release create %s --repo %s --verify-tag --title %s --notes-file release-notes.md bridlework-harness-claude-plugin-0.1.1.tar.gz %s %s SHA256SUMS" % (TAG, REPO, TAG, both[0], both[1])
+    want = "release create %s --repo %s --verify-tag --title %s --notes-file release-notes.md bridlework-harness-claude-plugin-0.1.2.tar.gz %s %s SHA256SUMS" % (TAG, REPO, TAG, both[0], both[1])
     check("clean-exactly-one-gh-call-with-four-assets", mk == [want])
     if sys.platform.startswith("linux") and os.uname().machine == "x86_64":
-        check("clean-engine-asset-is-linux-x86_64-on-ci", ename == "bridlework-harness-engine-0.1.1-x86_64-unknown-linux-gnu.tar.gz")
+        check("clean-engine-asset-is-linux-x86_64-on-ci", ename == "bridlework-harness-engine-0.1.2-x86_64-unknown-linux-gnu.tar.gz")
     else:
         check("clean-engine-asset-is-linux-x86_64-on-ci", engine_triple(ENGINE) is not None and ename in mk[0])
     rcb, db = build_dist(scratch())
     lines = [l for l in open(os.path.join(db, "SHA256SUMS")).read().split("\n") if l] if rcb == 0 else []
     got = dict(reversed(l.split("  ", 1)) for l in lines)
-    plug = "bridlework-harness-claude-plugin-0.1.1.tar.gz"
+    plug = "bridlework-harness-claude-plugin-0.1.2.tar.gz"
     check("clean-sha256sums-four-lines-naming-both-engines",
           rcb == 0 and len(lines) == 4 and set(got) == {plug, tar_name(LINUX), tar_name(MAC), "release-notes.md"}
           and got.get(ename) == hashlib.sha256(open(os.path.join(db, ename), "rb").read()).hexdigest())
@@ -1052,29 +1052,29 @@ def arm_clean():
     rc0, o0, e0, d0 = build_with(repo, [])
     check("clean-no-extra-engine-prints-dist-files-4-and-the-four-names",
           rc0 == 0 and o0.split("\n") == ["dist_files=4"] + sorted([plug, ename, "SHA256SUMS", "release-notes.md"]) + [""])
-    said = ("# bridlework-harness v0.1.1\n\n"
+    said = ("# bridlework-harness v0.1.2\n\n"
             "bridlework-harness is a plugin for Claude Code and the engine it calls. With the plugin loaded, the edit tools are refused outside "
             "the files listed for the job. The file list does not limit shell commands.\n\n"
-            "Are you an AI, asked to set this up for somebody? Follow this page: https://github.com/ziyilam3999/bridlework-harness/blob/v0.1.1/plugins/claude/AI-SETUP.md\n\n"
-            "By hand, start with the install guide: https://github.com/ziyilam3999/bridlework-harness/blob/v0.1.1/docs/install.md\n\n"
+            "Are you an AI, asked to set this up for somebody? Follow this page: https://github.com/ziyilam3999/bridlework-harness/blob/v0.1.2/plugins/claude/AI-SETUP.md\n\n"
+            "By hand, start with the install guide: https://github.com/ziyilam3999/bridlework-harness/blob/v0.1.2/docs/install.md\n\n"
             "You paste its blocks into a terminal. They download the plugin, the engine for your machine and the source archive of this tag, "
             "check the plugin and the engine against SHA256SUMS, and run a sample job; no Claude account is needed for that. "
             "The downloads are for Linux x86_64 and Macs with Apple silicon. "
             "Do not download the files with a web browser: on a Mac the engine may then be blocked.\n\n"
             "Assets: %s (the plugins/claude bundle at this tag) and %s (the harness engine, built from this tag).\n" % (plug, ename))
     check("clean-no-extra-engine-notes-stay-as-they-were", (open(os.path.join(d0, "release-notes.md")).read() if rc0 == 0 else "") == said)
-    # The notes of 0.1.2: a scratch copy with both versions bumped; its build script skips the plugin check, as the engine is 0.1.1.
+    # The notes of 0.1.3: a scratch copy with both versions bumped; its build script skips the plugin check, as the engine is 0.1.2.
     repo1 = scratch(tag=None)
-    for f, a, b in (("core/rust/harness/Cargo.toml", 'version = "0.1.1"', 'version = "0.1.2"'),
-                    ("plugins/claude/.claude-plugin/plugin.json", '"version": "0.1.1"', '"version": "0.1.2"'),
+    for f, a, b in (("core/rust/harness/Cargo.toml", 'version = "0.1.2"', 'version = "0.1.3"'),
+                    ("plugins/claude/.claude-plugin/plugin.json", '"version": "0.1.2"', '"version": "0.1.3"'),
                     ("ci/release-build.sh", 'if subprocess.run([eng, "plugin", "check"', 'if False and subprocess.run([eng, "plugin", "check"')):
         t = mutate(open(os.path.join(repo1, f), encoding="utf-8").read(), a, b)
         open(os.path.join(repo1, f), "w", encoding="utf-8").write(t)
     commit(repo1)
-    git(repo1, "tag", "v0.1.2")
+    git(repo1, "tag", "v0.1.3")
     d1 = os.path.join(tempfile.mkdtemp(dir=TMP), "dist")
-    rc1 = build_args(repo1, "refs/tags/v0.1.2", d1)[0]
-    check("clean-notes-name-their-own-version", rc1 == 0 and open(os.path.join(d1, "release-notes.md")).read() == said.replace("0.1.1", "0.1.2"))
+    rc1 = build_args(repo1, "refs/tags/v0.1.3", d1)[0]
+    check("clean-notes-name-their-own-version", rc1 == 0 and open(os.path.join(d1, "release-notes.md")).read() == said.replace("0.1.2", "0.1.3"))
     big = [t for t in TARGETS if t != host][0]
     rcb, ob, eb, db = build_with(repo, [write_file(standin(big, MAX_ENGINE))])
     check("clean-extra-engine-of-64-mib-is-taken", rcb == 0
@@ -1096,7 +1096,7 @@ def arm_realbundle():
     check("realbundle-scan-exit-0-on-the-on-disk-files", rc2 == 0)
     after = {f: hashlib.sha256(open(os.path.join(dist, f), "rb").read()).hexdigest() for f in os.listdir(dist)} if rc == 0 else {}
     check("realbundle-scan-did-not-touch-the-files", before == after and len(before) == 5)
-    name = "bridlework-harness-claude-plugin-0.1.1.tar.gz"
+    name = "bridlework-harness-claude-plugin-0.1.2.tar.gz"
     sums = dict(reversed(l.split("  ", 1)) for l in open(os.path.join(dist, "SHA256SUMS")).read().split("\n") if l) if rc == 0 else {}
     check("realbundle-tarball-sha256-matches-SHA256SUMS", sums.get(name) == before.get(name) and name in sums)
     ename = engine_tar_name()
@@ -1182,7 +1182,7 @@ def arm_failclosed():
     odd("tar-not-gzip-at-all", lambda d: open(os.path.join(d, "x.tar.gz"), "wb").write(b"plain"))
 
     # tags
-    for tag, label in (("v0.1", "tag-v0.1"), ("v0.1.1-rc1", "tag-v0.1.1-rc1"), ("v9.9.9", "tag-v9.9.9-not-cargo-version"), ("v01.1.0", "tag-leading-zero")):
+    for tag, label in (("v0.1", "tag-v0.1"), ("v0.1.2-rc1", "tag-v0.1.2-rc1"), ("v9.9.9", "tag-v9.9.9-not-cargo-version"), ("v01.1.0", "tag-leading-zero")):
         repo = scratch(tag=tag)
         rc, o, e, d, _ = step_in(repo, "Build release", ref="refs/tags/" + tag)
         check("failclosed-" + label, rc == 1 and not os.path.exists(os.path.join(d, "SHA256SUMS")))
@@ -1193,7 +1193,7 @@ def arm_failclosed():
     repo = scratch(tag=None)
     pj = os.path.join(repo, "plugins", "claude", ".claude-plugin", "plugin.json")
     t = open(pj).read()
-    open(pj, "w").write(t.replace('"version": "0.1.1"', '"version": "0.1.2"'))
+    open(pj, "w").write(t.replace('"version": "0.1.2"', '"version": "0.1.3"'))
     commit(repo, "drift")
     git(repo, "tag", TAG)
     check("failclosed-plugin-json-version-differs", step_in(repo, "Build release")[0] == 1)
@@ -1258,9 +1258,9 @@ def arm_failclosed():
     rc, marker, _ = publish_in(d4)
     check("failclosed-publish-listed-file-missing", rc != 0 and not marker)
     # engine sets the sum file agrees with, so only the engine rule can refuse them
-    plug = "bridlework-harness-claude-plugin-0.1.1.tar.gz"
+    plug = "bridlework-harness-claude-plugin-0.1.2.tar.gz"
     intel = "x86_64-apple-darwin"
-    newer = lambda t: tar_name(t).replace("0.1.1", "0.1.2")
+    newer = lambda t: tar_name(t).replace("0.1.2", "0.1.3")
     for label, engines in (("three-engine-tarballs", [tar_name(LINUX), tar_name(MAC), tar_name(intel)]), ("linux-engine-only", [tar_name(LINUX)]),
                            ("mac-engine-only", [tar_name(MAC)]), ("intel-mac-for-apple-chip", [tar_name(LINUX), tar_name(intel)]),
                            ("second-mac-for-linux", [tar_name(MAC), tar_name(intel)]), ("two-linux-versions", [tar_name(LINUX), newer(LINUX)]),

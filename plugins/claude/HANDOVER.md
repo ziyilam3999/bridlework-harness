@@ -28,6 +28,7 @@ Before you hand over, look back once from the start of your session for asks, qu
 them. Then write each fact on a page: `~/bridlework-notes/notes.md`, or another `.md` file in that folder, not `log.md`.
 Write the fact in plain words with its number in square brackets, such as `[f1]`. It counts only when that number stands on a
 page of the last commit. The program commits nothing: commit the pages and `log.md` yourself, not `handover.json`.
+No `~/bridlework-notes/.git`: nothing was noted yet, skip the next block.
 
 ```sh
 printf '%s\n' '- The greeting is in src/greeting.txt [f1]' '- The user wants small commits [f2]' >> ~/bridlework-notes/notes.md
@@ -60,7 +61,7 @@ The old session has to be finished: if in doubt, ask your user. Run `read`, then
 python3 ~/bridlework/plugins/claude/handover.py read
 ```
 
-- `COULD NOT BE READ`: lists may be wrong. Mend it, then read again. An empty `log.md` drops the notes: ask your user first.
+- `COULD NOT BE READ`: lists may be wrong. Mend it, then read again, or tell your user. An empty `log.md` drops the notes: ask your user first.
 - `DIFFERS`: something changed after `write`; the line gives both sides. `objective` means the asks, `active_tickets` the jobs,
   `blockers` the questions, `wiki_pages` the facts. In your first `read`, find out what: a late note, a passed job, a part
   not read, a new job, a loss. Later your notes and commits can show so too: no fault; the next `write` ends it.

@@ -1,6 +1,6 @@
 [package]
 name = "harness"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Privacy gate engine for the harness repository"
 license = "Apache-2.0"

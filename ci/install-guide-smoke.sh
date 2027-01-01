@@ -2,8 +2,8 @@
 # Smoke for docs/install.md (ticket 3679). Usage: ci/install-guide-smoke.sh <arm>
 # Arms: static run planted real all (all = static, run, planted)
 # static : the guide's shape (markers, ordered ids, Expected lines, first lines, the uname choice of the engine, no comment or placeholder in a code block) and the README link.
-# run    : builds a scratch repo from the worktree's tracked files, tags v0.1.1, builds the engine and runs ci/release-build.sh into
-#          dist-0.1.1, bumps the scratch copy to 0.1.2, tags, rebuilds and makes dist-0.1.2 (plus git archive sources). Then it runs
+# run    : builds a scratch repo from the worktree's tracked files, tags v0.1.2, builds the engine and runs ci/release-build.sh into
+#          dist-0.1.2, bumps the scratch copy to 0.1.3, tags, rebuilds and makes dist-0.1.3 (plus git archive sources). Then it runs
 #          the guide's own blocks in ONE `sh` (env -i, fresh empty HOME) and asserts each block's Expected: line. Only the right-hand
 #          side of the BASE=, SRC_URL= and SRC_GIT= lines is replaced (the scratch dist, source archive and repo); the uname choice picks the engine.
 #          Last it runs source-build and then overlay to own-done, in a HOME of their own.
@@ -32,7 +32,7 @@ REAL = IDS[:IDS.index("status") + 1]
 AFTER = IDS[IDS.index("overlay"):IDS.index("upgrade-download")]
 DEFAULT_TRIPLE = "x86_64-unknown-linux-gnu"
 TRIPLES = {"Linux:x86_64": DEFAULT_TRIPLE, "Darwin:arm64": "aarch64-apple-darwin"}
-OLD, NEW = "0.1.1", "0.1.2"
+OLD, NEW = "0.1.2", "0.1.3"
 LAST = {}
 oks = 0
 fails = 0
@@ -75,7 +75,7 @@ STEP_RE = re.compile(r"^<!-- step: ([a-z-]+) -->\n```sh\n(.*?)^```\nExpected: ([
 FENCE_ALL_RE = re.compile(r"^```[a-z]*\n(.*?)^```", re.M | re.S)
 RUSTUP = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && . \"$HOME/.cargo/env\"\n"
 SRC_GIT_LINE = "SRC_GIT=https://github.com/ziyilam3999/bridlework-harness.git\n"
-OLD_ENGINE = "<!-- step: old-engine -->\n```sh\nPREFIX=$HOME/bridlework\ntest -x \"$PREFIX/bin/harness\" && \"$PREFIX/bin/harness\" --version\n```\nExpected: exit 0; `harness 0.1.1`\n"
+OLD_ENGINE = "<!-- step: old-engine -->\n```sh\nPREFIX=$HOME/bridlework\ntest -x \"$PREFIX/bin/harness\" && \"$PREFIX/bin/harness\" --version\n```\nExpected: exit 0; `harness 0.1.2`\n"
 
 
 def parse(text):

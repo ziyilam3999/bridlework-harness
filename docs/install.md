@@ -50,7 +50,7 @@ refuses: go to "Build from source".
 
 <!-- step: vars -->
 ```sh
-VERSION=0.1.1
+VERSION=0.1.2
 REPO=ziyilam3999/bridlework-harness
 case "$(uname -s):$(uname -m)" in Linux:x86_64) TRIPLE=x86_64-unknown-linux-gnu ;; Darwin:arm64) TRIPLE=aarch64-apple-darwin ;; *) TRIPLE="" ;; esac
 [ -n "$TRIPLE" ] || ( echo "The download steps know only Linux x86_64 and Mac arm64, not $(uname -s) $(uname -m)." >&2; exit 1 )
@@ -60,7 +60,7 @@ PREFIX=$HOME/bridlework
 sha256() { case "$(uname -s)" in Darwin) shasum -a 256 "$@" ;; *) sha256sum "$@" ;; esac; }
 [ -n "$TRIPLE" ] && echo "$VERSION $TRIPLE"
 ```
-Expected: exit 0; the last output line is `0.1.1 x86_64-unknown-linux-gnu` on Linux and `0.1.1 aarch64-apple-darwin` on a Mac
+Expected: exit 0; the last output line is `0.1.2 x86_64-unknown-linux-gnu` on Linux and `0.1.2 aarch64-apple-darwin` on a Mac
 
 Download the three release assets for this machine, plus the tag's source archive, into a new empty folder. The block stops
 at the first file it cannot fetch whole.
@@ -101,7 +101,7 @@ tar -xzf src.tar.gz --strip-components=1 -C "$PREFIX/src" &&
 "$PREFIX/bin/harness" --version &&
 python3 -c 'import json,sys; print("plugin " + json.load(open(sys.argv[1]))["version"])' "$PREFIX/plugins/claude/.claude-plugin/plugin.json"
 ```
-Expected: exit 0; `harness 0.1.1` and `plugin 0.1.1`
+Expected: exit 0; `harness 0.1.2` and `plugin 0.1.2`
 
 Check that no private settings are present. No `HARNESS_` variable may be set, and the example config must report no repos.
 
@@ -363,16 +363,16 @@ that edit or have `"both_ends":false`; `two` passes already after a first job th
 ## Upgrade
 
 Use this section only when a newer version than the installed one exists. A new terminal window needs two earlier blocks
-first: the vars block (it starts with `VERSION=0.1.1`) and the plugin block (it starts with `W=`).
+first: the vars block (it starts with `VERSION=0.1.2`) and the plugin block (it starts with `W=`).
 
 Install the new version next to the old one, then switch. Your work folder is untouched. Set `VERSION` to the newer tag. To
-come from 0.1.0 to 0.1.1, write `VERSION=0.1.1` in the next block and read 0.1.1 where an `Expected:` line says 0.1.2; the one
+come from 0.1.0 or 0.1.1 to 0.1.2, write `VERSION=0.1.2` in the next block and read 0.1.2 where an `Expected:` line says 0.1.3; the one
 command of [AI-SETUP.md](../plugins/claude/AI-SETUP.md) upgrades too, but it does not make the `$PREFIX/src` that blocks of
 this guide use, and it keeps the old version as `~/bridlework.old-<time>`; section 7 of that page says when and how to remove it.
 
 <!-- step: upgrade-download -->
 ```sh
-VERSION=0.1.2
+VERSION=0.1.3
 BASE=https://github.com/$REPO/releases/download/v$VERSION
 SRC_URL=https://github.com/$REPO/archive/refs/tags/v$VERSION.tar.gz
 DL="$HOME/downloads/$VERSION"
@@ -401,7 +401,7 @@ tar -xzf src.tar.gz --strip-components=1 -C "$NEW/src" &&
 tar -xzf "bridlework-harness-engine-$VERSION-$TRIPLE.tar.gz" --strip-components=1 -C "$NEW/bin" "bridlework-harness-engine-$VERSION-$TRIPLE/harness" &&
 "$NEW/bin/harness" --version
 ```
-Expected: exit 0; `harness 0.1.2`
+Expected: exit 0; `harness 0.1.3`
 
 Switch. `HARNESS_BIN` still points at `$PREFIX/bin/harness`, which is now the new engine. The block moves nothing when
 `$PREFIX.new/bin/harness` is missing or `$PREFIX.old` is there, for example from an earlier
@@ -415,7 +415,7 @@ test -x "$PREFIX.new/bin/harness" && mkdir "$PREFIX.old" && rmdir "$PREFIX.old" 
 mv "$PREFIX" "$PREFIX.old" && mv "$PREFIX.new" "$PREFIX" &&
 "$HARNESS_BIN" --version
 ```
-Expected: exit 0; `harness 0.1.2`
+Expected: exit 0; `harness 0.1.3`
 
 Check the last job of this window with the new engine; in a new window that is the example.
 
