@@ -2560,8 +2560,8 @@ mod tests {
         assert_eq!(held.get(), Some(true), "the lock is held at the step: {:?}", r.stderr);
     }
 
-    /// `keep other-device` for a folder INSIDE an entry, in each of the two walks. `home_dev` cannot reach it (the entry
-    /// top then differs first), so each walk is called alone with a device number the inner folder is not on.
+    /// `keep other-device` for a folder INSIDE an entry, in the keep walk and in the size walk. `home_dev` cannot reach
+    /// it (the entry top then differs first), so each walk is called alone with a device number the folder is not on.
     #[test]
     fn each_quarantine_walk_keeps_a_folder_inside_an_entry_on_another_device() {
         let dir = std::env::temp_dir().join(format!("harness-scratch-unit-{}-{}", std::process::id(), line!()));
@@ -2569,10 +2569,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("inside")).unwrap();
         let home = std::os::unix::fs::MetadataExt::dev(&std::fs::symlink_metadata(&dir).unwrap());
         let keeps = |dev: u64| (super::keep_walk(&dir, dev, &[], 24, 100).reason, super::size_walk(&dir, dev, 100).1);
-        let (here, elsewhere) = (keeps(home), keeps(home.wrapping_add(1)));
+        let (here, elsewhere) = (keeps(home), [home.wrapping_sub(1), home.wrapping_add(1)].map(keeps));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(here, (None, None), "on the entry's own device neither walk keeps it");
-        assert_eq!(elsewhere.0, Some("other-device"), "the keep walk");
-        assert_eq!(elsewhere.1, Some("other-device"), "the size walk");
+        assert_eq!(elsewhere.map(|k| k.0), [Some("other-device"); 2], "the keep walk, a lower and a higher number");
+        assert_eq!(elsewhere.map(|k| k.1), [Some("other-device"); 2], "the size walk, a lower and a higher number");
     }
 }
