@@ -7,7 +7,7 @@ T=$(cd "$(mktemp -d)" && pwd -P) || exit 2
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/a home/bridlework/bin" "$T/a home/bridlework/plugins" "$T/bin" "$T/plain" || exit 2
 cp "$1" "$T/a home/bridlework/bin/harness" && cp -R "$R/plugins/claude" "$T/a home/bridlework/plugins/claude" || exit 2
-export HOME="$T/a home" GIT_CONFIG_NOSYSTEM=1
+export HOME="$T/a home" GIT_CONFIG_NOSYSTEM=1 PYTHONDONTWRITEBYTECODE=1  # the python of macOS keeps its bytecode in HOME
 J="$HOME/bridlework/plugins/claude/job.py" W="$HOME/bridlework-jobs" HOOK="$HOME/bridlework/plugins/claude/path-restriction-hook.sh" pass=0 fail=0 rc=0 o=
 git config --global user.name tester; git config --global user.email tester
 git config --global maintenance.auto false; git config --global gc.auto 0; git config --global gc.autoDetach false; git config --global clone.defaultRemoteName up
@@ -158,5 +158,106 @@ mkdir "$W/torn"; for s in x "{}" null; do echo "$s" >"$W/torn/job.json"; job che
 git config --global commit.cleanup strip; job new s1 --repo "$A" --job "#1 j" --files other.txt src/one.txt --check true --stays-green; want suite-that-is-green 0 "The check passes before the change"
 grep -q '"both_ends": false' "$W/s1/work/gates/s1.json"; ok suite-runs-at-one-end $?
 for f in other.txt src/one.txt; do echo 2 >>"$W/s1/work/$f"; done; git -C "$W/s1/work" commit -q -a -m x; git -C "$W/s1/work" checkout -q HEAD~1 other.txt; job check s1; want suite-stays-green-and-a-file-put-back-is-not-named 0 "PASSED: job s1. Changed: src/one.txt"
+# remove: a job is kept while neither the commit checked out in its repo nor a result merged there holds its work
+M="$T/m"; repo "$M"; echo '*.out' >"$M/.gitignore"; echo 1 >"$M/held.out"; git -C "$M" add -A; git -C "$M" add -f held.out; git -C "$M" commit -q -m more; git -C "$M" tag v "$(git -C "$M" commit-tree "HEAD^{tree}" -m v)"
+job new rm-1 --repo "$M" --job j --files src --check "$C"; want new-says-branch-and-commit 0 "It starts from branch main, commit $(git -C "$M" rev-parse HEAD | cut -c1-12)."
+K="$W/rm-1/work"
+# kept <arm> <words>
+kept() { job remove rm-1; want "$1" 2 "$2"; [ -f "$W/rm-1/job.json" ] && [ -d "$K/src" ]; ok "$1-job-is-there" $?; }
+echo two >"$K/src/one.txt"; kept remove-with-an-edit "src/one.txt is not as in the commit checked out"; git -C "$K" diff --cached --quiet; ok remove-leaves-the-index $?
+git -C "$K" commit -q -a -m w; kept remove-with-a-commit "src/one.txt is not as in"
+git -C "$K" checkout -q HEAD~1 src/one.txt; kept remove-with-a-commit-undone-in-the-files "src/one.txt is not as in"
+git -C "$K" reset -q --mixed HEAD~1; echo n >"$K/src/new"; kept remove-with-a-new-file "src/new is not as in"; mv "$K/src/new" "$T/n1f"
+echo n >"$K/stray"; kept remove-with-a-file-outside-the-list "stray is not as in"; mv "$K/stray" "$T/n2f"
+mkdir "$K/:"; echo n >"$K/:/src"; kept remove-with-an-odd-name ":/src is not as in"; mv "$K/:" "$T/n4f"
+echo n >"$K/src/a.out"; kept remove-with-an-ignored-file "a listed file that git ignores"
+echo x >"$T/deny"; chmod 0 "$T/deny"; git config --global core.excludesFile "$T/deny"; kept remove-with-an-ignored-file-and-a-warning-of-git "a listed file that git ignores"; git config --global --unset core.excludesFile; git -C "$K" add -N -f src/a.out; kept remove-with-an-ignored-file-named-to-git "a listed file that git ignores"; git -C "$K" reset -q; mv "$K/src/a.out" "$T/n3f"
+echo n >"$K/n.out"; git -C "$K" add -N -f n.out; kept remove-with-an-unlisted-ignored-file-named-to-git "that it ignores or that is gone: n.out"; git -C "$K" update-index --skip-worktree n.out; kept remove-with-such-a-file-and-a-flag "that it ignores or that is gone: n.out"; rm "$K/n.out"; kept remove-with-such-a-file-gone "that it ignores or that is gone: n.out"; git -C "$K" reset -q
+echo n >"$K/plan"; git -C "$K" add -N plan; echo plan >"$K/.git/info/exclude"; kept remove-with-a-file-named-to-git-and-ignored-later "that it ignores or that is gone: plan"; git -C "$K" reset -q; mv "$K/plan" "$T/n8f"
+git -C "$M" rm -q --cached held.out; git -C "$M" commit -q -m h; git -C "$K" rm -q --cached held.out; echo 2 >"$K/held.out"; kept remove-with-an-edit-in-a-file-taken-from-git "that it ignores or that is gone: held.out"; git -C "$M" reset -q HEAD~1; echo 1 >"$K/held.out"; git -C "$K" reset -q
+for f in "$M" "$K"; do echo 1 >"$f/src/b.out"; git -C "$f" add -f src/b.out; done; git -C "$M" commit -q -m b; echo 2 >"$K/src/b.out"; kept remove-with-an-ignored-file-staged-and-edited "src/b.out is not as in"; git -C "$K" reset -q; mv "$K/src/b.out" "$T/n7f"
+git clone -q "$M" "$K/src/nest"; kept remove-with-a-repo-inside "src/nest is not as in the commit checked out"; mv "$K/src/nest" "$T/n9f"
+S=$(git -C "$M" rev-parse HEAD); for f in "$M" "$K"; do git -C "$f" update-index --add --cacheinfo "160000,$S,src/sub"; git -C "$f" commit -q -m sub; done; mkdir "$K/src/sub"; kept remove-with-a-submodule "src/sub is a git submodule"; echo s >"$K/src/one.txt"; kept remove-with-a-submodule-and-an-edit "src/one.txt, src/sub is not as in"; echo one >"$K/src/one.txt"; for f in "$M" "$K"; do git -C "$f" reset -q HEAD~1; done
+echo s >"$K/src/one.txt"; git -C "$K" stash -q; kept remove-with-a-stash "a stash or another branch"; git -C "$K" stash drop -q
+echo s >"$K/src/one.txt"; GIT_SEQUENCE_EDITOR='echo break >' git -C "$K" rebase -q -i --autostash HEAD >/dev/null 2>&1; kept remove-with-a-rebase-under-way ".git/rebase-merge is there"; git -C "$K" rebase --abort >/dev/null 2>&1
+git -C "$K" merge -q --autostash --no-ff --no-commit "$(git -C "$K" commit-tree "HEAD^{tree}" -p HEAD -m m)" >/dev/null 2>&1; kept remove-with-a-merge-under-way ".git/MERGE_AUTOSTASH is there"; git -C "$K" merge --abort; echo one >"$K/src/one.txt"; git -C "$K" merge -q --no-ff --no-commit "$(git -C "$K" commit-tree "HEAD^{tree}" -p HEAD -m m)" >/dev/null 2>&1; kept remove-with-a-merge-and-nothing-put-away ".git/MERGE_HEAD is there"; git -C "$K" merge --abort
+printf 'From x Mon Sep 17 00:00:00 2001\nFrom: t <t>\nSubject: s\n\nx\n' | git -C "$K" am >/dev/null 2>&1; kept remove-with-an-am-under-way ".git/rebase-apply is there"; git -C "$K" am --abort >/dev/null 2>&1
+git -C "$K" checkout -q -b side; echo s >"$K/src/one.txt"; git -C "$K" commit -q -a -m s; git -C "$K" checkout -q main; kept remove-with-another-branch "a stash or another branch"; git -C "$K" branch -q -D side
+chmod +x "$K/src/one.txt"; kept remove-with-a-mode-change "src/one.txt is not as in"; git -C "$K" config core.fileMode false; kept remove-with-a-mode-change-git-was-told-to-skip "src/one.txt is not as in"; git -C "$K" config core.fileMode true; mv "$K/src/one.txt" "$T/n5f"; kept remove-with-a-deleted-file "src/one.txt is not as in"; chmod -x "$T/n5f"; mv "$T/n5f" "$K/src/one.txt"
+git -C "$K" update-index --assume-unchanged src/one.txt; echo s >"$K/src/one.txt"; kept remove-with-an-edit-git-was-told-to-skip "src/one.txt is not as in"; git -C "$K" update-index --no-assume-unchanged src/one.txt
+git -C "$K" sparse-checkout set a-gates gates; mkdir -p "$K/src"; echo s >"$K/src/one.txt"; kept remove-with-an-edit-outside-a-sparse-set "src/one.txt is not as in"; echo one >"$K/src/one.txt"; git -C "$K" sparse-checkout disable
+cp -R "$K" "$T/else"; git -C "$K" config core.worktree "$T/else"; echo s >"$K/src/one.txt"; kept remove-with-the-work-tree-set-elsewhere "src/one.txt is not as in"; git -C "$K" config --unset core.worktree
+echo s >"$K/src/one.txt"; git -C "$K" add -A; echo one >"$K/src/one.txt"; kept remove-with-a-staged-edit "src/one.txt is not as in"; git -C "$K" reset -q
+git -C "$K" checkout -q --detach; echo s >"$K/src/one.txt"; git -C "$K" commit -q -a -m s; git -C "$K" tag t1; git -C "$K" checkout -q main; kept remove-with-a-tag "a stash or another branch, tag or work tree"; git -C "$K" tag -d t1 >/dev/null
+git -C "$K" worktree add -q --detach "$T/wt"; echo s >"$T/wt/src/one.txt"; kept remove-with-an-edit-in-a-linked-work-tree ".git/worktrees is there"; git -C "$T/wt" checkout -q src/one.txt; git -C "$T/wt" commit -q --allow-empty -m s; kept remove-with-another-work-tree "a stash or another branch, tag or work tree"; git -C "$K" worktree remove "$T/wt"
+[ "$(id -u)" = 0 ] || for m in 0 333 555 666; do mkdir -m "$m" "$K/shut"; kept "remove-with-a-folder-of-mode-$m" "a folder in it cannot be read or changed: $K/shut"; rmdir "$K/shut"; done
+echo two >"$K/src/one.txt"; job check rm-1; want remove-job-passes 0 "PASSED"; kept remove-passed-and-not-merged "src/one.txt is not as in"
+P=$(git -C "$K" rev-parse HEAD); git -C "$K" reset -q --hard HEAD~1; kept remove-passed-and-reset-away "src/one.txt is not as in"; git -C "$K" reset -q --hard "$P"
+git -C "$M" merge -q --squash bridlework-rm-1 && git -C "$M" commit -q -m squashed
+job remove rm-1; want remove-after-a-squash-merge 0 "Removed job rm-1."; [ ! -e "$W/rm-1" ] && git -C "$M" rev-parse -q --verify bridlework-rm-1 >/dev/null; ok the-job-is-gone-and-the-branch-stays $?
+job new rm-3 --repo "$M" --job j --files src --check "test -e src/three"; echo 3 >"$W/rm-3/work/src/three"; job check rm-3; git -C "$M" merge -q bridlework-rm-3; echo 4 >"$M/src/three"; echo 5 >"$M/src/five"; git -C "$M" add -A; git -C "$M" commit -q -m later
+cp "$M/src/five" "$W/rm-3/work/src/five"; job remove rm-3; want remove-with-files-of-two-commits 2 "taken together, src/five, src/three is not as in"; echo 5 >"$W/rm-3/work/src/three"; job remove rm-3; want remove-merged-and-edited-again 2 "src/five, src/three is not as in"; mv "$W/rm-3/work/src/five" "$T/n6f"; echo 3 >"$W/rm-3/work/src/three"; echo 1 >"$W/rm-3/work/unlisted.out"; ln -s /usr "$W/rm-3/work/way.out"
+job remove rm-3; want remove-merged-and-the-repo-went-on 0 "Removed job rm-3."
+job new rm-4 --repo "$M" --job j --files src --check "sleep 1; test -e src/four"; for f in "$M" "$W/rm-4/work"; do echo 4 >"$f/src/four"; done; git -C "$M" add -A; git -C "$M" commit -q -m four
+python3 "$J" check rm-4 >"$T/o4" 2>&1 & p=$!; for i in $(seq 100); do [ -e "$W/rm-4/lock" ] && break; sleep 0.1; done; sleep 0.3; job remove rm-4; want remove-beside-a-check 0 "Removed job rm-4."; wait $p; grep -q "^PASSED: job rm-4" "$T/o4"; ok remove-waits-for-the-check $?
+job new rm-5 --repo "$M" --job j --files src --check true --stays-green; for f in "$M" "$W/rm-5/work"; do git -C "$f" rm -q held.out; echo 6 >"$f/src/six"; git -C "$f" add -A; done; git -C "$M" commit -q -m six; rm "$W/rm-5/work/src/six"
+git config --global core.excludesFile "$T/deny"; job remove rm-5; want remove-with-files-deleted-after-git-add-and-a-warning-of-git 0 "Removed job rm-5."; git config --global --unset core.excludesFile
+git -C "$M" checkout -q --detach; git -C "$M" tag -d v >/dev/null
+job new rm-2 --repo "$M" --job j --files src --check true --stays-green; want new-on-a-detached-head 0 "It starts from no branch (detached HEAD), commit "
+git -C "$M" checkout -q main; mv "$W/rm-2" "$T/rm-2"; ln -s "$T/rm-2" "$W/rm-2"; job remove rm-2; want remove-a-link 2 "is a link"; [ -f "$T/rm-2/job.json" ]; ok the-linked-job-is-there $?; rm "$W/rm-2"; mv "$T/rm-2" "$W/rm-2"
+mv "$M" "$M.away"; job remove rm-2; want remove-an-unused-job-with-its-repo-gone 0 "Removed job rm-2."; [ ! -e "$W/rm-2" ]; ok the-unused-job-is-gone $?
+job remove rm-2; want remove-no-such-job 2 "there is no job named rm-2"
+job remove ../x; want remove-bad-name 2 "a job name is"
+# remove-old: old makes a home folder with the new version, jobs, work of the user and one old folder; some arms change it
+OLD=bridlework.old-20270101000000 TWO=bridlework.old-20280913145600
+# eng <folder> <version>: a stand-in engine
+eng() { mkdir -p "$1/bin" && printf '#!/bin/sh\necho harness %s\n' "$2" >"$1/bin/harness" && chmod 755 "$1/bin/harness"; }
+old() {
+  H="$T/old $1"; mkdir -p "$H/bridlework-jobs/j" "$H/bridlework-mine"; echo x >"$H/bridlework-jobs/j/f"; echo y >"$H/bridlework-mine/f"
+  eng "$H/bridlework" 9.9.9; eng "$H/$OLD" 0.0.1
+}
+remove_old() { o=$(cd "$H" && HOME="${HOME_IS-$H}" python3 "$J" remove-old "$@" 2>&1 </dev/null); rc=$?; }
+snap() { (cd "$H" && find . | LC_ALL=C sort && find . -type f -exec cksum {} + | LC_ALL=C sort) 2>/dev/null; }
+# gone <arm> <folder>: that folder is removed and nothing else
+gone() {
+  before=$(snap | grep -v -e "\./$2\$" -e "\./$2/"); remove_old "$H/$2"
+  [ "$rc" = 0 ] && [ "$o" = "Removed $H/$2"$'\n'"harness 9.9.9" ] && [ ! -e "$H/$2" ] && [ "$(snap)" = "$before" ]; ok "old-$1" $?
+}
+# stays <arm> <path> <sentence>: refused with that sentence, all as before
+stays() { before=$(snap); remove_old "$2"; [ "$rc" = 2 ] && [[ "$o" == *"$3 Nothing was removed." ]] && [ "$(snap)" = "$before" ]; ok "old-$1" $?; }
+old plain; gone plain "$OLD"
+old two; eng "$H/$TWO" 0.0.2; eng "$H/bridlework.old" 0.0.3; ln -s "$H/bridlework-mine" "$H/bridlework.old-3"; before=$(snap); remove_old
+[ "$rc" = 0 ] && [[ "$o" == "$H/bridlework.old: harness 0.0.3, "[0-9]*$'\n'"$H/$OLD: harness 0.0.1, "[0-9]*$'\n'"$H/$TWO: harness 0.0.2, "[0-9]*$'\n'"$H/bridlework.old-3: a link or a file. Leave it."$'\n'"harness 9.9.9" ]] && [ "$(snap)" = "$before" ]; ok old-list $?
+gone one-of-three "$TWO"; gone by-hand bridlework.old
+N="is not the path of an old bridlework folder: ~/bridlework.old or ~/bridlework.old-<14 digits>, written out in full, with no slash at its end."
+for n in bridlework bridlework-jobs "$OLD/../bridlework-jobs" "$OLD/" "/$OLD" "${OLD%0}" "${OLD}0" "${OLD%0}x" bridlework-old bridlework.older "$OLD-mine" "$OLD mine" 'bridlework.old*' "bridlework-mine/$OLD"; do eng "$H/$n" 0.0.4; stays "[$n]" "$H/$n" "$N"; done
+stays empty-path "" "$N"; stays path-from-here "$OLD" "$N"
+before=$(snap); remove_old "$H/$OLD" "$H/$TWO"; [ "$rc" = 2 ] && [ "$(snap)" = "$before" ]; ok old-two-paths $?
+HOME_IS=; remove_old; [ "$rc" = 2 ] && [[ "$o" == *"HOME names no home folder."* ]]; ok old-empty-HOME $?; HOME_IS=.; stays HOME-from-here "./$OLD" "HOME names no home folder."; unset HOME_IS
+old other; stays home-of-another "$T/old two/$OLD" "$N"
+old link; mv "$H/$OLD" "$H/real"; ln -s "$H/real" "$H/$OLD"; stays link "$H/$OLD" "is a link or holds no engine."; stays link-with-a-slash "$H/$OLD/" "$N"
+old noengine; mv "$H/$OLD/bin/harness" "$H/$OLD/bin/other"; mkdir "$H/$OLD/bin/harness"; stays no-engine "$H/$OLD" "is a link or holds no engine."
+old owner; before=$(snap); o=$(HOME="$H" python3 -c 'import os, runpy, sys; os.geteuid = lambda: 4242; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")' "$J" remove-old "$H/$OLD" 2>&1); rc=$?
+[ "$rc" = 2 ] && [[ "$o" == *"belongs to another user. Nothing was removed." ]] && [ "$(snap)" = "$before" ]; ok old-of-another-user $?
+# The new version, its bin folder or its engine leads into the old folder.
+for n in "" /bin /bin/harness; do old "inuse$n"; mv "$H/bridlework$n" "$H/away"; ln -s "$H/$OLD$n" "$H/bridlework$n"; stays "in-use[$n]" "$H/$OLD" "is a link or holds one, so it may need $H/$OLD."; done
+old broken; echo "exit 1" >>"$H/bridlework/bin/harness"; stays new-version-does-not-start "$H/$OLD" "There is no working $H/bridlework to keep."
+old none; mv "$H/bridlework" "$H/away"; stays no-new-version "$H/$OLD" "There is no working $H/bridlework to keep."
+old whole; mv "$H/bridlework-mine" "$H/away"; ln -s "$OLD" "$H/bridlework-mine"; stays a-link-to-the-folder-itself "$H/$OLD" "$H/bridlework-mine leads into $H/$OLD."
+old file; mv "$H/bridlework" "$H/away"; echo x >"$H/bridlework"; stays a-file-in-place-of-the-new-version "$H/$OLD" "There is no working $H/bridlework to keep."
+old git; mkdir -p "$H/$OLD/src/.git"; stays git-repo-inside "$H/$OLD" "holds a git repo or cannot be read whole."
+old gitfile; mkdir "$H/$OLD/src"; echo "gitdir: x" >"$H/$OLD/src/.git"; stays git-file-inside "$H/$OLD" "holds a git repo or cannot be read whole."
+for n in .GIT kept.git; do old "repo$n"; mkdir -p "$H/$OLD/src/$n"; stays "git-repo-named-[$n]" "$H/$OLD" "holds a git repo or cannot be read whole."; done
+for n in bridlework-jobs bridlework-mine; do old "lead $n"; mv "$H/$n" "$H/$OLD/$n"; ln -s "$OLD/$n" "$H/$n"; ln -s "$H" "$H way"; H="$H way"; stays "[$n]-leads-into-it" "$H/$OLD" "$H/$n leads into $H/$OLD."; done
+# A link inside goes, what it leads to stays; a link that takes the folder's place after the look at it is not followed.
+old inner; ln -s "$H/bridlework-mine" "$H/$OLD/way"; gone link-inside "$OLD"
+old swap; printf 'mv "%s" "%s"; ln -s "%s" "%s"\n' "$H/$OLD" "$H/real" "$H/real" "$H/$OLD" >>"$H/bridlework/bin/harness"; remove_old "$H/$OLD"
+[ "$rc" = 2 ] && [[ "$o" == *"did not finish"* ]] && [ -L "$H/$OLD" ] && [ -f "$H/real/bin/harness" ]; ok old-a-link-put-there-meanwhile $?
+# root reads and removes all
+[ "$(id -u)" = 0 ] || {
+  old closed; mkdir -m 0 "$H/$OLD/x"; stays closed-folder-inside "$H/$OLD" "holds a git repo or cannot be read whole."
+  old shut; mkdir -m 0 "$H/bridlework/x"; stays new-version-that-cannot-be-read "$H/$OLD" "Permission denied: '$H/bridlework/x'."
+  old stuck; mkdir "$H/$OLD/x"; : >"$H/$OLD/x/f"; chmod 555 "$H/$OLD/x"; remove_old "$H/$OLD"; [ "$rc" = 2 ] && [[ "$o" == *"did not finish, part of it may still be there"* ]] && [ -e "$H/$OLD/x/f" ]; ok old-a-removal-that-fails-says-so $?
+}
 echo "job-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
