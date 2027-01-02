@@ -234,5 +234,17 @@ rm -rf "$N"; mkdir "$N"; git init -q "$N"; printf '%s %s\n' $S 'fact f1 kept on 
 echo '{"objective": "asks noted in log.md: 0", "focus_groups": "none", "active_tickets": "none", "acceptance_criteria": "none", "completed_work": "none", "decisions": "none", "constraints": "none", "blockers": "none", "do_not_repeat": "none", "wiki_pages": "facts=2 placed=1 open=1; f2: kept off (left open: not mine)", "controls": "none", "git_state": "none", "verification": "none", "review_status": "none", "main_plan": "none", "next_action": "run handover.py read; look at the open jobs, questions and facts, and at what could not be read", "v": 1}' >"$H"
 ho read; [ "$rc" = 0 ] && [[ "$o" == *"  f1: kept on a page (on notes.md)"* && "$o" != *DIFFERS* && "$o" != *COULD* ]]; ok a-handover-of-0.1.2-is-read $?
 
+# A lost log begun again: an old page still holds the number the new fact would get.
+rm -rf "$N"; ho note fact "old one"; echo '[f1] old one' >"$N/notes.md"; echo '[f1] too' >"$N/b.md"; ngit add -- '*.md'; ngit commit -m old; mv "$N/log.md" "$T/lost"; : >"$N/log.md"
+ho note fact "new one"; want a-number-an-old-page-holds-is-refused 2 "[f1] already stands on b.md, notes.md of the last commit, but no fact in log.md has that number yet, so this one was not kept. If log.md lost lines, put them back from git if you can."; [ ! -s "$N/log.md" ]; ok the-refused-fact-is-not-kept $?
+ho read; want read-places-no-new-fact-on-the-old-page 0 "Facts on a page: 0"
+ho note question "Which one?"; want a-question-is-not-held-up-by-a-page 0 "Noted question q1."; ho note ask "Go on"; want an-ask-is-not-held-up-by-a-page 0 "Noted ask a1."
+echo '(old f1) old one' >"$N/notes.md"; echo '(old f1) too' >"$N/b.md"; ngit add -- '*.md'; ngit commit -m renamed
+ho note fact "new one"; want a-renamed-mark-frees-the-number 0 "Noted fact f1."; ho read; want the-new-fact-is-on-no-page 0 "  f1: new one (not seen on a page"
+# A log put back from an older commit: the numbers run on into the ones the pages hold.
+echo '[f2] later one' >>"$N/notes.md"; ngit add notes.md; ngit commit -m later
+ho note fact "another"; want a-number-further-on-is-refused-too 2 "[f2] already stands on notes.md of"; want the-refusal-leaves-the-good-marks-alone 2 "write that mark, and each with a higher number, as (old f2) and so on, leave the lower ones, commit, and note the fact again."
+b=$(git -C "$N" rev-parse HEAD:notes.md); b="$N/.git/objects/${b:0:2}/${b:2}"; mv "$b" "$T/b"; cp "$N/log.md" "$T/l"; ho note fact "another"; want no-fact-when-the-pages-cannot-be-read 2 "git cannot read"; cmp -s "$T/l" "$N/log.md"; ok the-log-is-then-left $?; ho note question "Still there?"; want a-question-is-kept-when-the-pages-cannot-be-read 0 "Noted question q2."; mv "$T/b" "$b"
+
 echo "handover-test: PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
