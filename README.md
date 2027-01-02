@@ -35,7 +35,7 @@ What bridlework is, on one short page with a picture: [docs/how-it-works.md](doc
 
 ## What is not here
 
-The AI itself is not in this repository. The program that hands out the jobs is not in it either.
+The AI itself is not in this repository. The program that hands out the jobs is in `plugins/boss/`; no release installs it yet.
 
 ## Report a security problem
 
@@ -77,6 +77,7 @@ A version tag starts the release job; see [docs/release.md](docs/release.md).
 - `providers/jev/send.sh` : the Jev send program of `harness friction suggest` (`docs/friction-inbox.md` holds the eight arguments of the engine; the head comment of the program lists its flags, with the two privacy flags, and its exit codes).
 - `plugins/claude/` : the Claude Code plugin (hooks that call the engine).
 - `plugins/claude/setup-check.py` : measures the setups of one list against their limits; see `docs/setup-check.md` and start from `plugins/claude/setups.example.tsv`.
+- `plugins/boss/` : `bw`, the program that hands out the jobs.
 - `mcp/` : the read-only MCP server (`mcp/server/`) and its tool list (`mcp/tools.json`); see `docs/mcp.md`.
 - `examples/` : the example project and ticket used by the install guide.
 - `config/` : example configuration files.

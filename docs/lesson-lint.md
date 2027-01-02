@@ -458,8 +458,7 @@ file name is printed.
 
 Known limits of this change:
 
-- the wrapper does not call the verb yet (a later ticket wires the call); whether a builder reads the block
-  or a copy is not known
+- whether a builder reads the block or a copy is not known
 - diff mode has no brief
 - a file name in a refusal line of the lookup is printed before any scan, as the lookup does today; a front
   matter value in a lookup refusal line is printed unscanned
