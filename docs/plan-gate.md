@@ -3,7 +3,7 @@
 Says whether a ticket may start. A size-L ticket may start only with a plan record and a plan-review
 record that names the plan's SHA-256. A size S or M ticket needs no plan and passes at once.
 
-The verb decides one thing and writes nothing. A caller (the start call, wired by a follow-up ticket)
+The verb decides one thing and writes nothing. A caller (`bw start` and `bw seat` of `plugins/boss/bw`)
 refuses on a non-zero exit. The same inputs give the same bytes.
 
 ## Synopsis
@@ -113,7 +113,6 @@ The first failing step stops the verb and prints on stderr.
 ## Not covered
 
 - Who wrote the review record: the gate reads a hand-written first line and checks no reviewer identity.
-- The call from the start command: a follow-up ticket wires it; this verb is not called there yet.
 - Who writes the two records, and the content rules of the plan.
 - Intake, the lane claim and the ticket contract: none of them change.
 - The plan record is not UTF-8 checked and its text is not parsed: only its bytes are hashed.

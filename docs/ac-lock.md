@@ -5,8 +5,8 @@ after work starts is refused unless a Plan Change Proposal is approved). `--writ
 ticket's AC when work starts. `--check` says whether the AC is unchanged, and refuses a change unless a
 Plan Change Proposal record (`--pcp`) names the ticket, a typed approval, the locked hash and the hash now.
 
-Nothing calls the verb yet (see Not covered): the `bw` calls are a follow-up ticket, so the plan row is
-not met by this verb alone. A caller must treat every non-zero exit as a refusal.
+The script `plugins/boss/bw` calls the verb when its setting `AC_LOCK` is `on`. A caller must treat every
+non-zero exit as a refusal.
 
 ## Synopsis
 
@@ -17,10 +17,10 @@ usage: harness ticket ac-lock <ticket-file> (--write <absolute-file> | --check <
 - `<ticket-file>`: the ticket file, read with the strict ticket reader (`docs/ticket-contract.md`). Only
   its `id` and its decoded `acceptance_criteria` list are used. `harness plan size` (`docs/plan-size.md`)
   is part (d) of the same plan row P5-rest.
-- `--write <absolute-file>`: the lock file to make. `<state>/logs/<id>.ac-lock` is the name `bw` will pass.
+- `--write <absolute-file>`: the lock file to make. `<state>/logs/<id>.ac-lock` is the name `bw` passes.
 - `--check <absolute-file>`: the lock file to judge the ticket against.
 - `--pcp <absolute-file>`: the Plan Change Proposal record, read only when the AC changed.
-  `<state>/logs/<id>.pcp` is the name `bw` will pass.
+  `<state>/logs/<id>.pcp` is the name `bw` passes.
 
 Each flag is given at most once. Exactly one of `--write` and `--check` is given, and `--pcp` only beside
 `--check`. Every flag path is absolute with no `..` part. The lock is not the ticket file and the pcp is
@@ -258,11 +258,9 @@ exit 2 with `harness: error: ticket ac-lock is not available on this platform`.
 
 ## Not covered
 
-- The `bw` calls, which are not built here: the write at bw start; the refusal on a non-zero `--check`
+- The `bw` calls, which are in `plugins/boss/bw`: the write at bw start; the refusal on a non-zero `--check`
   exit at bw seat, bw seat --continue, bw helper, bw gate, bw update-base and bw finish, with the pcp
-  file when it exists; pinning the lock and pcp files in the pin list; and the restart hint for a ticket
-  started before the lock. A follow-up `bw` ticket builds them under the O1 exception of the operator
-  menu WAITING-464 Q1.
+  file when it exists; the lock file in the pin list; and the hint for a ticket started before the lock.
 - Who approves: `approved_by` is typed and is not checked against the ask ledger.
 - The content of a Plan Change Proposal beyond its shape and the two hashes: the reason is not recorded
   here.
