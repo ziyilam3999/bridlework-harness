@@ -4,13 +4,14 @@
   python3 job.py new <name> --repo <folder> --job "<one line>" --files <path>... --check "<command>" [--stays-green]
   python3 job.py open <name> [options]          open Claude Code on the job, with the guard on
   python3 job.py check <name>                   run the check; say passed or not
-  python3 job.py remove <name>                  remove a job; refused while its repo does not hold its work
+  python3 job.py remove <name>                  remove a job; refused while work is seen in it that its repo does not hold
   python3 job.py remove-old                     list what is named bridlework.old... in your home folder
   python3 job.py remove-old <folder>            remove that one
 
 A path in --files counts from the top of the repo; a folder covers what is in it. new tries the check in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
-remove wants the work in the commit checked out in the repo, or the passed result merged there. Files that git ignores and --files does not list go with the job.
+remove wants the work in the commit checked out in the repo, or the passed result merged there.
+It does not see, and removes: files that git ignores and --files does not list, and an edit that only puts files back to the start of the job or takes out what the job added.
 A folder .new-... beside the jobs is of a call that still runs or could not clean up; with no call running, it can be removed.
 When the check has passed, your repo gets one new branch, bridlework-<name>. job.py itself changes no Claude settings.
 Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run or not finish. After open has started claude, the exit code is claude's.
@@ -56,8 +57,8 @@ def git(where, *args, ok=True, conf=(), **kw):
     return text if r.returncode == 0 else None
 
 
-def changed(where):
-    return [e for e in git(where, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all").split("\0") if e]
+def changed(where, **kw):
+    return [e for e in git(where, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", **kw).split("\0") if e]
 
 
 def tail(text):
@@ -361,6 +362,8 @@ def remove(args):
     env = dict(ENV, GIT_INDEX_FILE=d + "/look-index", GIT_WORK_TREE=work)
     shutil.copyfile(work + "/.git/index", d + "/look-index")
     staged = git(work, "write-tree", env=env).strip()
+    # What git names in the work copy; write-tree leaves out a file of git add -N.
+    told = {e[3:].rstrip("/") for e in changed(work, env=env, stderr=subprocess.DEVNULL)} | set(git(work, "ls-files", "-z", env=env, stderr=subprocess.DEVNULL).split("\0")[:-1])
     # Filled anew: a flag in the index, a sparse checkout, core.fileMode or core.worktree can hide an edit from git.
     conf = ("-c", "core.sparseCheckout=false", "-c", "core.fileMode=true")
     git(work, "read-tree", staged, env=env)
@@ -368,13 +371,18 @@ def remove(args):
     if ignored:
         raise No(kept + "a listed file that git ignores is in the work copy %s: %s" % (work, ", ".join(ignored[:5])))
     git(work, "add", "-A", env=env, conf=conf)
+    last = git(work, "write-tree", env=env).strip()
+    old = {**files_in(work, "HEAD"), **files_in(work, staged)}
+    unseen = sorted(n for n in told - set(files_in(work, last)) if n not in old or os.path.lexists(work + "/" + n))
+    if unseen:
+        raise No(kept + "git names a file in the work copy %s that it also ignores: %s" % (work, ", ".join(unseen[:5])))
     result = (git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) or "").strip()
     held = ["HEAD"]  # the commits of the repo that may hold the work: also the result, once it is merged
     if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
         held.append(result)
     base = files_in(work, j["base"])
     subs = set()  # a commit of the work copy holds only the pointer of a submodule
-    for tree in ["HEAD", staged, git(work, "write-tree", env=env).strip()] + [result] * bool(result):
+    for tree in ["HEAD", staged, last] + [result] * bool(result):
         mine = files_in(work, tree)
         names = sorted(n for n in set(base) | set(mine) if base.get(n) != mine.get(n))
         if names and not any(all(mine.get(n) == h.get(n) for n in names) for h in (files_in(j["repo"], c) for c in held)):
