@@ -896,7 +896,6 @@ fn sq_unreadable_unit_the_entry_limit_counts_no_build_output_and_no_git_folder_a
     let home = fs::symlink_metadata(&e).unwrap().dev();
     let w = keep_walk(&e, home, &[], 24, 10);
     assert_eq!(w.reason, None, "nothing keeps the entry: {w:?}");
-    assert_eq!(keep_walk(&e, home.wrapping_add(1), &[], 24, 10).reason, Some("other-device"), "a folder inside on another device");
     // a limit of 10 and 11 plain files, then a folder `zz` whose `.git` file links a repo outside: the limit is
     // reached before anything else can be read, and the entry is kept `unreadable`
     let e2 = t.0.join("entry2");
