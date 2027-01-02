@@ -829,12 +829,12 @@ fn sq_unreadable_what_the_walk_cannot_judge_keeps_the_whole_entry_and_the_run_go
     drop(modes);
 }
 
-/// The entry limit is a count and nothing else: one too small, it keeps a plain old entry; just enough, that entry goes and
-/// each entry of the same size that another keep holds stays. Dry runs in-process, with a lowered limit.
+/// The entry limit on a plain old entry of 13 counted entries: 12 keeps it, 13 and 100 give `would-delete`. At 100 the
+/// bigger entries kept for a reason other than the count stay kept. Dry runs in-process, with a lowered limit.
 #[test]
 fn sq_unreadable_only_the_count_depends_on_the_entry_limit_and_each_other_keep_stays() {
     assert_eq!(QUARANTINE_LIMITS.entry_visited, 2_000_000, "the limit the command runs with");
-    assert_eq!(QUARANTINE_LIMITS.entry_depth, 24, "the depth limit is as it was");
+    assert_eq!(QUARANTINE_LIMITS.entry_depth, 24, "the depth limit the command runs with");
     let n = |h: &str| format!("old-orch-chats-{h}-20200101");
     for (limit, plain_word) in [(12, "keep unreadable"), (13, "would-delete"), (100, "would-delete")] {
         let f = qfix(&[]);
@@ -896,6 +896,7 @@ fn sq_unreadable_unit_the_entry_limit_counts_no_build_output_and_no_git_folder_a
     let home = fs::symlink_metadata(&e).unwrap().dev();
     let w = keep_walk(&e, home, &[], 24, 10);
     assert_eq!(w.reason, None, "nothing keeps the entry: {w:?}");
+    assert_eq!(keep_walk(&e, home.wrapping_add(1), &[], 24, 10).reason, Some("other-device"), "a folder inside on another device");
     // a limit of 10 and 11 plain files, then a folder `zz` whose `.git` file links a repo outside: the limit is
     // reached before anything else can be read, and the entry is kept `unreadable`
     let e2 = t.0.join("entry2");

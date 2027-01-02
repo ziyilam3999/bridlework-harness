@@ -77,7 +77,7 @@ const UNREADABLE: &str = "unreadable";
 /// Folders below the top of one old entry that the keep walk enters at most. A folder at that depth holding any
 /// entry keeps the whole entry `unreadable`.
 const MAX_ENTRY_DEPTH: usize = 24;
-/// Counted entries of one keep walk: a bound on its time and on the memory of the names it holds. Over it: THAT entry
+/// Counted entries of one keep walk, so it records at most that many names below the entry top. Over it: THAT entry
 /// is kept `unreadable` and the run goes on. The same number as the size walk's cap.
 const MAX_ENTRY_VISITED: usize = 2_000_000;
 /// Entries one size walk visits at most (an old entry, or a build-output match). Over it the verdict is unchanged
