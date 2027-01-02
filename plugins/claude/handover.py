@@ -11,6 +11,7 @@ The notes are in ~/bridlework-notes, a git repo of yours: log.md is written by t
 This program commits nothing: do that yourself, or git cannot give a lost log.md back.
 note refuses a text when the engine's privacy scan finds a known shape in it, such as a mail address; it does not know each key or password. A privacy list of your own is not used.
 A fact is placed when a page (*.md, but not the log) of the last commit holds its number in square brackets, such as [f1].
+note refuses a new fact whose number such a page already holds, as after a log that was lost and begun again, or when git cannot read that commit.
 write is refused while a fact is neither placed nor left open, or the jobs, the log or the repo cannot be read; --late writes then too, if the engine can judge it, and says so.
 read changes no file. It prints each fact with its words, the placed ones last and with their pages; it cuts no row.
 It lays the handover, if there is one that passes packet-check, beside the log, the jobs and the last commit: the number of asks and of facts, and the questions, jobs and facts on no page as they are cut in the handover.
@@ -129,6 +130,11 @@ def note(kind, words):
     if not fits(log, kind, ident):  # what was typed is not shown: it was not scanned
         raise No("the number after %s must be that of %s." % (kind, {"answer": "an open question, such as q1", "open": "a fact, such as f1"}[kind]))
     make_notes()
+    # A log begun again counts from the start, so a page kept from before can hold the next number: it would place the new fact.
+    held = placed({"fact": {ident: text}}).get(ident) if kind == "fact" else None
+    if held:
+        raise No("[%s] already stands on %s of the last commit, but no fact in log.md has that number yet, so this one was not kept. If log.md lost lines, put them back from git if you can. Otherwise write that mark, and each with a higher number, as (old %s) and so on, leave the lower ones, commit, and note the fact again."
+                 % (ident, ", ".join(held), ident))
     line = ("%s %s %s %s\n" % (time.strftime(STAMP, time.gmtime()), kind, ident, text)).encode("utf-8")
     with open(LOG, "ab", buffering=0) as f:
         size = f.tell()
@@ -169,7 +175,7 @@ def read_job(name):
 
 
 def placed(log):
-    """The facts of the log whose [number] stands on a page of the last commit of the notes repo, each with the names of those pages."""
+    """The facts given in log whose [number] stands on a page of the last commit of the notes repo, each with the names of those pages."""
     if not os.path.lexists(os.path.join(NOTES, ".git")) and not (os.lstat(LOG).st_size if os.path.lexists(LOG) else os.path.lexists(PACKET)):  # nothing noted yet, or a folder that may not be looked at, which replay names
         return {}
     git = ["git", "-C", NOTES, "--git-dir", ".git"]
