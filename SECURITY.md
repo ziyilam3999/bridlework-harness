@@ -32,7 +32,8 @@ private value, or cannot run. A commit that git makes in a merge, a rebase or a 
 ## Against whom
 
 An AI worker that makes a mistake or takes a shortcut: it edits a file outside the job, gets a job counted as done before
-the check passed, or publishes a private value.
+the check passed, or publishes a private value. The guards are a help, not a wall: do not count on them against a worker
+that tries to get round them.
 
 It does not try to stop a person who has full rights on the machine, or other software there that the worker did not
 start. What the worker does through a shell command is the worker's doing, not other software.
