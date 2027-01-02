@@ -11,7 +11,7 @@
 A path in --files counts from the top of the repo; a folder covers what is in it. new tries the check in a fresh copy of the repo.
 --stays-green is for a check that passes already, such as a test suite. A job lives in ~/bridlework-jobs/<name>.
 remove wants the work in the commit checked out in the repo, or the passed result merged there.
-It does not see, and removes: files that git ignores and --files does not list, and an edit that only puts files back to the start of the job or takes out what the job added.
+It does not see, and removes: files that git ignores and that neither --files nor git status names, and an edit that only puts files back to the start of the job or takes out what the job added.
 A folder .new-... beside the jobs is of a call that still runs or could not clean up; with no call running, it can be removed.
 When the check has passed, your repo gets one new branch, bridlework-<name>. job.py itself changes no Claude settings.
 Exit 0: done or passed. 1: the check has not passed. 2: refused, or it could not run or not finish. After open has started claude, the exit code is claude's.
@@ -363,7 +363,7 @@ def remove(args):
     shutil.copyfile(work + "/.git/index", d + "/look-index")
     staged = git(work, "write-tree", env=env).strip()
     # What git names in the work copy; write-tree leaves out a file of git add -N.
-    told = {e[3:].rstrip("/") for e in changed(work, env=env, stderr=subprocess.DEVNULL)} | set(git(work, "ls-files", "-z", env=env, stderr=subprocess.DEVNULL).split("\0")[:-1])
+    told = {e[3:].rstrip("/") for e in changed(work, env=env, stderr=subprocess.DEVNULL)} | set(git(work, "ls-files", "-z", env=env).split("\0")[:-1])
     # Filled anew: a flag in the index, a sparse checkout, core.fileMode or core.worktree can hide an edit from git.
     conf = ("-c", "core.sparseCheckout=false", "-c", "core.fileMode=true")
     git(work, "read-tree", staged, env=env)
@@ -375,7 +375,7 @@ def remove(args):
     old = {**files_in(work, "HEAD"), **files_in(work, staged)}
     unseen = sorted(n for n in told - set(files_in(work, last)) if n not in old or os.path.lexists(work + "/" + n))
     if unseen:
-        raise No(kept + "git names a file in the work copy %s that it also ignores: %s" % (work, ", ".join(unseen[:5])))
+        raise No(kept + "git names a file in the work copy %s that it ignores or that is gone: %s" % (work, ", ".join(unseen[:5])))
     result = (git(work, "rev-parse", "-q", "--verify", "refs/heads/bridlework-result", ok=False) or "").strip()
     held = ["HEAD"]  # the commits of the repo that may hold the work: also the result, once it is merged
     if result and git(j["repo"], "merge-base", "--is-ancestor", result, "HEAD", ok=False) is not None:
