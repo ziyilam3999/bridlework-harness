@@ -829,6 +829,55 @@ fn sq_unreadable_what_the_walk_cannot_judge_keeps_the_whole_entry_and_the_run_go
     drop(modes);
 }
 
+/// The entry limit on a plain old entry of 13 counted entries: 12 keeps it, 13 and 100 give `would-delete`. At 100 the
+/// bigger entries kept for a reason other than the count stay kept. Dry runs in-process, with a lowered limit.
+#[test]
+fn sq_unreadable_only_the_count_depends_on_the_entry_limit_and_each_other_keep_stays() {
+    assert_eq!(QUARANTINE_LIMITS.entry_visited, 2_000_000, "the limit the command runs with");
+    assert_eq!(QUARANTINE_LIMITS.entry_depth, 24, "the depth limit the command runs with");
+    let n = |h: &str| format!("old-orch-chats-{h}-20200101");
+    for (limit, plain_word) in [(12, "keep unreadable"), (13, "would-delete"), (100, "would-delete")] {
+        let f = qfix(&[]);
+        let big = |h: &str| {
+            let e = entry(&f.q, &n(h));
+            for i in 0..12 {
+                file(&e, &format!("f{i:02}"), b"f\n");
+            }
+            e
+        };
+        big("c0000001");
+        let target = outside(&f, "q2-target-room");
+        fs::create_dir_all(target.join(".git")).unwrap();
+        gitfile(&big("c0000002").join("zz"), &target.join(".git"));
+        file(&big("c0000003"), "w/.git", b"not a gitfile\n");
+        let mut deep = big("c0000004");
+        for i in 0..24 {
+            deep = deep.join(format!("d{i:02}"));
+        }
+        file(&deep, "f.txt", b"x\n");
+        let young = format!("old-orch-chats-{}", ymd(now_ms() + 100 * DAY_MS));
+        entry(&f.q, &young);
+        let mut locked: Option<Mode> = None;
+        if !root_runner() {
+            let e = big("c0000005");
+            fs::create_dir_all(e.join("locked")).unwrap();
+            fs::set_permissions(e.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+            locked = Some(Mode(e, 0o700));
+        }
+        let r = f.inproc(false, QuarantineLimits { entry_visited: limit, ..QUARANTINE_LIMITS }, &|_| {});
+        qitem_in(&r.lines, "entry", &n("c0000001"), plain_word);
+        qitem_in(&r.lines, "entry", &young, "keep young");
+        if limit == 100 {
+            qitem_in(&r.lines, "entry", &n("c0000002"), "keep linked-worktree");
+            qitem_in(&r.lines, "entry", &n("c0000003"), "keep unreadable");
+            qitem_in(&r.lines, "entry", &n("c0000004"), "keep unreadable");
+            if locked.is_some() {
+                qitem_in(&r.lines, "entry", &n("c0000005"), "keep unreadable");
+            }
+        }
+    }
+}
+
 /// The keep walk with a small entry limit: build output and the inside of a `.git` folder do not count, and the
 /// limit itself keeps the entry.
 #[test]
